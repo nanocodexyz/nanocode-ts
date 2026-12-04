@@ -1,6 +1,7 @@
 import * as Assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import type { Readable } from 'node:stream'
@@ -8,6 +9,7 @@ import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { rolldown } from 'rolldown'
 import workerdModule from 'workerd'
+import type * as Lease from '../src/cloudflare/internal/Lease.ts'
 import * as Legacy from './legacy-fixtures.shared.ts'
 
 const here = Path.dirname(fileURLToPath(import.meta.url))
@@ -87,6 +89,7 @@ function writeCapnp(
   dir: string,
   modules: readonly string[],
   extraVars: Record<string, string>,
+  sessionClass = 'AgentSession',
 ): string {
   const storage = Path.join(dir, 'storage')
   Fs.mkdirSync(storage, { recursive: true })
@@ -122,7 +125,7 @@ function writeCapnp(
       '  modules = [' + modules.join(', ') + '],',
       '  compatibilityDate = "2026-10-16",',
       '  bindings = [',
-      '    (name = "SESSIONS", durableObjectNamespace = "AgentSession"),',
+      '    (name = "SESSIONS", durableObjectNamespace = ' + JSON.stringify(sessionClass) + '),',
       '    (name = "GATE_STORE", durableObjectNamespace = "GateStoreObject"),',
       ...Object.entries(vars).map(
         (pair) =>
@@ -130,7 +133,9 @@ function writeCapnp(
       ),
       '  ],',
       '  durableObjectNamespaces = [',
-      '    (className = "AgentSession", uniqueKey = "nc-wr-test-session", enableSql = true),',
+      '    (className = ' +
+        JSON.stringify(sessionClass) +
+        ', uniqueKey = "nc-wr-test-session", enableSql = true),',
       '    (className = "GateStoreObject", uniqueKey = "nc-wr-test-gatestore", enableSql = true),',
       '  ],',
       '  durableObjectStorage = (localDisk = "storage"),',
@@ -306,6 +311,53 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     } finally {
       await stopWorkerd(worker)
       Fs.rmSync(oldDir, { force: true, recursive: true })
+    }
+  })
+  test('Cold read-only turn and event reads skip workspace shell writes', async () => {
+    const roDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-ro-ws-'))
+    let worker = await startWorkerd(roDir, { MODEL_DELAY_FIXED_MS: '0' })
+    try {
+      const session = 'ro-workspace-session'
+      const ran = await postTurn(worker.base, session, {
+        prompt: 'hello readonly workspace',
+        request_id: 'ro1',
+      })
+      Assert.equal(ran.status, 200, ran.body)
+      Assert.ok(!ran.body.includes('event: error'), ran.body)
+
+      const cleared = await fetch(worker.base + '/test/exec', {
+        body: JSON.stringify({
+          session,
+          statements: [['DELETE FROM nanocode_files']],
+        }),
+        headers: authHeaders,
+        method: 'POST',
+      })
+      Assert.equal(cleared.status, 200, await cleared.text())
+
+      await stopWorkerd(worker)
+      worker = await launchWorkerd(roDir, Path.join(roDir, 'config.capnp'))
+
+      const turn = await fetch(worker.base + '/sessions/' + session + '/turns/ro1', {
+        headers: authHeaders,
+      })
+      const turnBody = await turn.text()
+      Assert.equal(turn.status, 200, turnBody)
+      Assert.deepEqual(JSON.parse(turnBody), { request_id: 'ro1', status: 'completed' })
+
+      const events = await fetch(
+        worker.base + '/sessions/' + session + '/events?after=0&limit=32',
+        {
+          headers: authHeaders,
+        },
+      )
+      const eventsBody = await events.text()
+      Assert.equal(events.status, 200, eventsBody)
+      const parsed = JSON.parse(eventsBody) as { events: unknown[] }
+      Assert.ok(parsed.events.length > 0, eventsBody)
+    } finally {
+      await stopWorkerd(worker)
+      Fs.rmSync(roDir, { force: true, recursive: true })
     }
   })
 
@@ -1018,5 +1070,236 @@ describe('Cloudflare WorkerRunner steer into a running turn', () => {
       Assert.equal(count(text), 1, text + ' in ' + last)
     Assert.ok(at('admit kill turn one USE_TOOL') < at('admit kill turn two'), last)
     Assert.ok(at('admit kill turn two') < at('admit kill turn three'), last)
+  })
+})
+
+describe('Cloudflare WorkerRunner remote children', () => {
+  let dir: string
+  let running: RunningWorkerd | undefined
+  let server: Http.Server
+  let log: Record<string, unknown>[] = []
+  let logUrl: string
+
+  before(async () => {
+    dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-children-'))
+    server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        log.push(JSON.parse(body) as Record<string, unknown>)
+        response.end('ok')
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    logUrl = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/log'
+  })
+
+  after(async () => {
+    if (running) await stopWorkerd(running)
+    await new Promise((resolve) => server.close(resolve))
+    Fs.rmSync(dir, { force: true, recursive: true })
+  })
+
+  const launch = async (vars: Record<string, string> = {}) => {
+    if (running) await stopWorkerd(running)
+    running = await launchWorkerd(
+      dir,
+      writeCapnp(
+        dir,
+        await bundleWorker(dir),
+        {
+          CHILD_DELAY_MS: '1500',
+          LOG_URL: logUrl,
+          RECOVERY_DELAY_MS: '2000',
+          REMOTE_CHILDREN: '1',
+          SUBSCRIBED: '0',
+          ...vars,
+        },
+        'ChildrenSession',
+      ),
+    )
+    return running
+  }
+
+  const until = async (what: string, ready: () => boolean, ms: number) => {
+    for (const deadline = Date.now() + ms; !ready(); ) {
+      Assert.ok(Date.now() < deadline, what)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  }
+
+  const models = (who: string, phase: string) =>
+    log.filter((entry) => entry.kind === 'model' && entry.who === who && entry.phase === phase)
+
+  const lookups = (key: string) =>
+    log.filter((entry) => entry.kind === 'tool' && (entry.input as { key?: string }).key === key)
+
+  const completed = async (session: string, requestId: string) => {
+    for (const deadline = Date.now() + 10_000; ; ) {
+      const turn = (await (
+        await fetch(running!.base + '/sessions/' + session + '/turns/' + requestId, {
+          headers: authHeaders,
+        })
+      ).json()) as { status?: string }
+      if (turn.status === 'completed') return
+      Assert.ok(Date.now() < deadline, requestId + ' is ' + turn.status)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+  }
+
+  const ranOnce = () => {
+    for (const k of [1, 2, 3]) {
+      const who = 'child-' + k
+      Assert.equal(models(who, 'lookup').length, 1, who + ' ran its turn again')
+      Assert.equal(models(who, 'submit').length, 1, who + ' asked its model again')
+      Assert.equal(lookups(who).length, 1, who + ' looked its key up again')
+    }
+    Assert.equal(models('root', 'spawn').length, 3)
+  }
+
+  test('A root gets each of three remote children results once, each child in its own session', async () => {
+    const session = 'children-wait'
+    log = []
+    const worker = await launch()
+    const turn = await postTurn(worker.base, session, {
+      prompt: 'SPAWN3 the children',
+      request_id: 'cw1',
+    })
+    Assert.equal(turn.status, 200, turn.body)
+    Assert.ok(!turn.body.includes('event: error'), turn.body)
+    await completed(session, 'cw1')
+
+    ranOnce()
+    const final = models('root', 'final')
+    Assert.equal(final.length, 1)
+    const last = String(final[0]!.messages)
+    for (const k of [1, 2, 3]) Assert.equal(last.split('child-result-' + k).length - 1, 1, last)
+    const opened = log.filter((entry) => entry.kind === 'child')
+    Assert.equal(opened.length, 3)
+    for (const k of [1, 2, 3]) {
+      const id = String(
+        opened.find((entry) =>
+          (entry.turn as { prompt: string }).prompt.includes('child task ' + k),
+        )!.session_id,
+      )
+      const name = encodeURIComponent(session + '/child/' + id)
+      const inspect = (await (
+        await fetch(worker.base + '/test/child-inspect?session=' + name, { headers: authHeaders })
+      ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
+      Assert.ok((inspect.tables.mws_gate ?? 0) > 0, JSON.stringify(inspect))
+      Assert.equal(JSON.parse(inspect.metadata.child!).spec.session_id, id)
+      Assert.ok(JSON.parse(inspect.metadata.child_turn!).prompt.includes('child task ' + k))
+    }
+  })
+
+  test('After a kill while three remote children run, the root resumes on its alarm and runs no child turn or host call again', async () => {
+    const session = 'children-kill'
+    log = []
+    let worker = await launch()
+    const queued = await postTurn(
+      worker.base,
+      session,
+      { prompt: 'SPAWN3 the children', request_id: 'ck1' },
+      false,
+    )
+    Assert.equal(queued.status, 202, queued.body)
+    await until(
+      'the three children never reached their submit call',
+      () => [1, 2, 3].every((k) => models('child-' + k, 'submit').length > 0),
+      20_000,
+    )
+    await stopWorkerd(worker)
+    const killed = log.length
+
+    worker = await launchWorkerd(dir, Path.join(dir, 'config.capnp'))
+    running = worker
+    await until(
+      'the root never resumed on its alarm',
+      () => log.slice(killed).some((entry) => entry.who === 'root'),
+      10_000,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 2500))
+    ranOnce()
+    Assert.ok(
+      log
+        .slice(killed)
+        .every(
+          (entry) =>
+            entry.who === 'root' ||
+            (entry.input as { key?: string } | undefined)?.key === 'root-poll',
+        ),
+    )
+  })
+
+  test('A child that finishes after its root runner was reset is stored in the root, whose alarm resumes it with the result', async (t) => {
+    const session = 'children-reset'
+    log = []
+    const worker = await launch({
+      CHILD_DELAY_MS: '0',
+      CHILD_FINAL_DELAY_MS: '4000',
+      RECOVERY_DELAY_MS: '60000',
+    })
+    // The root polls with an external tool, so its spawn_agent result is durable before the reset.
+    const queued = await postTurn(
+      worker.base,
+      session,
+      { prompt: 'SPAWN1 EXTERNAL the child', request_id: 'cr1' },
+      false,
+    )
+    Assert.equal(queued.status, 202, queued.body)
+    await until(
+      'the child never reached its final model call after the root polled',
+      () => models('child-1', 'final').length > 0 && models('root', 'poll').length > 2,
+      20_000,
+    )
+    // The root's next host tool call resets its runner: its drive is aborted and its runtime
+    // evicted, while the child's drive keeps running.
+    const armed = await fetch(worker.base + '/sessions/' + session + '/crash', {
+      body: JSON.stringify({ after_ms: 0 }),
+      headers: authHeaders,
+      method: 'POST',
+    })
+    Assert.equal(armed.status, 200, await armed.text())
+    await until(
+      'the root never began with the child notice',
+      () => log.some((entry) => entry.kind === 'notices'),
+      20_000,
+    )
+    const done = log.filter((entry) => entry.kind === 'child-done')
+    Assert.equal(done.length, 1, JSON.stringify(done))
+    const notices = log.filter((entry) => entry.kind === 'notices')
+    Assert.equal(notices.length, 1, JSON.stringify(notices))
+    Assert.ok(log.indexOf(done[0]!) < log.indexOf(notices[0]!))
+    const notice = (notices[0]!.notices as Lease.ChildNotice[])[0]!
+    Assert.deepEqual(notice, done[0]!.notice as Lease.ChildNotice)
+    Assert.equal(notice.turn.status, 'completed')
+    Assert.ok(notice.request_id.endsWith(notice.session_id), JSON.stringify(notice))
+    await until(
+      'the root never resumed on its alarm',
+      () => log.slice(log.indexOf(notices[0]!)).some((entry) => entry.who === 'root'),
+      10_000,
+    )
+    Assert.equal(models('child-1', 'lookup').length, 1)
+    Assert.equal(models('child-1', 'submit').length, 1)
+    Assert.equal(models('child-1', 'final').length, 1)
+    Assert.equal(lookups('child-1').length, 1)
+    Assert.equal(models('root', 'spawn').length, 1)
+
+    t.todo(
+      'the resumed root reopens with an empty task tree: its history holds the spawn_agent result, ' +
+        'but the SDK restores no remote child, so host.children.open/pending/run are never called ' +
+        'and the stored notice is never taken',
+    )
+    await until(
+      'the resumed root never got the child result',
+      () => models('root', 'final').length > 0,
+      10_000,
+    )
+    await completed(session, 'cr1')
+    const final = models('root', 'final')
+    Assert.equal(final.length, 1)
+    const last = String(final[0]!.messages)
+    Assert.equal(last.split('child-result-1').length - 1, 1, last)
+    Assert.equal(models('child-1', 'submit').length, 1)
   })
 })

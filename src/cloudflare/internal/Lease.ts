@@ -9,9 +9,7 @@ export type AttachedHand = {
 }
 
 export type BeginRequest = {
-  force?: boolean | undefined
-  holder?: string | undefined
-  lease_ms?: number | undefined
+  child?: { info: string; turn: string } | undefined
   reuse_epoch?: number | undefined
   scope: string
 }
@@ -19,6 +17,8 @@ export type BeginRequest = {
 export type Begun =
   | {
       attached_hands?: AttachedHand[] | undefined
+      child?: string | undefined
+      child_notices?: ChildNotice[] | undefined
       epoch: number
       has_gates?: boolean | undefined
       has_legacy_log?: boolean | undefined
@@ -34,13 +34,7 @@ export type Begun =
       sideband?: Sideband | undefined
       value_limit: number
     }
-  | { kind: 'busy'; retry_after_ms?: number | undefined }
-
-export type CheckLeaseResult = Stale | { kind: 'ok' }
-
-export type ReleaseLeaseResult = Stale | { kind: 'released' }
-
-export type RenewLeaseResult = Stale | { kind: 'renewed' }
+  | { kind: 'busy' }
 
 export type CancelRequest = {
   request_id: string
@@ -50,6 +44,12 @@ export type CancelRequest = {
 export type CancelResult = {
   cancelled: boolean
   running: boolean
+}
+
+export type ChildNotice = {
+  request_id: string
+  session_id: string
+  turn: Contracts.ChildTurn
 }
 
 export type DeliverEventsRequest = {
@@ -131,15 +131,8 @@ export type SteerRequest = {
 
 export const epochKey = 'runner_epoch'
 
-export const leaseExpiresKey = 'runner_lease_expires_at'
-
-export const leaseHolderKey = 'runner_lease_holder'
-
 export const pendingTurnsTable =
   'CREATE TABLE IF NOT EXISTS pending_turns (scope TEXT NOT NULL, request_id TEXT NOT NULL, input TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID'
-
-export const pendingCancelsTable =
-  'CREATE TABLE IF NOT EXISTS pending_cancels (scope TEXT NOT NULL, request_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID'
 
 const boundKeys = [
   'claude_orchestration',
@@ -347,16 +340,14 @@ export function transaction(
       if (options.bind) {
         for (const [key, value] of Object.entries(options.bind)) options.metadata.insert(key, value)
       }
-      const rows = store.transaction(
-        options.kind,
-        options.operation,
-        options.statements,
-        options.access,
-      )
-      if (options.afterCommit) options.afterCommit()
       return {
         kind: 'rows',
-        rows,
+        rows: store.transaction(
+          options.kind,
+          options.operation,
+          options.statements,
+          options.access,
+        ),
       }
     })
   } catch (error) {
@@ -365,7 +356,7 @@ export function transaction(
 }
 
 export declare namespace transaction {
-  type Options = Request & { afterCommit?: (() => void) | undefined; metadata: Metadata.Metadata }
+  type Options = Request & { metadata: Metadata.Metadata }
   type Request = {
     access?: Contracts.SqlAccess | undefined
     alarm_ms?: number | null | undefined
@@ -374,7 +365,6 @@ export declare namespace transaction {
     epoch: number
     kind: Contracts.SqlKind
     operation: string
-    scope?: string | undefined
     session_id?: string | undefined
     statements: Contracts.Statement[]
   }

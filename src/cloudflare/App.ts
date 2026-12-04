@@ -229,6 +229,22 @@ const invalidHand =
 
 const ownerScope = 'owner'
 
+function uuidv7(now = Date.now()): string {
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  const ms = BigInt(now)
+  bytes[0] = Number((ms >> 40n) & 0xffn)
+  bytes[1] = Number((ms >> 32n) & 0xffn)
+  bytes[2] = Number((ms >> 24n) & 0xffn)
+  bytes[3] = Number((ms >> 16n) & 0xffn)
+  bytes[4] = Number((ms >> 8n) & 0xffn)
+  bytes[5] = Number(ms & 0xffn)
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
 const tooLarge = "request exceeds the session's storage limit"
 
 const watchTag = 'watch'
@@ -244,10 +260,8 @@ const optionalTables = {
   hand_updates: [
     'CREATE TABLE IF NOT EXISTS hand_updates (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, seq INTEGER NOT NULL, frame TEXT NOT NULL, PRIMARY KEY (hand, runtime, id, seq)) WITHOUT ROWID',
   ],
-  pending_cancels: [Lease.pendingCancelsTable],
   pending_steers: [
     'CREATE TABLE IF NOT EXISTS pending_steers (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, request_id TEXT NOT NULL, prompt TEXT NOT NULL, created_at INTEGER NOT NULL)',
-    'CREATE UNIQUE INDEX IF NOT EXISTS pending_steers_unique ON pending_steers (scope, request_id)',
   ],
   pending_turns: [Lease.pendingTurnsTable],
   subagent_directories: [
@@ -431,7 +445,17 @@ function gateCheckSigned(body: Uint8Array): string {
 
 export function create<E extends Env>(options: create.Options<E>): create.ReturnType<E> {
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
-  const runner = AppRunner.create<E>({ app: options, valueLimit })
+  const runner = AppRunner.create<E>({
+    app: options,
+    session: async (env, target) =>
+      (await sessionObject(env, {
+        account: target.account,
+        bound,
+        host: 'session.internal',
+        name: target.name,
+      })) as unknown as AppRunner.AgentSessionStub,
+    valueLimit,
+  })
   const plans = runner.plans
   const egress = (env: E): PrivateBinding =>
     plans ? plans.egress(env as E & Plans.Env) : options.egress(env)
@@ -455,7 +479,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     }
     private alarmAt: number | null | undefined = undefined
     private alarmIdle = false
-    private alarmChain: Promise<void> = Promise.resolve()
     private deleted = false
     private readonly eventHub: EventHub.EventHub
     private readonly handAuthority = new Map<string, SessionDescriptor>()
@@ -519,18 +542,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         () => policy(env.EVENT_TAIL_BYTES, 'EVENT_TAIL_BYTES'),
       )
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
-      if (this.tables.has('pending_steers')) {
-        this.ctx.storage.sql.exec(
-          'CREATE UNIQUE INDEX IF NOT EXISTS pending_steers_unique ON pending_steers (scope, request_id)',
-        )
-      }
-      const storedAlarmKind = this.metadata.get('alarm_kind')
-      if (storedAlarmKind === 'idle') this.alarmIdle = true
-      const storedLastActivity = this.metadata.get('last_activity_at')
-      if (storedLastActivity !== undefined) {
-        const parsed = Number(storedLastActivity)
-        if (Number.isFinite(parsed)) this.lastActivity = parsed
-      }
       this.restoreHands()
       this.restoreWatchers()
     }
@@ -555,30 +566,18 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     override async alarm(): Promise<void> {
       if (this.deleted) return
       this.counts.alarms++
-      const wasIdle = this.alarmIdle || this.metadata.get('alarm_kind') === 'idle'
+      const wasIdle = this.alarmIdle
       this.alarmAt = null
       this.alarmIdle = false
-      this.metadata.delete('alarm_kind')
       const idleMs = this.idleMs()
-      const lastAct =
-        this.lastActivity ??
-        (this.metadata.get('last_activity_at') !== undefined
-          ? Number(this.metadata.get('last_activity_at'))
-          : null)
-      if (wasIdle && idleMs !== null && lastAct !== null && Number.isFinite(lastAct)) {
-        const due = lastAct + idleMs
+      if (wasIdle && idleMs !== null && this.lastActivity !== null) {
+        const due = this.lastActivity + idleMs
         if (due > Date.now()) {
           this.alarmAt = due
           this.alarmIdle = true
-          this.metadata.set('alarm_kind', 'idle')
           await this.ctx.storage.setAlarm(due)
           return
         }
-      }
-      const activeExpires = Number(this.metadata.get(Lease.leaseExpiresKey) ?? '0')
-      if (!wasIdle && activeExpires > Date.now()) {
-        await this.writeAlarm(activeExpires + 1_000)
-        return
       }
       this.inAlarm = true
       try {
@@ -599,7 +598,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       }
       const descriptor: SessionDescriptor = {
         account_id: authority.account_id,
-        codex_subscription: this.env.MODEL_AUTH === 'subscription',
         session_id: this.metadata.get('session_id') ?? '',
         session_name: authority.session_name,
         subscription: this.env.MODEL_AUTH === 'subscription',
@@ -641,7 +639,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       if (this.alarmAt !== null || this.alarmIdle) return
       this.alarmAt = Date.now() + idleMs
       this.alarmIdle = true
-      this.metadata.set('alarm_kind', 'idle')
       await this.ctx.storage.setAlarm(this.alarmAt)
     }
 
@@ -653,71 +650,50 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         if (this.alarmIdle) return
         this.alarmAt = Date.now() + idleMs
         this.alarmIdle = true
-        this.metadata.set('alarm_kind', 'idle')
         await this.ctx.storage.setAlarm(this.alarmAt)
         return
       }
       if (this.alarmAt === null) return
       this.alarmAt = null
       this.alarmIdle = false
-      this.metadata.delete('alarm_kind')
       await this.ctx.storage.deleteAlarm()
     }
 
     private async writeAlarm(at: number): Promise<void> {
       this.alarmAt = at
       this.alarmIdle = false
-      this.metadata.set('alarm_kind', 'recovery')
       await this.ctx.storage.setAlarm(at)
-    }
-
-    private queueAlarm(task: () => Promise<void>): Promise<void> {
-      const next = this.alarmChain.catch(() => undefined).then(task)
-      this.alarmChain = next.catch(() => undefined)
-      return next
     }
 
     async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
-      const now = Date.now()
-      const leaseMs = request.lease_ms
-      const outcome = this.metadata.transaction(() => {
+      const leased = this.metadata.transaction(() => {
         const currentEpoch = Lease.current(this.metadata)
-        const activeExpires = Number(this.metadata.get(Lease.leaseExpiresKey) ?? '0')
-        const activeHolder = this.metadata.get(Lease.leaseHolderKey) ?? ''
-        const reusing =
+        const epoch =
           request.reuse_epoch !== undefined &&
           request.reuse_epoch === currentEpoch &&
           currentEpoch > 0
-        if (
-          leaseMs !== undefined &&
-          !reusing &&
-          !request.force &&
-          activeExpires > now &&
-          (!request.holder || activeHolder !== request.holder)
-        ) {
-          return { kind: 'busy' as const, retry_after_ms: Math.max(100, activeExpires - now) }
-        }
-        const epoch = reusing ? currentEpoch : Lease.take(this.metadata)
-        if (leaseMs !== undefined) {
-          this.metadata.set(Lease.leaseExpiresKey, String(now + leaseMs))
-          if (request.holder !== undefined) this.metadata.set(Lease.leaseHolderKey, request.holder)
-        } else {
-          this.metadata.delete(Lease.leaseExpiresKey)
-          this.metadata.delete(Lease.leaseHolderKey)
-        }
+            ? currentEpoch
+            : Lease.take(this.metadata)
         const sessionId = this.sessionId(request.scope)
-        return { bumped: !reusing, epoch, kind: 'leased' as const, session_id: sessionId }
+        if (request.child) {
+          this.metadata.insert('child', request.child.info)
+          this.metadata.set('child_turn', request.child.turn)
+        }
+        const notices = this.metadata.get('child_notices')
+        if (notices !== undefined) this.metadata.delete('child_notices')
+        return { epoch, notices, session_id: sessionId }
       })
-      if (outcome.kind === 'busy') return outcome
-      if (outcome.bumped) {
-        for (const entry of this.connections.values()) entry.executor.claim({})
-      }
+      const child = this.metadata.get('child')
       const sessionDate = this.metadata.get(this.dateKey(request.scope))
       return {
         attached_hands: this.attachedHands(request.scope),
-        epoch: outcome.epoch,
+        ...(child === undefined ? {} : { child }),
+        ...(leased.notices === undefined
+          ? {}
+          : { child_notices: JSON.parse(leased.notices) as Lease.ChildNotice[] }),
+        epoch: leased.epoch,
         has_gates: this.hasRows('mws_gate'),
         has_legacy_log: this.hasRows('nanocode_log'),
         kind: 'leased',
@@ -731,75 +707,9 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         pending_turns: this.pendingTurns(request.scope),
         recorded: this.metadata.get('recorded') === '1',
         session_date: sessionDate,
-        session_id: outcome.session_id,
+        session_id: leased.session_id,
         sideband: this.sideband(request.scope),
         value_limit: valueLimit,
-      }
-    }
-
-    async checkLease(request: { epoch: number }): Promise<Lease.CheckLeaseResult> {
-      if (this.deleted) throw new Error('session deleted')
-      this.counts.rpcs++
-      const epoch = Lease.current(this.metadata)
-      if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-      return { kind: 'ok' }
-    }
-
-    async releaseLease(request: { epoch: number }): Promise<Lease.ReleaseLeaseResult> {
-      if (this.deleted) throw new Error('session deleted')
-      this.counts.rpcs++
-      return this.metadata.transaction(() => {
-        const epoch = Lease.current(this.metadata)
-        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-        this.metadata.delete(Lease.leaseExpiresKey)
-        this.metadata.delete(Lease.leaseHolderKey)
-        return { kind: 'released' }
-      })
-    }
-
-    async renewLease(request: {
-      epoch: number
-      lease_ms: number
-    }): Promise<Lease.RenewLeaseResult> {
-      if (this.deleted) throw new Error('session deleted')
-      this.counts.rpcs++
-      return this.metadata.transaction(() => {
-        const epoch = Lease.current(this.metadata)
-        if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-        this.metadata.set(Lease.leaseExpiresKey, String(Date.now() + request.lease_ms))
-        return { kind: 'renewed' }
-      })
-    }
-
-    async writeWorkspace(request: {
-      kind: Contracts.SqlKind
-      operation: string
-      statements: Contracts.Statement[]
-    }): Promise<Lease.read.ReturnType> {
-      if (this.deleted) throw new Error('session deleted')
-      this.counts.rpcs++
-      if (request.kind !== 'store')
-        return {
-          kind: 'error',
-          message: 'only file transactions allowed without a lease',
-          name: 'Error',
-        }
-      try {
-        return {
-          kind: 'rows',
-          rows: await this.store.transaction(
-            request.kind,
-            request.operation,
-            request.statements,
-            'write',
-          ),
-        }
-      } catch (error) {
-        return {
-          kind: 'error',
-          message: error instanceof Error ? error.message : String(error),
-          name: error instanceof Error ? error.name : 'Error',
-        }
       }
     }
 
@@ -827,43 +737,42 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       this.cancelled.add(request.request_id)
-      this.ctx.storage.transactionSync(() => {
-        this.ensureTable('pending_cancels')
-        this.ctx.storage.sql.exec(
-          'INSERT OR IGNORE INTO pending_cancels (scope, request_id, created_at) VALUES (?, ?, ?)',
-          request.scope,
-          request.request_id,
-          Date.now(),
+      return { cancelled: false, running: true }
+    }
+
+    async childDone(request: Lease.ChildNotice): Promise<{ kind: 'stored' }> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      this.metadata.transaction(() => {
+        const notices = JSON.parse(
+          this.metadata.get('child_notices') ?? '[]',
+        ) as Lease.ChildNotice[]
+        const kept = notices.filter(
+          (notice) =>
+            notice.session_id !== request.session_id || notice.request_id !== request.request_id,
         )
+        this.metadata.set('child_notices', JSON.stringify([...kept, request]))
       })
-      const activeExpires = Number(this.metadata.get(Lease.leaseExpiresKey) ?? '0')
-      const running = activeExpires > Date.now() || this.pendingTurns(request.scope).length > 0
-      return { cancelled: false, running }
+      await this.writeAlarm(Date.now())
+      return { kind: 'stored' }
+    }
+
+    async childPending(): Promise<AppRunner.ChildPending | null> {
+      if (this.deleted) throw new Error('session deleted')
+      this.counts.rpcs++
+      const turn = this.metadata.get('child_turn')
+      return turn === undefined ? null : (JSON.parse(turn) as AppRunner.ChildPending)
     }
 
     async clearCancelled(request: {
       epoch: number
       request_id: string
-      scope?: string | undefined
     }): Promise<Lease.Stale | { kind: 'cleared' }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
       this.cancelled.delete(request.request_id)
-      if (this.tables.has('pending_cancels')) {
-        if (request.scope !== undefined)
-          this.ctx.storage.sql.exec(
-            'DELETE FROM pending_cancels WHERE scope = ? AND request_id = ?',
-            request.scope,
-            request.request_id,
-          )
-        else
-          this.ctx.storage.sql.exec(
-            'DELETE FROM pending_cancels WHERE request_id = ?',
-            request.request_id,
-          )
-      }
       return { kind: 'cleared' }
     }
 
@@ -908,27 +817,15 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       if (epoch <= 0) return { accepted: false, running: false }
       const id = this.ctx.storage.transactionSync(() => {
         this.ensureTable('pending_steers')
-        const existing = this.ctx.storage.sql
-          .exec<{ id: number }>(
-            'SELECT id FROM pending_steers WHERE scope = ? AND request_id = ? LIMIT 1',
-            request.scope,
-            request.request_id,
-          )
-          .toArray()[0]
-        if (existing) return Number(existing.id)
         this.ctx.storage.sql.exec(
-          'INSERT OR IGNORE INTO pending_steers (scope, request_id, prompt, created_at) VALUES (?, ?, ?, ?)',
+          'INSERT INTO pending_steers (scope, request_id, prompt, created_at) VALUES (?, ?, ?, ?)',
           request.scope,
           request.request_id,
           request.prompt,
           Date.now(),
         )
         const row = this.ctx.storage.sql
-          .exec<{ id: number }>(
-            'SELECT id FROM pending_steers WHERE scope = ? AND request_id = ? LIMIT 1',
-            request.scope,
-            request.request_id,
-          )
+          .exec<{ id: number }>('SELECT last_insert_rowid() AS id')
           .one()
         return Number(row.id)
       })
@@ -1114,7 +1011,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     async handList(request: {
       scope: string
     }): Promise<{ hands: Lease.AttachedHand[]; version: number }> {
-      if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       return { hands: this.attachedHands(request.scope), version: this.handVersion }
     }
@@ -1134,7 +1030,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     }
 
     async takeCrash(): Promise<number | null> {
-      if (this.deleted) throw new Error('session deleted')
       const crash = this.crash
       this.crash = undefined
       return options.chaos && crash !== undefined ? crash : null
@@ -1273,22 +1168,10 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     }): Promise<Lease.Stale | { kind: 'saved' }> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
-      const bodyBytes = encoder.encode(request.body)
-      const spillKey = 'subagent_dir:' + request.scope
       return this.ctx.storage.transactionSync(() => {
         const epoch = Lease.current(this.metadata)
         if (epoch !== request.epoch) return { epoch, kind: 'stale' }
         this.ensureTable('subagent_directories')
-        if (bodyBytes.byteLength + request.scope.length + 512 > valueLimit) {
-          this.blobs.replace(spillKey, bodyBytes)
-          this.ctx.storage.sql.exec(
-            'INSERT INTO subagent_directories (scope, body) VALUES (?, ?) ON CONFLICT(scope) DO UPDATE SET body = excluded.body',
-            request.scope,
-            '__blob__',
-          )
-          return { kind: 'saved' }
-        }
-        this.blobs.delete(spillKey)
         this.ctx.storage.sql.exec(
           'INSERT INTO subagent_directories (scope, body) VALUES (?, ?) ON CONFLICT(scope) DO UPDATE SET body = excluded.body',
           request.scope,
@@ -1306,10 +1189,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-      await this.queueAlarm(async () => {
-        if (request.delay_ms === null) await this.releaseAlarm()
-        else await this.writeAlarm(Date.now() + request.delay_ms)
-      })
+      if (request.delay_ms === null) await this.releaseAlarm()
+      else await this.writeAlarm(Date.now() + request.delay_ms)
       return { kind: 'set' }
     }
 
@@ -1339,39 +1220,12 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     ): Promise<Lease.transaction.ReturnType> {
       if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
-      const txScope = request.scope ?? ownerScope
-      const result = Lease.transaction(this.store, {
-        ...request,
-        afterCommit: () => {
-          if (
-            request.access !== 'read' &&
-            request.clear_pending_turn !== undefined &&
-            this.tables.has('pending_turns')
-          ) {
-            this.ctx.storage.sql.exec(
-              'DELETE FROM pending_turns WHERE scope = ? AND request_id = ?',
-              txScope,
-              request.clear_pending_turn,
-            )
-          }
-          if (request.access !== 'read' && !this.inAlarm) {
-            const now = Date.now()
-            this.lastActivity = now
-            this.metadata.set('last_activity_at', String(now))
-          }
-        },
-        metadata: this.metadata,
-      })
+      const result = Lease.transaction(this.store, { ...request, metadata: this.metadata })
       if (result.kind === 'rows') {
         if (request.access !== 'read') {
           for (const statement of request.statements) {
             const sql = statement[0]
             if (typeof sql !== 'string') continue
-            const dropped = /DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-zA-Z0-9_]+)/i.exec(sql)
-            if (dropped?.[1]) {
-              this.tables.delete(dropped[1])
-              continue
-            }
             if (sql.includes('mws_gate_bce3756')) this.tables.add('mws_gate_bce3756')
             if (sql.includes('mws_root_bce3756')) this.tables.add('mws_root_bce3756')
             if (sql.includes('mws_spill_bce3756')) this.tables.add('mws_spill_bce3756')
@@ -1384,24 +1238,30 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             if (sql.includes('nanocode_log')) this.tables.add('nanocode_log')
             if (sql.includes('pending_turns')) this.tables.add('pending_turns')
           }
-          await this.queueAlarm(async () => {
-            if (request.alarm_ms === null) await this.releaseAlarm()
-            else if (request.alarm_ms !== undefined)
-              await this.writeAlarm(Date.now() + request.alarm_ms)
-            else if (!this.inAlarm) await this.armIdle()
-          }).catch(() => undefined)
+          if (request.clear_pending_turn !== undefined && this.tables.has('pending_turns')) {
+            this.ctx.storage.sql.exec(
+              'DELETE FROM pending_turns WHERE request_id = ?',
+              request.clear_pending_turn,
+            )
+          }
+          if (request.alarm_ms === null) void this.releaseAlarm().catch(() => undefined)
+          else if (request.alarm_ms !== undefined)
+            void this.writeAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
+          if (!this.inAlarm) {
+            this.lastActivity = Date.now()
+            if (request.alarm_ms === undefined) void this.armIdle().catch(() => undefined)
+          }
         }
         return {
           kind: 'rows',
           rows: result.rows,
-          sideband: this.sideband(txScope),
+          sideband: this.sideband(ownerScope),
         }
       }
       return result
     }
 
     async subagentDirectory(request: { scope: string }): Promise<string | null> {
-      if (this.deleted) throw new Error('session deleted')
       this.counts.rpcs++
       if (!this.tables.has('subagent_directories')) return null
       const row = this.ctx.storage.sql
@@ -1410,12 +1270,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           request.scope,
         )
         .toArray()[0]
-      if (!row) return null
-      if (row.body === '__blob__') {
-        const spilled = this.blobs.get('subagent_dir:' + request.scope)
-        return spilled ? decoder.decode(spilled) : null
-      }
-      return row.body
+      return row?.body ?? null
     }
 
     override async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
@@ -1465,10 +1320,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       const hit = this.activeCache.get(cacheKey)
       if (hit && Date.now() - hit.at < ttl) return hit.allowed
       const allowed = await options.active(descriptor.account_id, descriptor.grant, this.env)
-      if (this.activeCache.size >= 512) {
-        const oldest = this.activeCache.keys().next().value
-        if (oldest !== undefined) this.activeCache.delete(oldest)
-      }
       this.activeCache.set(cacheKey, { allowed, at: Date.now() })
       return allowed
     }
@@ -1842,15 +1693,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         this.handRequested.set(key, row.deadline)
         this.handUpdates.set(key, { bytes: 0, frames: [] })
       }
-      if (prune) {
-        this.handRequestsPruned = now
-        for (const [key, deadline] of this.handRequested) {
-          if (deadline < now - timeout) {
-            this.handRequested.delete(key)
-            this.handUpdates.delete(key)
-          }
-        }
-      }
+      if (prune) this.handRequestsPruned = now
     }
 
     private async registerHand(
@@ -2124,7 +1967,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       const key = this.sessionKey(scope)
       const existing = this.metadata.get(key)
       if (existing) return existing
-      const created = crypto.randomUUID()
+      const created = uuidv7()
       this.metadata.insert(key, created)
       this.metadata.insert(this.dateKey(scope), new Date().toISOString().slice(0, 10))
       return created
@@ -2135,19 +1978,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     }
 
     private sideband(scope: string): Lease.Sideband {
-      const cancelled = new Set(this.cancelled)
-      if (this.tables.has('pending_cancels')) {
-        for (const row of this.ctx.storage.sql
-          .exec<{ request_id: string }>(
-            'SELECT request_id FROM pending_cancels WHERE scope = ?',
-            scope,
-          )
-          .toArray()) {
-          cancelled.add(row.request_id)
-        }
-      }
       return {
-        cancelled: [...cancelled],
+        cancelled: [...this.cancelled],
         hand_version: this.handVersion,
         pending_steers: this.pendingSteers(scope),
         watched: this.isWatched(),
@@ -2409,7 +2241,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     target: { account: string; name: string },
   ): Promise<boolean> {
     await runner.evict(target.account, target.name)
-    bound.delete(`${target.account}\0${target.name}`)
     const stub = await sessionObject(env, {
       account: target.account,
       bound,
