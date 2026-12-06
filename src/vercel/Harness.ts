@@ -453,8 +453,7 @@ export function create(options: create.Options = {}): create.ReturnType {
           options.module ??
           (options.codeMode === false &&
           session.provider === 'claude' &&
-          !handed &&
-          !options.logQuery
+          !handed
             ? Wasm.gates
             : Wasm.load)
         )(),
@@ -541,10 +540,6 @@ export function create(options: create.Options = {}): create.ReturnType {
                 ? { subagent_facts: 'resume' }
                 : {}),
               ...(options.codeMode === false ? { code_mode: false } : {}),
-              ...(options.cellMemoryBytes === undefined
-                ? {}
-                : { cell_memory_bytes: options.cellMemoryBytes }),
-              ...(options.cellYieldMs === undefined ? {} : { cell_yield_ms: options.cellYieldMs }),
               instructions:
                 executor && options.handInstructions
                   ? [options.instructions, options.handInstructions].filter(Boolean).join('\n\n')
@@ -559,18 +554,12 @@ export function create(options: create.Options = {}): create.ReturnType {
                   ? Gateway.walletEndpoint(session.provider)
                   : (options.endpoint ?? Gateway.endpoint(session.provider)),
               gateway: plan || wallet ? undefined : gateway,
-              event_coalesce_ms: options.eventCoalesceMs ?? defaultEventCoalesceMs,
-              stream_tool_input: options.streamToolInput,
-              ...(options.logQuery ? { log_query: true } : {}),
-              ...(options.rootRegion ? { root_region: true } : {}),
+              event_coalesce_ms: defaultEventCoalesceMs,
+              stream_tool_input: true,
               ...(executor ? { hands: true } : {}),
               tools: definitions,
-              ...(options.webSearch === false ? { web_search: false } : {}),
               ...(mcpServers.length ? { mcp_servers: mcpServers } : {}),
               ...(shell ? { workspace: shell.cwd } : {}),
-              ...(shell && options.workspaceTools
-                ? { workspace_tools: options.workspaceTools }
-                : {}),
             },
             {
               ...(shell ? { workspace: shell.workspace() } : {}),
@@ -809,7 +798,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       const agentWorkspace =
         session.workspace ??
         (options.workspace === false ? undefined : (options.workspace?.cwd ?? '/workspace'))
-      const agentWorkspaceTools = session.workspace_tools ?? options.workspaceTools
+      const agentWorkspaceTools = session.workspace_tools
       try {
         await runtime.open(
           {
@@ -826,9 +815,9 @@ export function create(options: create.Options = {}): create.ReturnType {
             subscription: false,
             endpoint: options.endpoint ?? Gateway.endpoint(session.provider),
             gateway,
-            ...((session.log_query ?? options.logQuery) ? { log_query: true } : {}),
+            ...(session.log_query ? { log_query: true } : {}),
             tools: definitions,
-            ...((session.web_search ?? options.webSearch) === false ? { web_search: false } : {}),
+            ...(session.web_search === false ? { web_search: false } : {}),
             ...(agentWorkspace ? { workspace: agentWorkspace } : {}),
             ...(agentWorkspace && agentWorkspaceTools
               ? { workspace_tools: agentWorkspaceTools }
@@ -977,10 +966,7 @@ export function create(options: create.Options = {}): create.ReturnType {
       let ran = false
       let moved = false
       let rotatingDispose: (() => Promise<void>) | undefined
-      const live =
-        options.live === false
-          ? silentLive
-          : liveCoalescer(ctx, options.eventCoalesceMs ?? defaultEventCoalesceMs)
+      const live = options.live === false ? silentLive : liveCoalescer(ctx, defaultEventCoalesceMs)
       try {
         const derived =
           recordedSession(ctx.state()) || rotated ? undefined : runSessionUuid(ctx.runId)
@@ -995,13 +981,8 @@ export function create(options: create.Options = {}): create.ReturnType {
           ...(service_tier ? { service_tier } : {}),
           ...(payer ? { payer } : {}),
           ...(options.codeMode === false ? { code_mode: false } : {}),
-          ...(options.logQuery ? { log_query: true } : {}),
           ...(definitions.length ? { tools: definitions.map((tool) => tool.name) } : {}),
-          ...(options.webSearch === false ? { web_search: false } : {}),
           ...(sessionWorkspace ? { workspace: sessionWorkspace } : {}),
-          ...(sessionWorkspace && options.workspaceTools
-            ? { workspace_tools: options.workspaceTools }
-            : {}),
           gates: layout.gates,
         }
         const recording = ctx.effect(
@@ -1129,12 +1110,9 @@ export declare namespace create {
   }
 
   type Options = {
-    cellMemoryBytes?: number
-    cellYieldMs?: number
     codeMode?: boolean
     dispatch?: Gateway.Dispatch
     endpoint?: string
-    eventCoalesceMs?: number
     fetch?: typeof fetch
     gateLog?: {
       durableSubagents?: boolean
@@ -1157,7 +1135,6 @@ export declare namespace create {
      * are not affected.
      */
     live?: boolean
-    logQuery?: boolean
     maxPrompts?: number
     mcp?: {
       failureMs?: number
@@ -1172,9 +1149,7 @@ export declare namespace create {
     provider?: Contracts.ModelProvider
     replicas?: Journal.Replicas
     report?: (report: DriveReport) => void
-    rootRegion?: boolean
     sessionFetch?(sessionId: string): typeof fetch
-    streamToolInput?: boolean
     subscription?(session: {
       account: string
       provider: Contracts.ModelProvider
@@ -1195,8 +1170,6 @@ export declare namespace create {
           // python3's options: sci: PythonSci.local() runs scripts that import polars in this process.
           python?: Python.Options
         }
-    workspaceTools?: Contracts.AgentConfiguration['workspace_tools']
-    webSearch?: false
   }
 }
 
