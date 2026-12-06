@@ -62,7 +62,6 @@ function remote<E extends App.Env>(runner: (env: E) => Runner): AppRunner.create
     handleWarm: (request, env, params) => runner(env).warm(call(params), request),
     plans: undefined,
     resumeSession: (env, params) => runner(env).resume(call(params)),
-    snapshotWarm: async (_account, _name, env) => env.GATE_SNAPSHOT_GATES !== undefined,
     warmCount: () => 0,
   }
 }

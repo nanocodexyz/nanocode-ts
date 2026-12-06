@@ -30,17 +30,6 @@ type RunningWorkerd = {
   proc: ChildProcess
 }
 
-function seedLegacy(base: string, options: { fixture: string; session: string }) {
-  return fetch(base + '/test/seed-legacy', {
-    body: JSON.stringify({
-      session: options.session,
-      statements: Legacy.session(options.fixture).statements,
-    }),
-    headers: authHeaders,
-    method: 'POST',
-  })
-}
-
 async function bundleWorker(dir: string): Promise<string[]> {
   const build = await rolldown({
     external: [/^cloudflare:/, /^node:/, /.wasm$/],
@@ -94,17 +83,6 @@ function writeCapnp(
   Fs.mkdirSync(storage, { recursive: true })
   const vars: Record<string, string> = {
     ACCESS_TOKEN: token,
-    EVENT_COALESCE_MS: '50',
-    EVENT_PAGE_SIZE: '128',
-    EVENT_STREAM_KEEPALIVE_MS: '5000',
-    EVENT_TAIL_BYTES: '4194304',
-    MODEL_AUTH: 'api_key',
-    MODEL_SOCKET_LINGER_MS: '30000',
-    RECOVERY_BACKOFF_MS: '3600000',
-    RECOVERY_DELAY_MS: '5000',
-    REMOTE_MAX_FRAME_BYTES: '1048576',
-    REMOTE_TIMEOUT_MS: '30000',
-    RUNTIME_MEMORY_BUDGET_BYTES: '67108864',
     ...extraVars,
   }
   const file = Path.join(dir, 'config.capnp')
@@ -126,7 +104,6 @@ function writeCapnp(
       '  bindings = [',
       '    (name = "SELF", service = "main"),',
       '    (name = "SESSIONS", durableObjectNamespace = ' + JSON.stringify(sessionClass) + '),',
-      '    (name = "GATE_STORE", durableObjectNamespace = "GateStoreObject"),',
       ...Object.entries(vars).map(
         (pair) =>
           '    (name = ' + JSON.stringify(pair[0]) + ', text = ' + JSON.stringify(pair[1]) + '),',
@@ -136,7 +113,6 @@ function writeCapnp(
       '    (className = ' +
         JSON.stringify(sessionClass) +
         ', uniqueKey = "nc-wr-test-session", enableSql = true),',
-      '    (className = "GateStoreObject", uniqueKey = "nc-wr-test-gatestore", enableSql = true),',
       '  ],',
       '  durableObjectStorage = (localDisk = "storage"),',
       '  globalOutbound = "internet",',
@@ -431,7 +407,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
 
   test('Cancelling a running turn whose model stream hangs ends it cancelled', async () => {
     const hangDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-hang-'))
-    const hung = await startWorkerd(hangDir, { RECOVERY_DELAY_MS: '1000' })
+    const hung = await startWorkerd(hangDir, {})
     try {
       const session = 'hung-cancel'
       const requests = async () =>
@@ -500,7 +476,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
 
   test('Cancelling and immediately deleting a session aborts its in-flight model request', async () => {
     const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-cancel-delete-'))
-    const worker = await startWorkerd(dir, { RECOVERY_DELAY_MS: '5000' })
+    const worker = await startWorkerd(dir, {})
     try {
       const session = 'cancel-delete-abort'
       const stats = async () =>
@@ -1373,43 +1349,6 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     )
   })
 
-  test('A Worker turn killed at or after its prompt gate is never reported queued and lost', async () => {
-    type Run = { error: string | null; state: string | null; timeline: string[] }
-    for (const kill of ['before_ack', 'ack_landed', 'after_ack'] as const) {
-      const session = 'worker-kill-' + kill
-      const drilled = (await (
-        await fetch(running.base + '/test/worker-kill', {
-          body: JSON.stringify({ kill, session }),
-          headers: authHeaders,
-          method: 'POST',
-        })
-      ).json()) as { killed: Run; next: Run; retried: Run }
-      if (process.env.DRILL_PRINT === '1') console.log(kill, JSON.stringify(drilled))
-      const { killed, next, retried } = drilled
-      Assert.notEqual(killed.error, null, JSON.stringify(killed))
-      // The caller hears the turn was queued only once its prompt is written.
-      const reported = killed.timeline.filter((entry) => entry.startsWith('event '))
-      if (kill === 'after_ack') {
-        Assert.deepEqual(
-          killed.timeline.slice(0, 3),
-          ['append 1', 'event queued drill1', 'event running drill1'],
-          JSON.stringify(killed),
-        )
-      } else Assert.deepEqual(reported, [], JSON.stringify(killed))
-      // Retrying the request finishes the turn once; the next turn sees its prompt once.
-      Assert.equal(retried.error, null, JSON.stringify(retried))
-      Assert.equal(retried.state, 'completed', JSON.stringify(retried))
-      Assert.equal(next.state, 'completed', JSON.stringify(next))
-      const requests = (await (
-        await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
-      ).json()) as { requests: { messages: unknown[] }[] }
-      const last = JSON.stringify(requests.requests.at(-1)!.messages)
-      const one = '"text":"drill prompt one"'
-      Assert.equal(last.split(one).length - 1, 1, last)
-      Assert.ok(last.indexOf(one) < last.indexOf('"text":"drill prompt two"'), last)
-    }
-  })
-
   test('A streamed warm turn whose lease another runner took is recorded on a fresh lease', async () => {
     // This isolate keeps a warm runtime after its request ends; another runner then leases the
     // session, so the next turn here meets a stale epoch when it writes. That turn must still
@@ -1703,7 +1642,6 @@ describe('Cloudflare WorkerRunner remote children', () => {
         {
           CHILD_DELAY_MS: '1500',
           LOG_URL: logUrl,
-          RECOVERY_DELAY_MS: '2000',
           REMOTE_CHILDREN: '1',
           SUBSCRIBED: '0',
           ...vars,
@@ -1829,8 +1767,7 @@ describe('Cloudflare WorkerRunner remote children', () => {
     log = []
     const worker = await launch({
       CHILD_DELAY_MS: '0',
-      CHILD_FINAL_DELAY_MS: '4000',
-      RECOVERY_DELAY_MS: '60000',
+      CHILD_FINAL_DELAY_MS: '1000',
     })
     // The root polls with an external tool, so its spawn_agent result is durable before the reset.
     const queued = await postTurn(
