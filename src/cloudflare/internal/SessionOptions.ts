@@ -139,6 +139,9 @@ export function config<E extends App.Env>(
     model,
     ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
     ...limits,
+    ...(descriptor.provider === 'claude' && descriptor.max_output_tokens !== undefined
+      ? { max_tokens: descriptor.max_output_tokens }
+      : {}),
     ...(descriptor.context_window === undefined
       ? {}
       : { auto_compact_window_tokens: descriptor.context_window }),
@@ -269,7 +272,8 @@ export function config<E extends App.Env>(
     ...(mcpServers.length ? { mcp_servers: mcpServers } : {}),
     ...(shell ? { workspace: shell.cwd } : {}),
     ...(shell && app.workspaceTools ? { workspace_tools: app.workspaceTools } : {}),
-    ...((descriptor.provider === 'codex' || both) && app.workspace !== false
+    ...((descriptor.provider === 'codex' || descriptor.provider === 'claude' || both) &&
+    app.workspace !== false
       ? {
           environment: {
             cwd: shell?.cwd ?? app.workspace?.cwd ?? '/workspace',
