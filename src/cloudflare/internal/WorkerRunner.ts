@@ -4,12 +4,32 @@ import type * as App from '../App.ts'
 import * as Sql from '../Sql.ts'
 import * as GateStore from './GateStore.ts'
 import { headerJson, json } from './Http.ts'
+import { codexSwitches } from './SessionOptions.ts'
 
 const noLocalSql: Contracts.SqlHost = {
   transaction() {
     throw new Error('a Worker-driven GateStore session executes no local SQL')
   },
 }
+
+const codexLimits = ['max_output_tokens', 'min_wait_ms'] as const
+
+const codexOrchestrations: readonly Contracts.CodexOrchestration[] = ['code_mode', 'direct', 'jobs']
+
+const cyberAccessPrograms: readonly Contracts.CyberAccessProgram[] = [
+  'daybreak_blue',
+  'daybreak_red',
+  'standard',
+]
+
+const thinkingLevels: readonly Contracts.Thinking[] = [
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
 
 const checkBytes = 8
 
@@ -58,6 +78,84 @@ function hexDigest(digest: Uint8Array): string {
     out += (value < 16 ? '0' : '') + value.toString(16)
   }
   return out
+}
+
+const codexOptionKeys = new Set<string>([...codexSwitches, ...codexLimits, 'cyber_access_program'])
+
+function parseCodexOptions(
+  input: Record<string, unknown>,
+): { error: Response } | { options: Contracts.CodexOptions | undefined } {
+  const merged: Record<string, unknown> = {}
+  for (const name of codexSwitches) {
+    const value = input[name]
+    if (value !== undefined) {
+      if (typeof value !== 'boolean')
+        return { error: json({ error: `${name} must be a boolean` }, 400) }
+      merged[name] = value
+    }
+  }
+  for (const name of codexLimits) {
+    const value = input[name]
+    if (value !== undefined) {
+      if (!(Number.isSafeInteger(value) && (value as number) > 0))
+        return { error: json({ error: `${name} must be a positive whole number` }, 400) }
+      merged[name] = value
+    }
+  }
+  if (input.cyber_access_program !== undefined) {
+    if (!cyberAccessPrograms.includes(input.cyber_access_program as Contracts.CyberAccessProgram))
+      return {
+        error: json(
+          { error: `cyber_access_program must be one of ${cyberAccessPrograms.join(', ')}` },
+          400,
+        ),
+      }
+    merged.cyber_access_program = input.cyber_access_program
+  }
+  if (input.codex_options !== undefined) {
+    const raw = input.codex_options
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+      return { error: json({ error: 'codex_options must be an object' }, 400) }
+    const record = raw as Record<string, unknown>
+    for (const key of Object.keys(record)) {
+      if (!codexOptionKeys.has(key))
+        return { error: json({ error: `unknown codex_options field: ${key}` }, 400) }
+      const value = record[key]
+      if (value === undefined) continue
+      if ((codexSwitches as readonly string[]).includes(key)) {
+        if (typeof value !== 'boolean')
+          return { error: json({ error: `codex_options.${key} must be a boolean` }, 400) }
+      } else if ((codexLimits as readonly string[]).includes(key)) {
+        if (!(Number.isSafeInteger(value) && (value as number) > 0))
+          return {
+            error: json({ error: `codex_options.${key} must be a positive whole number` }, 400),
+          }
+      } else if (key === 'cyber_access_program') {
+        if (!cyberAccessPrograms.includes(value as Contracts.CyberAccessProgram))
+          return {
+            error: json(
+              {
+                error: `codex_options.cyber_access_program must be one of ${cyberAccessPrograms.join(', ')}`,
+              },
+              400,
+            ),
+          }
+      }
+      merged[key] = value
+    }
+  }
+  const canonical: Contracts.CodexOptions = {}
+  if (merged.compact_instructions === true) canonical.compact_instructions = true
+  if (merged.cyber_access_program !== undefined)
+    canonical.cyber_access_program = merged.cyber_access_program as Contracts.CyberAccessProgram
+  if (merged.lean_tool_arguments === true) canonical.lean_tool_arguments = true
+  if (merged.lenient_patches === true) canonical.lenient_patches = true
+  if (merged.max_output_tokens !== undefined)
+    canonical.max_output_tokens = merged.max_output_tokens as number
+  if (merged.min_wait_ms !== undefined) canonical.min_wait_ms = merged.min_wait_ms as number
+  if (merged.single_verification === true) canonical.single_verification = true
+  if (merged.verification_requested === true) canonical.verification_requested = true
+  return { options: Object.keys(canonical).length === 0 ? undefined : canonical }
 }
 
 type Prefetched = {
@@ -346,8 +444,11 @@ async function driveTurn(
     prompt: string
     requestId: string
     scope: string
+    thinking?: Contracts.Thinking | undefined
   },
 ): Promise<TurnResult> {
+  if (options.thinking !== undefined)
+    await runtime.setThinking(options.thinking).catch(() => undefined)
   let wasmMemoryBytes = runtime.memoryBytes
   const submitted = await runtime.submit(options.scope, {
     metadata: options.metadata ?? {},
@@ -414,6 +515,11 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
         ...(options.claudeOrchestration === undefined
           ? {}
           : { claude_orchestration: options.claudeOrchestration }),
+        ...(options.codesign === undefined ? {} : { codesign: options.codesign }),
+        ...(options.codexOptions === undefined ? {} : { codex_options: options.codexOptions }),
+        ...(options.codexOrchestration === undefined
+          ? {}
+          : { codex_orchestration: options.codexOrchestration }),
         code_mode: options.codeMode ?? false,
         endpoint: options.endpoint ?? defaultEndpoint(provider, options.subscription ?? false),
         ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
@@ -423,6 +529,7 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
         provider,
         scope: options.scope,
         session_id: options.sessionId,
+        ...(options.subagents === undefined ? {} : { subagents: options.subagents }),
         subscription: options.subscription ?? false,
         ...(options.thinking === undefined ? {} : { thinking: options.thinking }),
         tools: options.tools?.definitions ?? [],
@@ -438,6 +545,7 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
       prompt: options.prompt,
       requestId: options.requestId,
       scope: options.scope,
+      ...(options.thinking === undefined ? {} : { thinking: options.thinking }),
     })
   } finally {
     await runtime.dispose().catch(() => undefined)
@@ -449,6 +557,9 @@ export declare namespace runTurn {
     acknowledgeStarted?: boolean | undefined
     autoCompactWindowTokens?: number | undefined
     claudeOrchestration?: Contracts.ClaudeOrchestration | undefined
+    codesign?: boolean | undefined
+    codexOptions?: Contracts.CodexOptions | undefined
+    codexOrchestration?: Contracts.CodexOrchestration | undefined
     codeMode?: boolean | undefined
     dispatch: Contracts.RuntimeOptions['dispatch']
     endpoint?: string | undefined
@@ -470,6 +581,7 @@ export declare namespace runTurn {
     scope: string
     sessionId: string
     store: Contracts.GateShard
+    subagents?: boolean | undefined
     subscription?: boolean | undefined
     thinking?: Contracts.Thinking | undefined
     tools?:
@@ -727,12 +839,46 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       input.claude_orchestration === 'direct' || input.claude_orchestration === 'code_mode'
         ? input.claude_orchestration
         : undefined
+    if (
+      input.thinking !== undefined &&
+      !thinkingLevels.includes(input.thinking as Contracts.Thinking)
+    )
+      return json({ error: `thinking must be one of ${thinkingLevels.join(', ')}` }, 400)
+    const thinking = input.thinking as Contracts.Thinking | undefined
+    if (
+      input.codex_orchestration !== undefined &&
+      !codexOrchestrations.includes(input.codex_orchestration as Contracts.CodexOrchestration)
+    )
+      return json(
+        { error: `codex_orchestration must be one of ${codexOrchestrations.join(', ')}` },
+        400,
+      )
+    const codexOrchestration = input.codex_orchestration as Contracts.CodexOrchestration | undefined
+    if (input.subagents !== undefined && typeof input.subagents !== 'boolean')
+      return json({ error: 'subagents must be a boolean' }, 400)
+    const subagents = input.subagents as boolean | undefined
+    if (input.codesign !== undefined && typeof input.codesign !== 'boolean')
+      return json({ error: 'codesign must be a boolean' }, 400)
+    const codesign = input.codesign as boolean | undefined
+    const parsedCodexOptions = parseCodexOptions(input)
+    if ('error' in parsedCodexOptions) return parsedCodexOptions.error
+    const codexOptions = parsedCodexOptions.options
     const configKey =
       provider +
       '\0' +
       model +
       '\0' +
       (orchestration ?? '') +
+      '\0' +
+      (codexOrchestration ?? '') +
+      '\0' +
+      (thinking ?? '') +
+      '\0' +
+      (subagents === undefined ? '' : subagents ? '1' : '0') +
+      '\0' +
+      (codesign === undefined ? '' : codesign ? '1' : '0') +
+      '\0' +
+      (codexOptions === undefined ? '' : JSON.stringify(codexOptions)) +
       '\0' +
       (subscription ? '1' : '0') +
       '\0' +
@@ -749,6 +895,9 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
             ? {}
             : { autoCompactWindowTokens: options.autoCompactWindowTokens }),
           ...(orchestration === undefined ? {} : { claudeOrchestration: orchestration }),
+          ...(codesign === undefined ? {} : { codesign }),
+          ...(codexOptions === undefined ? {} : { codexOptions }),
+          ...(codexOrchestration === undefined ? {} : { codexOrchestration }),
           codeMode: options.codeMode ?? false,
           dispatch,
           ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
@@ -764,7 +913,9 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           scope,
           sessionId,
           store: cached(() => stub),
+          ...(subagents === undefined ? {} : { subagents }),
           subscription,
+          ...(thinking === undefined ? {} : { thinking }),
           ...(options.tools && toolsCall
             ? { tools: { call: toolsCall, definitions: options.tools.definitions } }
             : {}),
@@ -833,6 +984,11 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
                       ? {}
                       : { auto_compact_window_tokens: options.autoCompactWindowTokens }),
                     ...(orchestration === undefined ? {} : { claude_orchestration: orchestration }),
+                    ...(codesign === undefined ? {} : { codesign }),
+                    ...(codexOptions === undefined ? {} : { codex_options: codexOptions }),
+                    ...(codexOrchestration === undefined
+                      ? {}
+                      : { codex_orchestration: codexOrchestration }),
                     code_mode: options.codeMode ?? false,
                     endpoint: defaultEndpoint(provider, subscription),
                     ...(options.instructions === undefined
@@ -843,7 +999,9 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
                     provider,
                     scope,
                     session_id: sessionId,
+                    ...(subagents === undefined ? {} : { subagents }),
                     subscription,
+                    ...(thinking === undefined ? {} : { thinking }),
                     tools: options.tools?.definitions ?? [],
                   },
                   {
@@ -894,6 +1052,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
                 prompt,
                 requestId,
                 scope,
+                ...(thinking === undefined ? {} : { thinking }),
               })
               held.entry.lastUsedAt = Date.now()
               held.entry.fresh ??= held.entry.runtime.memoryBytes
