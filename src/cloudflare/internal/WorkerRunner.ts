@@ -23,6 +23,15 @@ const defaultMaxMemoryBytes = 64 * 1024 * 1024
 
 const snapshotPrefix = new TextEncoder().encode('\0nanocode-snapshot\0')
 
+const thinkingLevels: readonly Contracts.Thinking[] = [
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+
 export function defaultEndpoint(provider: Contracts.ModelProvider, subscription = false): string {
   if (provider === 'codex')
     return subscription ? 'https://chatgpt.com/backend-api/codex' : 'https://api.openai.com/v1'
@@ -432,6 +441,7 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
         ...(options.tools ? { tools: { call: options.tools.call } } : {}),
       },
     )
+    if (options.thinking !== undefined) await runtime.setThinking(options.thinking)
 
     return await driveTurn(runtime, {
       metadata: options.metadata,
@@ -483,6 +493,7 @@ export declare namespace runTurn {
 }
 
 export type Env = {
+  ANTIGRAVITY_MODEL?: string
   CLAUDE_MODEL?: string
   GATE_STORE: DurableObjectNamespace<GateStore.Store>
   MEMORY_BUDGET_BYTES?: string
@@ -666,6 +677,13 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
     if (!requestId || !prompt)
       return json({ error: 'request_id and prompt must be nonempty strings' }, 400)
 
+    if (
+      input.thinking !== undefined &&
+      (typeof input.thinking !== 'string' ||
+        !thinkingLevels.includes(input.thinking as Contracts.Thinking))
+    )
+      return json({ error: `thinking must be one of ${thinkingLevels.join(', ')}` }, 400)
+    const thinking = input.thinking as Contracts.Thinking | undefined
     const provider: Contracts.ModelProvider =
       input.provider === 'codex' || input.provider === 'antigravity' ? input.provider : 'claude'
     const model =
@@ -673,7 +691,9 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
         ? input.model
         : provider === 'codex'
           ? 'gpt-6.1-sol'
-          : (env.CLAUDE_MODEL ?? 'claude-opus-5-5')
+          : provider === 'antigravity'
+            ? (env.ANTIGRAVITY_MODEL ?? 'gemini-4-neon')
+            : (env.CLAUDE_MODEL ?? 'claude-opus-5-5')
     const sessionId = await sessionIdentifier(account, name)
     const authority: App.SessionAuthority = {
       account_id: account,
@@ -734,6 +754,8 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
       '\0' +
       (orchestration ?? '') +
       '\0' +
+      (thinking ?? '') +
+      '\0' +
       (subscription ? '1' : '0') +
       '\0' +
       staticConfigSuffix
@@ -765,6 +787,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
           sessionId,
           store: cached(() => stub),
           subscription,
+          ...(thinking === undefined ? {} : { thinking }),
           ...(options.tools && toolsCall
             ? { tools: { call: toolsCall, definitions: options.tools.definitions } }
             : {}),
@@ -844,6 +867,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
                     scope,
                     session_id: sessionId,
                     subscription,
+                    ...(thinking === undefined ? {} : { thinking }),
                     tools: options.tools?.definitions ?? [],
                   },
                   {
@@ -858,6 +882,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
                       : {}),
                   },
                 )
+                if (thinking !== undefined) await runtime.setThinking(thinking)
                 store.clearPrefetched()
               } catch (error) {
                 await runtime.dispose().catch(() => undefined)
@@ -887,6 +912,7 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
               held.ref.published = published ?? (() => {})
               held.ref.stub = stub
               held.ref.toolsCall = toolsCall
+              if (thinking !== undefined) await held.entry.runtime.setThinking(thinking)
             }
 
             try {
