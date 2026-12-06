@@ -6,7 +6,6 @@ import * as Forward from '../src/cloudflare/Forward.ts'
 import * as GateStore from '../src/cloudflare/internal/GateStore.ts'
 import type * as Lease from '../src/cloudflare/internal/Lease.ts'
 import * as RemoteSql from '../src/cloudflare/internal/RemoteSql.ts'
-import * as SessionMigration from '../src/cloudflare/internal/SessionMigration.ts'
 import * as WorkerRunner from '../src/cloudflare/internal/WorkerRunner.ts'
 
 type Env = App.Env & {
@@ -539,7 +538,6 @@ const trackedRpcs = [
   'deliverEvents',
   'enqueueSteer',
   'enqueueTurn',
-  'exportGateLog',
   'handAllowed',
   'handCancel',
   'handExecute',
@@ -690,32 +688,6 @@ export default {
       return Response.json(await stubFor(env, name).testInspect())
     }
 
-    if (url.pathname === '/test/seed-legacy' && request.method === 'POST') {
-      const body = (await request.json()) as { session: string; statements: string[] }
-      const stub = stubFor(env, body.session)
-      const begun = await stub.begin({ scope: 'owner' })
-      if (begun.kind !== 'leased') return Response.json({ error: 'busy' }, 500)
-      const sql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
-      sql.commitNext({
-        bind: {
-          authority: JSON.stringify({ account_id: 'acct', session_name: body.session }),
-          'claude_orchestration:owner': 'direct',
-          'codex_orchestration:owner': 'code_mode',
-          'executor:owner': '',
-          'model:owner': 'claude-haiku-5-5',
-          'model_provider:owner': 'claude',
-        },
-        session_id: begun.session_id,
-      })
-      await sql.transaction(
-        'log',
-        'legacy_fixture',
-        body.statements.map((statement) => [statement]),
-        'write',
-      )
-      return Response.json({ ok: true, session_id: begun.session_id })
-    }
-
     if (url.pathname === '/test/child-inspect') {
       const name = url.searchParams.get('session') ?? ''
       const stub = env.SESSIONS.get(env.SESSIONS.idFromName(JSON.stringify(['acct', name])))
@@ -772,11 +744,6 @@ export default {
       })
       const staleBlobGet = await stub.blobGet({ epoch: a.epoch, key: 'k1' })
       const staleDeliver = await stub.deliverEvents({ epoch: a.epoch, scope: 'owner' })
-      const staleExport = await stub.exportGateLog({ epoch: a.epoch, scope: 'owner' })
-      const staleMark = await stub.markGateStoreMigrated({
-        epoch: a.epoch,
-        session_id: a.session_id,
-      })
 
       let remoteSqlThrewStale = false
       const staleHost = RemoteSql.create(stub, { epoch: a.epoch, valueLimit: a.value_limit })
@@ -800,77 +767,10 @@ export default {
         stale_blob_get: staleBlobGet.kind,
         stale_blob_put: staleBlobPut.kind,
         stale_deliver: staleDeliver.kind,
-        stale_export: staleExport.kind,
-        stale_mark: staleMark.kind,
         stale_sql: staleSql.kind,
         valid_blob_bytes: validBlobGet.kind === 'blob' ? [...(validBlobGet.bytes ?? [])] : null,
         valid_blob_put: validBlobPut.kind,
       })
-    }
-
-    if (url.pathname === '/test/migrate-gatestore' && request.method === 'POST') {
-      const body = (await request.json()) as {
-        continue_prompt?: string
-        continue_request_id?: string
-        session: string
-      }
-      const stub = stubFor(env, body.session)
-      const router = GateStore.connect(env.GATE_STORE)
-      const gsStub = router.get('acct\0' + body.session)
-      const first = await SessionMigration.toGateStore({
-        gateStore: gsStub,
-        scope: 'owner',
-        stub,
-      })
-      const second = await SessionMigration.toGateStore({
-        gateStore: gsStub,
-        scope: 'owner',
-        stub,
-      })
-      let continued: unknown = null
-      if (body.continue_prompt && body.continue_request_id && first.status === 'migrated') {
-        const turnResult = await WorkerRunner.runTurn({
-          claudeOrchestration: 'direct',
-          dispatch: async (call, signal) =>
-            fakeModel(
-              new Request('https://egress.internal/model', {
-                body:
-                  call.body instanceof Uint8Array
-                    ? (call.body as Uint8Array<ArrayBuffer>)
-                    : call.body.pipeThrough(new FixedLengthStream(call.length)),
-                headers: {
-                  'content-type': 'application/octet-stream',
-                  'x-nanocode-model': JSON.stringify({
-                    authority: {
-                      account_id: 'acct',
-                      session_id: first.session_id,
-                      session_name: body.session,
-                    },
-                    endpoint: call.endpoint,
-                    headers: call.headers,
-                    origin: call.origin,
-                    provider: call.provider,
-                    subagent: call.subagent,
-                    subscription: false,
-                  }),
-                },
-                method: 'POST',
-                signal,
-              }),
-              env,
-            ),
-          model: 'claude-haiku-5-5',
-          prompt: body.continue_prompt,
-          provider: 'claude',
-          requestId: body.continue_request_id,
-          scope: 'owner',
-          sessionId: first.session_id,
-          store: gsStub,
-          wasm,
-        })
-        continued = turnResult.report
-      }
-      return Response.json({ continued, first, second })
     }
 
     if (url.pathname === '/test/worker-kill' && request.method === 'POST') {

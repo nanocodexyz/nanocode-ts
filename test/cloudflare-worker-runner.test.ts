@@ -10,7 +10,6 @@ import { fileURLToPath } from 'node:url'
 import { rolldown } from 'rolldown'
 import workerdModule from 'workerd'
 import type * as Lease from '../src/cloudflare/internal/Lease.ts'
-import * as Legacy from './legacy-fixtures.shared.ts'
 
 const here = Path.dirname(fileURLToPath(import.meta.url))
 const root = Path.resolve(here, '..')
@@ -933,224 +932,10 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.ok(cancelRes.status === 200 || cancelRes.status === 202)
   })
 
-  test('Legacy nanocode_log migrates one-shot to mws_gate and crash-retry is idempotent', async () => {
-    const session = 'legacy-migrate'
-    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-2', session })
-    Assert.equal(seeded.status, 200)
-    const seededJson = (await seeded.json()) as { ok: boolean }
-    Assert.equal(seededJson.ok, true)
 
-    const beforeMig = (await (
-      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
-    ).json()) as { tables: Record<string, number> }
-    Assert.ok((beforeMig.tables.nanocode_log ?? 0) > 0)
-    Assert.equal(beforeMig.tables.nanocode_gatelog_migrated, undefined)
 
-    const t3 = await postTurn(running.base, session, {
-      prompt: 'post-migration prompt 3',
-      request_id: 'leg3',
-    })
-    Assert.equal(t3.status, 200)
-    Assert.ok(!t3.body.includes('event: error'), t3.body)
 
-    const afterMig = (await (
-      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
-    ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
-    Assert.ok((afterMig.tables.nanocode_gatelog_migrated ?? 0) >= 1)
-    Assert.ok((afterMig.tables.mws_gate ?? 0) >= 1)
-    Assert.equal(afterMig.metadata.migrating_to_gatelog, undefined)
 
-    const reqs = (await (
-      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
-    ).json()) as { requests: { messages: unknown[] }[] }
-    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
-    Assert.ok(lastMessages.includes('legacy prompt 1'))
-    Assert.ok(lastMessages.includes('legacy prompt 2'))
-    Assert.ok(lastMessages.includes('post-migration prompt 3'))
-  })
-
-  test('Crash-interrupted migration cleans partial mws_gate rows and retries cleanly', async () => {
-    const session = 'crash-retry-mig'
-    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-1', session })
-    Assert.equal(seeded.status, 200)
-
-    await fetch(running.base + '/test/exec', {
-      body: JSON.stringify({
-        session,
-        statements: [
-          [
-            'CREATE TABLE IF NOT EXISTS mws_gate (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)',
-          ],
-          ["INSERT INTO mws_gate (id, body, chunks) VALUES (999999, X'0102030405060708', NULL)"],
-          [
-            "INSERT INTO metadata (key, value) VALUES ('migrating_to_gatelog', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
-          ],
-        ],
-      }),
-      headers: authHeaders,
-      method: 'POST',
-    })
-
-    const restartDir = Path.join(dir, 'config.capnp')
-    await stopWorkerd(running)
-    running = await launchWorkerd(dir, restartDir)
-
-    const t2 = await postTurn(running.base, session, {
-      prompt: 'after crash retry prompt 2',
-      request_id: 'cr2',
-    })
-    Assert.equal(t2.status, 200)
-    Assert.ok(!t2.body.includes('event: error'), t2.body)
-
-    const afterRetry = (await (
-      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
-    ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
-    Assert.ok((afterRetry.tables.nanocode_gatelog_migrated ?? 0) >= 1)
-    Assert.equal(afterRetry.metadata.migrating_to_gatelog, undefined)
-  })
-
-  test('Mid-turn unfinished legacy turn and pending steer resume cleanly before migration', async () => {
-    const session = 'mid-turn-mig'
-    const seeded = await seedLegacy(running.base, { fixture: 'worker-mid-turn', session })
-    Assert.equal(seeded.status, 200)
-
-    const steered = (await (
-      await fetch(running.base + '/test/enqueue-steer', {
-        body: JSON.stringify({
-          prompt: 'pending steer during legacy crash',
-          request_id: 'steer-mig-1',
-          session,
-        }),
-        headers: authHeaders,
-        method: 'POST',
-      })
-    ).json()) as { accepted: boolean }
-    Assert.equal(steered.accepted, true)
-
-    const restartFile = Path.join(dir, 'config.capnp')
-    await stopWorkerd(running)
-    running = await launchWorkerd(dir, restartFile)
-
-    const nextTurn = await postTurn(running.base, session, {
-      prompt: 'post-resume migrated turn',
-      request_id: 'mig-final',
-    })
-    Assert.equal(nextTurn.status, 200)
-    Assert.ok(!nextTurn.body.includes('event: error'), nextTurn.body)
-
-    const inspected = (await (
-      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
-    ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
-    Assert.ok((inspected.tables.nanocode_gatelog_migrated ?? 0) >= 1)
-    Assert.ok((inspected.tables.mws_gate ?? 0) >= 1)
-    Assert.equal(inspected.metadata.migrating_to_gatelog, undefined)
-
-    const reqs = (await (
-      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
-    ).json()) as { requests: { messages: unknown[] }[] }
-    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
-    Assert.ok(lastMessages.includes('legacy prompt 1'))
-    Assert.ok(lastMessages.includes('unfinished legacy mid-turn'))
-    Assert.ok(lastMessages.includes('pending steer during legacy crash'))
-    Assert.ok(lastMessages.includes('post-resume migrated turn'))
-  })
-
-  test('Referred-ModelOut legacy session migrates to mws_gate without data loss', async () => {
-    const session = 'referred-fallback'
-    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-1', session })
-    Assert.equal(seeded.status, 200)
-
-    const restartFile = Path.join(dir, 'config.capnp')
-    await stopWorkerd(running)
-    running = await launchWorkerd(dir, restartFile)
-
-    const r2 = await postTurn(running.base, session, {
-      prompt: 'fallback continuation prompt 2',
-      request_id: 'ref2',
-    })
-    Assert.equal(r2.status, 200)
-    Assert.ok(!r2.body.includes('event: error'), r2.body)
-
-    const inspected = (await (
-      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
-    ).json()) as { metadata: Record<string, string>; tables: Record<string, number> }
-    Assert.equal(inspected.metadata.migrating_to_gatelog, undefined)
-    Assert.ok((inspected.tables.nanocode_gatelog_migrated ?? 0) >= 1)
-
-    const reqs = (await (
-      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
-    ).json()) as { requests: { messages: unknown[] }[] }
-    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
-    Assert.ok(lastMessages.includes('legacy prompt 1'))
-    Assert.ok(lastMessages.includes('fallback continuation prompt 2'))
-  })
-
-  test('Turn log turns written after the migration marker re-merge once with gate log turns in order', async () => {
-    const session = 'post-marker-remerge'
-    const inspect = async () =>
-      (await (
-        await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
-      ).json()) as { tables: Record<string, number> }
-    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-2', session })
-    Assert.equal(seeded.status, 200)
-
-    const migrated = await postTurn(running.base, session, {
-      prompt: 'gate log prompt 3',
-      request_id: 'seed3',
-    })
-    Assert.equal(migrated.status, 200)
-    Assert.ok(!migrated.body.includes('event: error'), migrated.body)
-
-    await fetch(running.base + '/test/exec', {
-      body: JSON.stringify({
-        session,
-        statements: [["DELETE FROM nanocode_gatelog_migrated WHERE migrated_at LIKE 'log %'"]],
-      }),
-      headers: authHeaders,
-      method: 'POST',
-    })
-    const appended = await seedLegacy(running.base, { fixture: 'worker-legacy-4', session })
-    Assert.equal(appended.status, 200)
-
-    await stopWorkerd(running)
-    running = await launchWorkerd(dir, Path.join(dir, 'config.capnp'))
-
-    const remerged = await postTurn(running.base, session, {
-      prompt: 'remerged prompt 5',
-      request_id: 'seed5',
-    })
-    Assert.equal(remerged.status, 200)
-    Assert.ok(!remerged.body.includes('event: error'), remerged.body)
-    const after = await inspect()
-    Assert.equal(after.tables.mws_gate_remerge, undefined)
-    const marks = after.tables.nanocode_gatelog_migrated!
-
-    await stopWorkerd(running)
-    running = await launchWorkerd(dir, Path.join(dir, 'config.capnp'))
-    const again = await postTurn(running.base, session, {
-      prompt: 'converged prompt 6',
-      request_id: 'seed6',
-    })
-    Assert.equal(again.status, 200)
-    Assert.equal((await inspect()).tables.nanocode_gatelog_migrated, marks)
-
-    const reqs = (await (
-      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
-    ).json()) as { requests: { messages: unknown[] }[] }
-    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
-    const order = [
-      'legacy prompt 1',
-      'legacy prompt 2',
-      'gate log prompt 3',
-      'turn log prompt 4',
-      'remerged prompt 5',
-      'converged prompt 6',
-    ].map((prompt) => lastMessages.indexOf(prompt))
-    Assert.ok(
-      order.every((at, index) => at >= 0 && (index === 0 || at > order[index - 1]!)),
-      lastMessages,
-    )
-  })
 
   test('WebSocket watcher receives published events and WebSocket hand attaches to session', async () => {
     const session = 'ws-parity'
@@ -1593,112 +1378,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     )
   })
 
-  test('bce3756 split-brain session is preserved intact by WorkerRunner and SessionMigration', async () => {
-    const session = 'bce3756-split'
-    const seeded = await seedLegacy(running.base, { fixture: 'worker-legacy-1', session })
-    Assert.equal(seeded.status, 200)
 
-    const tWindow = await postTurn(running.base, session, {
-      prompt: 'bce3756-window turn 2',
-      request_id: 'sb2',
-    })
-    Assert.equal(tWindow.status, 200)
-    Assert.ok(!tWindow.body.includes('event: error'), tWindow.body)
-
-    await fetch(running.base + '/test/exec', {
-      body: JSON.stringify({
-        session,
-        statements: [['DROP TABLE IF EXISTS nanocode_gatelog_migrated']],
-      }),
-      headers: authHeaders,
-      method: 'POST',
-    })
-
-    const restartFile = Path.join(dir, 'config.capnp')
-    await stopWorkerd(running)
-    running = await launchWorkerd(dir, restartFile)
-
-    const gsCheck = (await (
-      await fetch(running.base + '/test/migrate-gatestore', {
-        body: JSON.stringify({ session }),
-        headers: authHeaders,
-        method: 'POST',
-      })
-    ).json()) as { first: { status: string } }
-    Assert.equal(gsCheck.first.status, 'split_brain_preserved')
-
-    const t2 = await postTurn(running.base, session, {
-      prompt: 'post-repair turn 3',
-      request_id: 'sb3',
-    })
-    Assert.equal(t2.status, 200)
-    Assert.ok(!t2.body.includes('event: error'), t2.body)
-
-    const inspected = (await (
-      await fetch(running.base + '/test/inspect?session=' + session, { headers: authHeaders })
-    ).json()) as { tables: Record<string, number> }
-    Assert.ok((inspected.tables.mws_gate_bce3756 ?? 0) >= 1)
-    Assert.ok((inspected.tables.mws_gate ?? 0) >= 2)
-    Assert.ok((inspected.tables.nanocode_gatelog_migrated ?? 0) >= 1)
-
-    const reqs = (await (
-      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
-    ).json()) as { requests: { messages: unknown[] }[] }
-    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
-    Assert.ok(lastMessages.includes('legacy prompt 1'))
-    Assert.ok(lastMessages.includes('bce3756-window turn 2'))
-    Assert.ok(lastMessages.includes('post-repair turn 3'))
-
-    const eventsRes = await fetch(
-      running.base + '/sessions/' + session + '/events?after=0&limit=100',
-      { headers: authHeaders },
-    )
-    Assert.equal(eventsRes.status, 200)
-    const events = (await eventsRes.json()) as { events: unknown[] }
-    Assert.ok(events.events.length > 0)
-  })
-
-  test('AgentSession -> GateStore migration is one-shot, idempotent, and preserves full context', async () => {
-    const session = 'gatestore-mig'
-    for (let k = 1; k <= 3; k++) {
-      const res = await postTurn(running.base, session, {
-        prompt: 'session turn ' + k,
-        request_id: 'gs' + k,
-      })
-      Assert.equal(res.status, 200)
-      Assert.ok(!res.body.includes('event: error'), res.body)
-    }
-
-    const migrated = (await (
-      await fetch(running.base + '/test/migrate-gatestore', {
-        body: JSON.stringify({
-          continue_prompt: 'gatestore turn 4',
-          continue_request_id: 'gs4',
-          session,
-        }),
-        headers: authHeaders,
-        method: 'POST',
-      })
-    ).json()) as {
-      continued: { status?: string } | null
-      first: { gates?: number; status: string }
-      second: { status: string }
-    }
-
-    Assert.equal(migrated.first.status, 'migrated')
-    Assert.equal(migrated.first.gates, 3)
-    Assert.equal(migrated.second.status, 'already_migrated')
-    Assert.equal(migrated.continued?.status, 'completed')
-
-    const reqs = (await (
-      await fetch(running.base + '/test/requests?session=' + session, { headers: authHeaders })
-    ).json()) as { requests: { messages: unknown[] }[] }
-    const lastMessages = JSON.stringify(reqs.requests.at(-1)!.messages)
-    Assert.ok(lastMessages.includes('session turn 1'))
-    Assert.ok(lastMessages.includes('session turn 2'))
-    Assert.ok(lastMessages.includes('session turn 3'))
-    Assert.ok(lastMessages.includes('gatestore turn 4'))
-  })
 
   test('A Worker turn killed at or after its prompt gate is never reported queued and lost', async () => {
     type Run = { error: string | null; state: string | null; timeline: string[] }
@@ -1851,8 +1531,6 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       stale_blob_get: string
       stale_blob_put: string
       stale_deliver: string
-      stale_export: string
-      stale_mark: string
       stale_sql: string
       valid_blob_bytes: number[] | null
       valid_blob_put: string
@@ -1863,8 +1541,6 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.equal(fenced.stale_blob_put, 'stale')
     Assert.equal(fenced.stale_blob_get, 'stale')
     Assert.equal(fenced.stale_deliver, 'stale')
-    Assert.equal(fenced.stale_export, 'stale')
-    Assert.equal(fenced.stale_mark, 'stale')
     Assert.equal(fenced.remote_sql_threw_stale, true)
     Assert.equal(fenced.valid_blob_put, 'stored')
     Assert.deepEqual(fenced.valid_blob_bytes, [4, 5, 6])

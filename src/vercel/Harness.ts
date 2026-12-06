@@ -106,9 +106,8 @@ type Rotating = {
   key: string
 }
 
-type Layout = { gates: Gates; migrating: boolean }
+type Layout = { gates: Gates }
 
-const turnLogTables = ['nanocode_checkpoint', 'nanocode_log']
 
 const gateWrite = (transaction: Journal.Transaction) => transaction.operation === 'mws_gate'
 
@@ -280,7 +279,6 @@ export type Session = {
 }
 
 export type Rotate = {
-  carry?: boolean | undefined
   events: number
   growth?: number | undefined
   sessions(): Pick<DurableSessions, 'inspect' | 'send' | 'start'>
@@ -455,7 +453,6 @@ export function create(options: create.Options = {}): create.ReturnType {
         await (
           options.module ??
           (options.codeMode === false &&
-          !layout.migrating &&
           session.provider === 'claude' &&
           !handed &&
           !options.logQuery
@@ -466,8 +463,6 @@ export function create(options: create.Options = {}): create.ReturnType {
         {
           log_retained_turns: gates.retained_turns,
           resume: true,
-          ...(layout.migrating ? { log_migrate_unfinished: true } : {}),
-          ...(options.gateLog?.snapshots ? { gate_snapshots: true } : {}),
           published: (events) => {
             for (const logged of events) {
               const call = modelCall(logged)
@@ -662,11 +657,6 @@ export function create(options: create.Options = {}): create.ReturnType {
             },
           )
       } catch (error) {
-        if (layout.migrating)
-          throw new MigrationError(
-            `the gate log runtime did not open: ${error instanceof Error ? error.message : String(error)}`,
-            { cause: error },
-          )
         if (error instanceof Contracts.HostFailureError && error.permanent)
           throw new Fatal(`nanocode refused its configuration: ${error.message}`)
         throw error
@@ -675,7 +665,6 @@ export function create(options: create.Options = {}): create.ReturnType {
         executor.claim(runtime)
         await runtime.attach(handName, connection)
       }
-      if (layout.migrating) await migrate(journal, runtime, counts, { gates })
       counts.open_ms = performance.now() - opening
       if (arrived) {
         if (!plan && !wallet && !options.endpoint) void Gateway.preconnect()
@@ -930,15 +919,13 @@ export function create(options: create.Options = {}): create.ReturnType {
       const payer = chosen?.provider ? chosen.payer : undefined
       const recorded = recordedSession(ctx.state())
       const rotation = gateLog.rotate
-      const layout = ((): Layout => {
-        if (!recorded && rotated?.session.gates)
-          return { gates: rotated.session.gates, migrating: false }
-        const gates = recorded
-          ? (recorded.gates ?? Journal.base(ctx.state())?.gates)
-          : { retained_turns: gateLog.retainedTurns }
-        if (gates) return { gates, migrating: false }
-        return { gates: { retained_turns: gateLog.retainedTurns }, migrating: true }
-      })()
+      const layout: Layout = {
+        gates:
+          (!recorded && rotated?.session.gates) ||
+          (recorded
+            ? (recorded.gates ?? Journal.base(ctx.state())?.gates ?? { retained_turns: gateLog.retainedTurns })
+            : { retained_turns: gateLog.retainedTurns }),
+      }
       await Journal.load(ctx.world, ctx.state())
       const workspaceSetup = { active: false }
       const journal = Journal.create(ctx, {
@@ -946,14 +933,13 @@ export function create(options: create.Options = {}): create.ReturnType {
           setupWrite(transaction) || (workspaceSetup.active && transaction.kind === 'store'),
         fold: true,
         places: gateWrite,
-        ...(layout.migrating ? { deferred: true } : {}),
         replicas: options.replicas,
       })
       const replay_ms = performance.now() - started
       const counts: Counts = { model_requests: 0, tool_calls: 0, models: [], open_ms: 0 }
       const reusable = (() => {
         const retained = journal.retained as Warm | undefined
-        if (retained?.owner === owner && !layout.migrating) return retained
+        if (retained?.owner === owner) return retained
         retained?.dispose()
         return undefined
       })()
@@ -1154,7 +1140,6 @@ export declare namespace create {
       durableSubagents?: boolean
       retainedTurns: number
       rotate?: Rotate | undefined
-      snapshots?: boolean
     }
     gateway?: 'vercel'
     github?: {
@@ -1405,7 +1390,7 @@ async function adopt(
     })()
     await journal.seed(transactions, {
       ...(rotated.session.gates ? { base: { gates: rotated.session.gates } } : {}),
-      ...(rotation.carry !== false ? { carry: true } : {}),
+      carry: true,
       ...(rotated.seed ? { written: rotated.seed } : {}),
     })
   }
@@ -1853,69 +1838,6 @@ async function callTool(
     ctx.halt?.(error)
     throw error
   }
-}
-
-async function migrate(
-  journal: Journal.Journal,
-  runtime: AgentRuntime.AgentRuntime,
-  counts: Counts,
-  options: { gates: Gates },
-): Promise<void> {
-  const started = performance.now()
-  const refuse = (error: unknown) => {
-    const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-    counts.migration = {
-      outcome: 'refused',
-      duration_ms: performance.now() - started,
-      error: message,
-    }
-    return error instanceof MigrationError ? error : new MigrationError(message, { cause: error })
-  }
-  const dropped = await (async () => {
-    await runtime.pending(scope)
-    const [tables, marker] = await journal.transaction(
-      'log',
-      'migrated',
-      [
-        [
-          `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${turnLogTables.map(() => '?').join(', ')})`,
-          ...turnLogTables,
-        ],
-        [
-          "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_gatelog_migrated'",
-        ],
-      ],
-      'read',
-    )
-    const found = (tables ?? []).map((row) => String(row[0]))
-    const logged = found.includes('nanocode_log')
-      ? Number(
-          (
-            await journal.transaction(
-              'log',
-              'migrated',
-              [['SELECT count(*) FROM nanocode_log']],
-              'read',
-            )
-          )[0]?.[0]?.[0],
-        )
-      : 0
-    if (logged > 0 && !Number(marker?.[0]?.[0]))
-      throw new MigrationError(
-        `the gate log did not verify the ${logged} turn log rows, so the session stays on the journal layout`,
-      )
-    return found
-  })().catch((error: unknown) => {
-    throw refuse(error)
-  })
-
-  try {
-    await journal.rebase({ base: { gates: options.gates }, drop: dropped })
-  } catch (error) {
-    if (error instanceof Journal.BaseMismatchError) throw refuse(error)
-    throw error
-  }
-  counts.migration = { outcome: 'migrated', duration_ms: performance.now() - started }
 }
 
 function arrival(ctx: DriveContext, signal: AbortSignal): Promise<void> {

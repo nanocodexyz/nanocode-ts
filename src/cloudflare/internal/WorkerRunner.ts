@@ -392,7 +392,6 @@ export async function runTurn(options: runTurn.Options): Promise<TurnResult> {
   const memoryBudget = options.memoryBudget ?? Sql.valueLimitBytes
   const runtime = await AgentRuntime.instantiate(options.wasm, noLocalSql, {
     gate_shard: GateStore.shardHost(options.store),
-    ...(options.gateSnapshots ? { gate_snapshots: true } : {}),
     // A Worker holds no pending turns of its own: write each prompt before reporting it running.
     log_acknowledge_started: options.acknowledgeStarted ?? true,
     live: options.live ?? (() => {}),
@@ -452,7 +451,6 @@ export declare namespace runTurn {
     codeMode?: boolean | undefined
     dispatch: Contracts.RuntimeOptions['dispatch']
     endpoint?: string | undefined
-    gateSnapshots?: boolean | undefined
     instructions?: string | undefined
     live?: Contracts.HostOptions['live'] | undefined
     logQuery?: boolean | undefined
@@ -523,7 +521,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
   const idleMs = options.idleMs ?? defaultIdleMs
   const maxWarmSessions = options.maxWarmSessions ?? defaultMaxWarmSessions
   const retireBytes = options.retireBytes ?? defaultRetireBytes
-  const gateSnapshots = options.gateSnapshots ?? true
   const acknowledgeStarted = options.acknowledgeStarted ?? false
   const staticConfigSuffix = JSON.stringify([
     options.codeMode ?? false,
@@ -816,7 +813,6 @@ export function create<E extends Env>(options: create.Options<E>): create.Return
               })
               const runtime = await AgentRuntime.instantiate(options.wasm, noLocalSql, {
                 gate_shard: GateStore.shardHost(store),
-                ...(gateSnapshots ? { gate_snapshots: true } : {}),
                 log_acknowledge_started: acknowledgeStarted,
                 live: (events) => ref.live?.(events),
                 log_restarts: 4,
@@ -973,7 +969,6 @@ export declare namespace create {
     autoCompactWindowTokens?: number | undefined
     codeMode?: boolean | undefined
     egress(env: E): App.PrivateBinding
-    gateSnapshots?: boolean | undefined
     idleMs?: number | undefined
     instructions?: string | undefined
     logQuery?: boolean | undefined

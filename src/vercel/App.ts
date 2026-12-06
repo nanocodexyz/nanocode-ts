@@ -217,7 +217,6 @@ export function create(options: create.Options) {
     gateLog: {
       retainedTurns: gateLog?.retainedTurns ?? Harness.defaultRetainedTurns,
       rotate: {
-        carry: gateLog?.rotate?.carry,
         events: gateLog?.rotate?.events ?? Harness.defaultRotateEvents,
         growth: gateLog?.rotate?.growth,
         sessions: () => agent.sessions,
@@ -679,7 +678,7 @@ export declare namespace create {
     gateLog?: {
       retainedTurns: number
       rotate?:
-        | { carry?: boolean | undefined; events: number; growth?: number | undefined }
+        | { events: number; growth?: number | undefined }
         | undefined
     }
     harnesses: SelectionHarness[]
