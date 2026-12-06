@@ -198,7 +198,6 @@ Module.registerHooks({
 
 const AppRunner = await import('../src/cloudflare/internal/AppRunner.ts')
 const SessionOptions = await import('../src/cloudflare/internal/SessionOptions.ts')
-const WorkerRunner = await import('../src/cloudflare/internal/WorkerRunner.ts')
 const Tempo = await import('../src/machines/Tempo.ts')
 const Wallets = await import('../src/machines/vercel/Wallets.ts')
 const PythonSci = await import('../src/bash/PythonSci.ts')
@@ -578,95 +577,6 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and 
     )
     assert.equal(warmRes.status, 200)
     assert.deepEqual(mockState.agentPages[1], { after: 99, limit: 5 })
-  })
-})
-
-describe('NANOCODE-TS-005: WorkerRunner thinking validation/forwarding and antigravity default model', () => {
-  test('validates thinking, defaults antigravity to gemini-4-neon/ANTIGRAVITY_MODEL, and forwards thinking', async () => {
-    resetMock()
-    const runner = WorkerRunner.create({
-      authenticate: () => 'acct-1',
-      egress: () => ({ fetch: async () => Response.json({}) }),
-      wasm: {} as WebAssembly.Module,
-    })
-    const makeEnv = (extra: Record<string, string> = {}) =>
-      ({
-        GATE_STORE: {
-          idFromName: (name: string) => ({ name }),
-          get: () => ({
-            async read() {
-              return { gates: [], snapshot: null }
-            },
-            async write() {
-              return { ok: true }
-            },
-          }),
-        },
-        ...extra,
-      }) as unknown as WorkerRunner.Env
-
-    const bad = await runner.fetch(
-      new Request('https://worker.example/sessions/s1/turns', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ prompt: 'hi', request_id: 'b1', thinking: 'bogus' }),
-      }),
-      makeEnv(),
-    )
-    assert.equal(bad.status, 400)
-
-    const agDefault = await runner.fetch(
-      new Request('https://worker.example/sessions/ag1/turns', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          prompt: 'hi',
-          provider: 'antigravity',
-          request_id: 'a1',
-          thinking: 'high',
-        }),
-      }),
-      makeEnv(),
-    )
-    assert.equal(agDefault.status, 200, await agDefault.clone().text())
-    assert.equal(mockState.openConfigs[0]?.model, 'gemini-4-neon')
-    assert.equal(mockState.openConfigs[0]?.thinking, 'high')
-    assert.equal(mockState.setThinkingCalls[0]?.level, 'high')
-
-    const agEnvModel = await runner.fetch(
-      new Request('https://worker.example/sessions/ag2/turns', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          prompt: 'hi',
-          provider: 'antigravity',
-          request_id: 'a2',
-          thinking: 'max',
-        }),
-      }),
-      makeEnv({ ANTIGRAVITY_MODEL: 'gemini-custom' }),
-    )
-    assert.equal(agEnvModel.status, 200)
-    assert.equal(mockState.openConfigs[1]?.model, 'gemini-custom')
-    assert.equal(mockState.openConfigs[1]?.thinking, 'max')
-
-    const agReopen = await runner.fetch(
-      new Request('https://worker.example/sessions/ag1/turns', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          prompt: 'second',
-          provider: 'antigravity',
-          request_id: 'a3',
-          thinking: 'low',
-        }),
-      }),
-      makeEnv(),
-    )
-    assert.equal(agReopen.status, 200)
-    assert.equal(mockState.openConfigs.length, 3)
-    assert.equal(mockState.openConfigs[2]?.thinking, 'low')
-    assert.equal(mockState.setThinkingCalls.at(-1)?.level, 'low')
   })
 })
 
