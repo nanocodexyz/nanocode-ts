@@ -932,11 +932,6 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.ok(cancelRes.status === 200 || cancelRes.status === 202)
   })
 
-
-
-
-
-
   test('WebSocket watcher receives published events and WebSocket hand attaches to session', async () => {
     const session = 'ws-parity'
     const wsBase = running.base.replace(/^http:/, 'ws:')
@@ -1377,8 +1372,6 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       JSON.stringify(coldPayload),
     )
   })
-
-
 
   test('A Worker turn killed at or after its prompt gate is never reported queued and lost', async () => {
     type Run = { error: string | null; state: string | null; timeline: string[] }

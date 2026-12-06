@@ -677,9 +677,7 @@ export declare namespace create {
     durability?: 'on' | 'strict'
     gateLog?: {
       retainedTurns: number
-      rotate?:
-        | { events: number; growth?: number | undefined }
-        | undefined
+      rotate?: { events: number; growth?: number | undefined } | undefined
     }
     harnesses: SelectionHarness[]
     marks?: boolean

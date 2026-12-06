@@ -108,7 +108,6 @@ type Rotating = {
 
 type Layout = { gates: Gates }
 
-
 const gateWrite = (transaction: Journal.Transaction) => transaction.operation === 'mws_gate'
 
 const setupOperations = new Set(['format', 'mws_claim', 'mws_put_record', 'mws_put_template'])
@@ -923,7 +922,8 @@ export function create(options: create.Options = {}): create.ReturnType {
         gates:
           (!recorded && rotated?.session.gates) ||
           (recorded
-            ? (recorded.gates ?? Journal.base(ctx.state())?.gates ?? { retained_turns: gateLog.retainedTurns })
+            ? (recorded.gates ??
+              Journal.base(ctx.state())?.gates ?? { retained_turns: gateLog.retainedTurns })
             : { retained_turns: gateLog.retainedTurns }),
       }
       await Journal.load(ctx.world, ctx.state())

@@ -3815,8 +3815,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             ),
           )
         const meta = await stub.readMeta({ scope })
-        if (!meta.has_gates)
-          return json({ agents: [], next_after_agent_id: null })
+        if (!meta.has_gates) return json({ agents: [], next_after_agent_id: null })
         const runtime = await openReadOnlyRuntime(meta, env, params)
         try {
           return json(

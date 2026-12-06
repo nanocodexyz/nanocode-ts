@@ -35,7 +35,6 @@ function child(args: readonly string[]): {
 const turns = (from: number, to: number) =>
   Array.from({ length: to - from + 1 }, (_, n) => 'Turn ' + (from + n) + ': go on.')
 
-
 test('an unadopted rotated successor recovers a prompt stranded on its completed predecessor', () => {
   const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-carry-'))
   try {
