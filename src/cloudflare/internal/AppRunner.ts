@@ -2055,6 +2055,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let appliedThinking = descriptor.thinking
     const sliceStartedAt = Date.now()
     let sliceSteps = 0
+    const persisted = new Set<string>()
     try {
       for (;;) {
         if (driveEntry.evicting) throw new Error('session evicted')
@@ -2117,6 +2118,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             scope,
             sessionId,
           })
+          persisted.add(activeId)
         }
         if (driven.finished && ref.cancelled.has(activeId)) {
           ref.cancelled.delete(activeId)
@@ -2187,7 +2189,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       await releaseChildAlarm(ref)
       const found = await runtime.turn(scope, requestId)
       if (!found) throw new Error(`turn ${requestId} finished without a report`)
-      if (!unfinishedStatuses.has(found.report.status)) {
+      if (!unfinishedStatuses.has(found.report.status) && !persisted.has(requestId)) {
         await persistTurnReport({
           env: ref.env,
           epoch: ref.epoch,
