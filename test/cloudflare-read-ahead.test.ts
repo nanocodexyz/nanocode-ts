@@ -135,3 +135,64 @@ test('an open read list packs and runs again with its byte parameters', () => {
   assert.deepEqual(ahead[0]!.rows, [[['row']]])
   assert.equal(Lease.packOpenReads([]), undefined)
 })
+
+test('readAhead skips oversized live gate blobs when they exceed maxBytes', () => {
+  const bigBody = new Uint8Array(2048).fill(7).buffer
+  const executedSql: string[] = []
+  const store: Lease.transaction.Store = {
+    storage: undefined as never,
+    transaction(_kind, _operation, statements) {
+      for (const [sql] of statements) executedSql.push(sql)
+      return statements.map(([sql]) => {
+        if (sql.includes('nanocode_formats')) return [['1']]
+        if (sql.includes('sqlite_master')) return [['1']]
+        if (sql.includes('FROM mws_root WHERE id')) return [['42']]
+        if (sql.includes('COALESCE(SUM(length(g.body)), 0)')) return [[8192]]
+        if (sql.includes('COALESCE(SUM(length(body)), 0)')) return [[8192]]
+        if (sql.includes('FROM mws_gate')) return [['1', bigBody]]
+        if (sql.includes('FROM mws_template')) return []
+        return []
+      })
+    },
+  }
+  const tables = new Set(['mws_gate', 'mws_root', 'mws_template', 'nanocode_formats'])
+  const ahead = Lease.readAhead(store, {
+    maxBytes: 1024,
+    session_id: 'sess-large',
+    tables,
+  })
+  // Oversized live gates and templates must not even be fetched into DO memory
+  assert.equal(
+    executedSql.some((sql) => sql.includes('SELECT CAST(g.id - m.slot')),
+    false,
+  )
+  assert.equal(
+    executedSql.some((sql) => sql.includes('SELECT digest, body FROM mws_template WHERE length')),
+    false,
+  )
+  // Small metadata reads (format, records, root) are still included
+  assert.ok(ahead.length >= 3)
+})
+
+test('openReadAhead skips learned gate body reads and oversized results above maxBytes', () => {
+  const packed = Lease.packOpenReads([
+    { kind: 'log', statements: [['SELECT id, body FROM mws_gate ORDER BY id']] },
+    { kind: 'log', statements: [['SELECT 1']] },
+  ])!
+  const executedSql: string[] = []
+  const store: Lease.transaction.Store = {
+    storage: undefined as never,
+    transaction(_kind, _operation, statements) {
+      for (const [sql] of statements) executedSql.push(sql)
+      return statements.map(([sql]) => {
+        if (sql.includes('COALESCE(SUM(length(body)), 0)')) return [[10_000]]
+        if (sql === 'SELECT 1') return [[1]]
+        return [['unexpected', new Uint8Array(10_000).buffer]]
+      })
+    },
+  }
+  const ahead = Lease.openReadAhead(store, packed, { maxBytes: 1024 })
+  assert.equal(executedSql.includes('SELECT id, body FROM mws_gate ORDER BY id'), false)
+  assert.equal(ahead.length, 1)
+  assert.deepEqual(ahead[0]!.rows, [[[1]]])
+})

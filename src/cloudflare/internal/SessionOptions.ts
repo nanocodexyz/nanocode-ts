@@ -107,6 +107,7 @@ export const runtimeFloorBytes = 4 * 1024 * 1024
 export const runtimeJsOverheadBytes = 1_572_864
 export const workspaceShellOverheadBytes = 4 * 1024 * 1024
 export const snapshotGates = 96
+export const snapshotBytes = 4 * 1024 * 1024
 
 export function codexOptions(
   descriptor: App.SessionDescriptor,

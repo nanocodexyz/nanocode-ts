@@ -1579,6 +1579,7 @@ export function compose<E extends Env>(
     async readOpen(request: {
       request_id?: string | undefined
       scope: string
+      skip_read_ahead?: boolean | undefined
     }): Promise<AppRunner.ReadMeta | Lease.Deleted> {
       if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
@@ -1607,7 +1608,7 @@ export function compose<E extends Env>(
           ...(this.cancelled.has(request.request_id) ? { active_cancelled: true } : {}),
         }
       }
-      if (!meta.has_gates || meta.session_id === undefined) return meta
+      if (request.skip_read_ahead || !meta.has_gates || meta.session_id === undefined) return meta
       return {
         ...meta,
         read_ahead: Lease.readAhead(this.store, {
