@@ -1610,6 +1610,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (existing) return existing
       let owner: unknown = null
       const proxy = {
+        cancel(id: number) {
+          const cancelling = ref.stub.handCancel({ epoch: ref.epoch, id }).catch(() => undefined)
+          ref.handCancels.add(cancelling)
+          void cancelling.finally(() => ref.handCancels.delete(cancelling))
+        },
         catalog: undefined,
         claim(next: unknown) {
           owner = next
