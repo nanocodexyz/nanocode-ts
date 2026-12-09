@@ -53,6 +53,8 @@ export type ChildNotice = {
   turn: Contracts.ChildTurn
 }
 
+export type Deleted = { kind: 'deleted' }
+
 export type DeliverEventsRequest = {
   epoch: number
   live?: Contracts.LoggedEvent[] | undefined
@@ -70,6 +72,7 @@ export type HandExecuteRequest = {
 }
 
 export type HandExecuteResult =
+  | Deleted
   | Stale
   | { error: string; kind: 'refused' }
   | { kind: 'result'; value: unknown }
@@ -124,6 +127,11 @@ const boundKeys = [
   'turn_shape',
 ] as const
 
+export function alive<T>(result: Deleted | T): T {
+  if (deleted(result)) throw new DeletedError()
+  return result
+}
+
 export function bound(metadata: Metadata.Metadata, options: bound.Options): Record<string, string> {
   const values: Record<string, string> = {}
   const authority = metadata.get('authority')
@@ -141,6 +149,18 @@ export declare namespace bound {
 
 export function current(metadata: Metadata.Metadata): number {
   return Number(metadata.get(epochKey) ?? '0')
+}
+
+function deleted(value: unknown): value is Deleted {
+  return typeof value === 'object' && value !== null && 'kind' in value && value.kind === 'deleted'
+}
+
+export class DeletedError extends Error {
+  override name = 'Lease.DeletedError'
+
+  constructor() {
+    super('session deleted')
+  }
 }
 
 export function get(blobs: Blobs.Blobs, options: get.Options): get.ReturnType {

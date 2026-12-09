@@ -24,10 +24,12 @@ export type Host = Contracts.SqlHost & {
 }
 
 export type Stub = {
-  blobGet(request: Lease.get.Request): Promise<Lease.get.ReturnType>
-  blobPut(request: Lease.put.Request): Promise<Lease.put.ReturnType>
-  sqlRead?(request: Lease.read.Request): Promise<Lease.read.ReturnType>
-  sqlTransaction(request: Lease.transaction.Request): Promise<Lease.transaction.ReturnType>
+  blobGet(request: Lease.get.Request): Promise<Lease.Deleted | Lease.get.ReturnType>
+  blobPut(request: Lease.put.Request): Promise<Lease.Deleted | Lease.put.ReturnType>
+  sqlRead?(request: Lease.read.Request): Promise<Lease.Deleted | Lease.read.ReturnType>
+  sqlTransaction(
+    request: Lease.transaction.Request,
+  ): Promise<Lease.Deleted | Lease.transaction.ReturnType>
 }
 
 export function blobs(
@@ -37,13 +39,13 @@ export function blobs(
   const current = typeof stub === 'function' ? stub : () => stub
   return {
     async get(key: string): Promise<Uint8Array | null> {
-      const found = await current().blobGet({ epoch: options.epoch, key })
+      const found = Lease.alive(await current().blobGet({ epoch: options.epoch, key }))
       if (found.kind === 'stale')
         throw new StaleLeaseError({ current: found.epoch, epoch: options.epoch })
       return found.bytes
     },
     async put(key: string, bytes: Uint8Array): Promise<void> {
-      const stored = await current().blobPut({ bytes, epoch: options.epoch, key })
+      const stored = Lease.alive(await current().blobPut({ bytes, epoch: options.epoch, key }))
       if (stored.kind === 'stale')
         throw new StaleLeaseError({ current: stored.epoch, epoch: options.epoch })
     },
@@ -131,19 +133,21 @@ export function create(
       const clearPending = writesGate ? attached?.clear_pending_turn : undefined
       const alarmMs =
         attached?.alarm_ms === null ? (writesGate ? null : undefined) : attached?.alarm_ms
-      const result = await current().sqlTransaction({
-        ...(access === undefined ? {} : { access }),
-        ...(alarmMs === undefined ? {} : { alarm_ms: alarmMs }),
-        ...(attached?.bind === undefined ? {} : { bind: attached.bind }),
-        ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
-        epoch: options.epoch,
-        kind,
-        ...(openReads === undefined ? {} : { open_reads: openReads }),
-        operation,
-        ...(attached?.session_id === undefined ? {} : { session_id: attached.session_id }),
-        ...(attached?.set_metadata === undefined ? {} : { set_metadata: attached.set_metadata }),
-        statements,
-      })
+      const result = Lease.alive(
+        await current().sqlTransaction({
+          ...(access === undefined ? {} : { access }),
+          ...(alarmMs === undefined ? {} : { alarm_ms: alarmMs }),
+          ...(attached?.bind === undefined ? {} : { bind: attached.bind }),
+          ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
+          epoch: options.epoch,
+          kind,
+          ...(openReads === undefined ? {} : { open_reads: openReads }),
+          operation,
+          ...(attached?.session_id === undefined ? {} : { session_id: attached.session_id }),
+          ...(attached?.set_metadata === undefined ? {} : { set_metadata: attached.set_metadata }),
+          statements,
+        }),
+      )
       if (result.kind === 'stale')
         throw new StaleLeaseError({ current: result.epoch, epoch: options.epoch })
       if (result.kind === 'error') rethrowSqlError(result)
@@ -185,7 +189,7 @@ function readKey(kind: Contracts.SqlKind, statements: readonly Contracts.Stateme
  * (once, or every time for a shared answer); every other transaction goes over sqlRead.
  */
 export function readOnly(
-  stub: { sqlRead(request: Lease.read.Request): Promise<Lease.read.ReturnType> },
+  stub: { sqlRead(request: Lease.read.Request): Promise<Lease.Deleted | Lease.read.ReturnType> },
   options: readOnly.Options,
 ): Contracts.SqlHost {
   if (!Number.isSafeInteger(options.valueLimit) || options.valueLimit <= 0)
@@ -207,7 +211,7 @@ export function readOnly(
           return read.rows
         }
       }
-      const result = await stub.sqlRead({ kind, operation, statements })
+      const result = Lease.alive(await stub.sqlRead({ kind, operation, statements }))
       if (result.kind === 'error') rethrowSqlError(result)
       return result.rows
     },
