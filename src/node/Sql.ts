@@ -70,6 +70,7 @@ export function open(path: string, options: Options = {}): Host {
     throw error
   }
 
+  const bindsNumbered = numbered(db)
   type Entry = { statement: Prepared; arrays: boolean; order: number[] | undefined }
   const prepared = new Map<string, Entry>()
   const prepare = (query: string) => {
@@ -77,21 +78,13 @@ export function open(path: string, options: Options = {}): Host {
     if (!entry) {
       let statement = db.prepare(query)
       const arrays = typeof statement.setReturnArrays === 'function'
-      let order: number[] | undefined
+      const renumbered = bindsNumbered ? undefined : renumber(query)
+      let text = renumbered?.query ?? query
+      if (!arrays && /^\s*(select|with|values)\b/i.test(text))
+        text = 'SELECT * FROM (' + text.replace(/;\s*$/, '') + ')'
+      if (text !== query) statement = db.prepare(text)
       if (arrays) statement.setReturnArrays!(true)
-      else {
-        // Node before 22.16 has no setReturnArrays and cannot bind a numbered parameter used
-        // twice (?1 ... ?1), so number the parameters anew and repeat their values, and run a
-        // row-returning query as a subquery, which makes SQLite rename repeated column names
-        // (a, a:1) in order instead of dropping them from the object rows.
-        const numbered = renumber(query)
-        let text = numbered?.query ?? query
-        order = numbered?.order
-        if (/^\s*(select|with|values)\b/i.test(text))
-          text = 'SELECT * FROM (' + text.replace(/;\s*$/, '') + ')'
-        if (text !== query) statement = db.prepare(text)
-      }
-      entry = { statement, arrays, order }
+      entry = { statement, arrays, order: renumbered?.order }
       prepared.set(query, entry)
     }
     return entry
@@ -155,6 +148,18 @@ function wal(db: Database, busyTimeoutMs: number) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
     }
   }
+}
+
+function numbered(db: Database) {
+  let row: Row | undefined
+  try {
+    row = db.prepare('SELECT ?2 AS a, ?1 AS b, ?2 AS c').all(1, 2)[0]
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'ERR_SQLITE_ERROR') return false
+    throw error
+  }
+  const values = Array.isArray(row) ? row : row && Object.values(row)
+  return values?.join() === '2,1,2'
 }
 
 /** Rewrites ?N parameters to plain ?, returning which value each one takes, or undefined. */
