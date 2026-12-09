@@ -1429,8 +1429,7 @@ fn codex_harness(
             Some(tokens) => codex.custom_tool_output_tokens(tokens.get() as usize),
             None => codex,
         };
-        let custom = !Model::ALL.contains(&codex.selected_model());
-        let codex = if compact_instructions && custom {
+        let codex = if compact_instructions {
             codex.compact_instructions()
         } else {
             codex
