@@ -288,6 +288,44 @@ function handRequestKey(hand: string, runtime: string, id: number): string {
   return `${hand}\0${runtime}\0${id}`
 }
 
+function isFatalHandFailure(failure: string): boolean {
+  return /max_frame_bytes|JSON text frames|deadline elapsed|refused|session deleted/i.test(failure)
+}
+
+function eventsShowProgress(events: readonly Contracts.LoggedEvent[]): boolean {
+  for (const entry of events) {
+    const raw = entry.event
+    let outer: Record<string, unknown> | undefined
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw) as unknown
+        if (parsed && typeof parsed === 'object') outer = parsed as Record<string, unknown>
+      } catch {
+        continue
+      }
+    } else if (raw && typeof raw === 'object') {
+      outer = raw as Record<string, unknown>
+    }
+    if (!outer) continue
+    const inner =
+      outer.source === 'agent' && outer.event && typeof outer.event === 'object'
+        ? (outer.event as Record<string, unknown>)
+        : outer
+    const type = inner.type
+    if (type === 'turn.completed' || type === 'assistant.message') return true
+    if (type === 'model.call.completed') {
+      const payload = inner.payload as { usage?: { output_tokens?: unknown } } | undefined
+      if (typeof payload?.usage?.output_tokens === 'number' && payload.usage.output_tokens > 0)
+        return true
+    }
+    if (type === 'tool.result') {
+      const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
+      if (!text.includes('interrupted by a host crash')) return true
+    }
+  }
+  return false
+}
+
 function runtimeOf(catalog: string | undefined): string | undefined {
   if (!catalog) return undefined
   try {
@@ -568,6 +606,7 @@ export function compose<E extends Env>(
 ): create.ReturnType<E> {
   const remoteRunner = composeOptions?.remoteRunner === true
   const selfPrefix = (options.selfPathPrefix ?? '').replace(/\/+$/, '')
+  const effectiveMaxCrashRecoveries = options.maxCrashRecoveries ?? 5
   const effectiveMaxHandDeadlineExtendMs =
     options.maxHandDeadlineExtendMs ?? maxHandDeadlineExtendMs
   const effectiveRecoveryDelayMs = options.recoveryDelayMs ?? recoveryDelayMs
@@ -741,6 +780,7 @@ export function compose<E extends Env>(
         this.leaseHeartbeatAt = null
         this.leaseActiveAt = null
         this.leaseRequestId = null
+        this.metadata.set('recovery_handoff', '1')
       } else if (request.delay_ms === 0 && (this.recovering || this.isLeaseActive())) {
         return
       }
@@ -843,6 +883,22 @@ export function compose<E extends Env>(
         session_name: authority.session_name,
         subscription: false,
       }
+      const isHandoff = this.metadata.get('recovery_handoff') === '1'
+      if (isHandoff) this.metadata.delete('recovery_handoff')
+      const prevFailures = Number(this.metadata.get('recovery_failures') ?? '0') || 0
+      const nextFailures = isHandoff ? prevFailures : prevFailures + 1
+      if (!isHandoff) {
+        this.metadata.set('recovery_failures', String(nextFailures))
+        if (nextFailures >= effectiveMaxCrashRecoveries + 2) {
+          await this.failCrashLoopLocally(authority.account_id)
+          return
+        }
+      }
+      const restoreFailures = () => {
+        if (this.deleted || isHandoff) return
+        if (prevFailures > 0) this.metadata.set('recovery_failures', String(prevFailures))
+        else this.metadata.delete('recovery_failures')
+      }
       if (remoteRunner) {
         let state: 'busy' | 'done' = 'done'
         try {
@@ -853,7 +909,11 @@ export function compose<E extends Env>(
             scope: ownerScope,
             stub: this,
           })
-          if (state === 'busy') await this.writeAlarm(Date.now() + recoveryDelayMs)
+          if (this.deleted) return
+          if (state === 'busy') await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
+        } catch {
+          if (!this.deleted) await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
+          state = 'busy'
         } finally {
           if (state !== 'busy') await runner.evict(authority.account_id, authority.session_name)
         }
@@ -864,10 +924,7 @@ export function compose<E extends Env>(
           'AgentSession requires env.SELF service binding to dispatch recover to the stateless Worker (in-DO runner execution is disabled)',
         )
       }
-      // Arm a safety recovery alarm before dispatching to the stateless Worker so that if the
-      // Worker isolate dies mid-stream, the DO still retries recovery. Keep the HTTP stream open
-      // for the recovery slice so Cloudflare Workers never enforces the 30s ctx.waitUntil limit.
-      const safetyAlarmAt = Date.now() + recoveryDelayMs
+      const safetyAlarmAt = Date.now() + effectiveRecoveryDelayMs
       await this.writeAlarm(safetyAlarmAt)
       const controller = new AbortController()
       const hardCap = setTimeout(() => controller.abort(), recoverHardCapMs)
@@ -876,6 +933,7 @@ export function compose<E extends Env>(
       let aborted = false
       let failed = false
       let capacity = false
+      let busyActive = false
       try {
         const response = await this.dispatchSelf(
           'recover',
@@ -920,10 +978,14 @@ export function compose<E extends Env>(
             reader.releaseLock()
           }
           if (controller.signal.aborted) aborted = true
-          else completed = tail.includes('"dispatched":true')
+          else {
+            completed = tail.includes('"dispatched":true')
+            busyActive = tail.includes('"busy_active":true')
+          }
         } else {
           const text = await response.text()
           completed = text.includes('"dispatched":true')
+          busyActive = text.includes('"busy_active":true')
         }
       } catch {
         if (controller.signal.aborted) {
@@ -936,6 +998,7 @@ export function compose<E extends Env>(
         clearTimeout(hardCap)
       }
       if (this.deleted) return
+      if (capacity || busyActive) restoreFailures()
       if (aborted || failed || !completed) {
         this.leaseHeartbeatAt = null
         this.leaseActiveAt = null
@@ -962,14 +1025,93 @@ export function compose<E extends Env>(
       this.leaseHeartbeatAt = null
       this.leaseActiveAt = null
       this.leaseRequestId = null
-      if (this.alarmAt === null) return
+      if (this.deleted) return
       this.alarmAt = null
       await this.ctx.storage.deleteAlarm()
     }
 
     private async writeAlarm(at: number): Promise<void> {
+      if (this.deleted) return
       this.alarmAt = at
       await this.ctx.storage.setAlarm(at)
+    }
+
+    private async failCrashLoopLocally(account: string): Promise<void> {
+      if (this.deleted) return
+      const message = 'turn failed after repeated host crashes during recovery'
+      const ids = new Set<string>()
+      const activeId =
+        this.metadata.get('active_request_id') ?? this.leaseRequestId ?? this.lastActiveRequestId
+      if (activeId) ids.add(activeId)
+      for (const pending of this.pendingTurns(ownerScope)) ids.add(pending.request_id)
+      const childRaw = this.metadata.get('child')
+      const childTurnRaw = this.metadata.get('child_turn')
+      let childInfo: { parent?: string; spec?: { session_id?: string } } | undefined
+      let childRequestId: string | undefined
+      if (childRaw) {
+        try {
+          childInfo = JSON.parse(childRaw) as { parent?: string; spec?: { session_id?: string } }
+        } catch {}
+      }
+      if (childTurnRaw) {
+        try {
+          const parsed = JSON.parse(childTurnRaw) as { request_id?: unknown }
+          if (typeof parsed.request_id === 'string' && parsed.request_id) {
+            childRequestId = parsed.request_id
+            ids.add(parsed.request_id)
+          }
+        } catch {}
+      }
+      this.ctx.storage.transactionSync(() => {
+        this.ensureTable('turn_reports')
+        for (const requestId of ids) {
+          const report = JSON.stringify({
+            error: { code: 'crash_loop', message },
+            ok: false,
+            request_id: requestId,
+            status: 'failed',
+          })
+          this.ctx.storage.sql.exec(
+            'INSERT INTO turn_reports (scope, request_id, report) VALUES (?, ?, ?) ON CONFLICT(scope, request_id) DO UPDATE SET report = excluded.report',
+            ownerScope,
+            requestId,
+            report,
+          )
+        }
+        if (this.tables.has('pending_turns'))
+          this.ctx.storage.sql.exec('DELETE FROM pending_turns WHERE scope = ?', ownerScope)
+        this.metadata.delete('recovery_failures')
+        this.metadata.delete('recovery_handoff')
+        this.metadata.delete('active_request_id')
+      })
+      if (childInfo?.parent && childInfo.spec?.session_id && childRequestId && this.env.SESSIONS) {
+        try {
+          let parentAccount = account
+          let parentName = childInfo.parent
+          try {
+            const parsed = JSON.parse(childInfo.parent) as {
+              account_id?: unknown
+              session_name?: unknown
+            }
+            if (typeof parsed.account_id === 'string' && typeof parsed.session_name === 'string') {
+              parentAccount = parsed.account_id
+              parentName = parsed.session_name
+            }
+          } catch {}
+          const parentStub = (await sessionObject(this.env, {
+            account: parentAccount,
+            bound,
+            host: 'session.internal',
+            name: parentName,
+          })) as unknown as AppRunner.AgentSessionStub
+          await parentStub.childDone({
+            request_id: childRequestId,
+            session_id: childInfo.spec.session_id,
+            turn: { detail: message, status: 'failed' },
+          })
+        } catch {}
+      }
+      await this.releaseAlarm()
     }
 
     private isLeaseActive(): boolean {
@@ -1030,6 +1172,9 @@ export function compose<E extends Env>(
           this.metadata.insert('child', request.child.info)
           this.metadata.set('child_turn', request.child.turn)
         }
+        if (request.request_id !== undefined) {
+          this.metadata.set('active_request_id', request.request_id)
+        }
         const notices = this.metadata.get('child_notices')
         if (notices !== undefined) this.metadata.delete('child_notices')
         return { epoch, notices, reused, session_id: sessionId }
@@ -1065,12 +1210,14 @@ export function compose<E extends Env>(
       }
       const child = this.metadata.get('child')
       const sessionDate = this.metadata.get(this.dateKey(request.scope))
+      const crashFailures = Number(this.metadata.get('recovery_failures') ?? '0') || 0
       return {
         attached_hands: this.attachedHands(request.scope),
         ...(child === undefined ? {} : { child }),
         ...(leased.notices === undefined
           ? {}
           : { child_notices: JSON.parse(leased.notices) as Lease.ChildNotice[] }),
+        ...(crashFailures >= effectiveMaxCrashRecoveries ? { crash_loop: true as const } : {}),
         epoch: leased.epoch,
         has_gates: hasGates,
         has_subagent_events: this.hasRows('subagent_events'),
@@ -1127,6 +1274,7 @@ export function compose<E extends Env>(
             notice.session_id !== request.session_id || notice.request_id !== request.request_id,
         )
         this.metadata.set('child_notices', JSON.stringify([...kept, request]))
+        this.metadata.set('recovery_handoff', '1')
       })
       await this.writeAlarm(Date.now())
       return { kind: 'stored' }
@@ -1161,12 +1309,14 @@ export function compose<E extends Env>(
     async deliverEvents(
       request: Lease.DeliverEventsRequest,
     ): Promise<Lease.Stale | { kind: 'delivered'; watched: boolean }> {
-      if (this.deleted) return { epoch: 0, kind: 'stale' }
+      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-      if (request.published?.length)
+      if (request.published?.length) {
+        if (eventsShowProgress(request.published)) this.metadata.delete('recovery_failures')
         this.published(request.scope, request.published, request.published_bytes ?? [])
+      }
       if (request.live?.length) this.lived(request.scope, request.live)
       return { kind: 'delivered', watched: this.isWatched() }
     }
@@ -1218,6 +1368,8 @@ export function compose<E extends Env>(
             }
           }
         }
+        this.metadata.delete('recovery_failures')
+        this.metadata.set('active_request_id', request.request_id)
         this.ensureTable('pending_turns')
         this.ctx.storage.sql.exec(
           'INSERT OR IGNORE INTO pending_turns (scope, request_id, input, created_at) VALUES (?, ?, ?, ?)',
@@ -1336,13 +1488,30 @@ export function compose<E extends Env>(
         if (!resolved) return { error: 'hand is not connected', kind: 'refused' }
         if (request.request.op === 'remote_catalog') resolved.entry.executor.claim({})
         try {
+          if (request.request.op === 'remote_send' && request.request.dispatches) {
+            this.recordHandRequests(request.scope, request.connection, request.request)
+          }
           const outgoing = this.mergePendingResumeFrames(
             request.request,
             request.scope,
             resolved.entry.hand,
             resolved.entry.executor,
           )
-          const value = await resolved.entry.executor.execute(outgoing, request.id)
+          const hadPendingBeforePoll =
+            request.request.op === 'remote_poll' &&
+            this.hasPendingHandRequests(resolved.entry.hand, resolved.entry.runtime)
+          const value =
+            request.request.op === 'remote_poll'
+              ? await this.pollHandWithDeadline(
+                  resolved.entry.executor,
+                  resolved.entry.hand,
+                  resolved.entry.runtime,
+                  outgoing,
+                  request.id,
+                  request.epoch,
+                )
+              : await resolved.entry.executor.execute(outgoing, request.id)
+          if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
           if (
             attempt === 0 &&
             request.request.op === 'remote_poll' &&
@@ -1350,6 +1519,7 @@ export function compose<E extends Env>(
             typeof value === 'object' &&
             'closed' in value &&
             resolved.entry.executor.failure !== undefined &&
+            !isFatalHandFailure(resolved.entry.executor.failure) &&
             this.isTurnActive() &&
             !this.deleted
           ) {
@@ -1360,8 +1530,20 @@ export function compose<E extends Env>(
               request.id,
             )
             if (next && 'kind' in next) return next
-            if (next) {
-              const bridged = await next.entry.executor.execute(request.request, request.id)
+            if (
+              next &&
+              (!hadPendingBeforePoll ||
+                (resolved.entry.runtime !== undefined &&
+                  next.entry.runtime === resolved.entry.runtime))
+            ) {
+              const bridged = await this.pollHandWithDeadline(
+                next.entry.executor,
+                next.entry.hand,
+                next.entry.runtime,
+                request.request,
+                request.id,
+                request.epoch,
+              )
               return { kind: 'result', value: bridged }
             }
           }
@@ -1514,7 +1696,7 @@ export function compose<E extends Env>(
         waiters.add(onReply)
         const watch = setInterval(() => {
           if (this.deleted) {
-            finish({ frame: null, kind: 'recovered' })
+            finish({ deleted: true, epoch: 0, kind: 'stale' })
             return
           }
           const current = Lease.current(this.metadata)
@@ -1652,6 +1834,9 @@ export function compose<E extends Env>(
             request.request_id,
             request.report,
           )
+          this.metadata.delete('recovery_failures')
+          if (this.metadata.get('active_request_id') === request.request_id)
+            this.metadata.delete('active_request_id')
           if (this.leaseRequestId === request.request_id) {
             this.leaseRequestId = null
             if (!this.hasRows('pending_turns')) {
@@ -1669,6 +1854,23 @@ export function compose<E extends Env>(
         }
         return { kind: 'saved' }
       })
+    }
+
+    private deletedReadMeta(): AppRunner.ReadMeta {
+      return {
+        attached_hands: [],
+        deleted: true,
+        has_gates: false,
+        has_subagent_events: false,
+        lease_fresh: false,
+        metadata: {},
+        pending_turns: [],
+        recorded: false,
+        session_date: undefined,
+        session_id: undefined,
+        value_limit: valueLimit,
+        watched: false,
+      }
     }
 
     private describeRead(request: { scope: string }): AppRunner.ReadMeta {
@@ -1790,8 +1992,14 @@ export function compose<E extends Env>(
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
-      if (request.delay_ms === null) await this.releaseAlarm()
-      else await this.writeAlarm(Date.now() + request.delay_ms)
+      if (request.delay_ms === null) {
+        this.metadata.delete('recovery_failures')
+        this.metadata.delete('recovery_handoff')
+        this.metadata.delete('active_request_id')
+        await this.releaseAlarm()
+      } else {
+        await this.writeAlarm(Date.now() + request.delay_ms)
+      }
       return { kind: 'set' }
     }
 
@@ -1835,9 +2043,11 @@ export function compose<E extends Env>(
           ) {
             this.touchLeaseActive(request.epoch)
           }
-          if (request.alarm_ms === null) void this.releaseAlarm().catch(() => undefined)
-          else if (request.alarm_ms !== undefined)
-            void this.writeAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
+          if (!this.deleted) {
+            if (request.alarm_ms === null) void this.releaseAlarm().catch(() => undefined)
+            else if (request.alarm_ms !== undefined)
+              void this.writeAlarm(Date.now() + request.alarm_ms).catch(() => undefined)
+          }
         }
         return {
           kind: 'rows',
@@ -1861,6 +2071,14 @@ export function compose<E extends Env>(
     }
 
     override async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
+      if (this.deleted) {
+        this.handSockets.delete(socket)
+        this.watchSockets.delete(socket)
+        try {
+          socket.close(code, reason)
+        } catch {}
+        return
+      }
       const executor = this.handSockets.get(socket)
       if (executor) {
         if (code === Remote.handLeft) {
@@ -1876,6 +2094,11 @@ export function compose<E extends Env>(
     }
 
     override async webSocketError(socket: WebSocket): Promise<void> {
+      if (this.deleted) {
+        this.handSockets.delete(socket)
+        this.watchSockets.delete(socket)
+        return
+      }
       const executor = this.handSockets.get(socket)
       if (executor) {
         executor.park()
@@ -1888,6 +2111,12 @@ export function compose<E extends Env>(
       socket: WebSocket,
       message: string | ArrayBuffer,
     ): Promise<void> {
+      if (this.deleted) {
+        try {
+          socket.close(1000, 'session deleted')
+        } catch {}
+        return
+      }
       if (this.handSockets.has(socket)) {
         this.handFrame(socket, message)
         return
@@ -2017,6 +2246,9 @@ export function compose<E extends Env>(
         } catch {}
       }
       this.handSockets.clear()
+      for (const waiters of this.handReplies.values()) {
+        for (const wake of waiters) wake(null)
+      }
       this.handReplies.clear()
       this.handRequested.clear()
       this.handUpdates.clear()
@@ -2032,6 +2264,7 @@ export function compose<E extends Env>(
     }
 
     private detachHand(scope: string, hand: string, connection: string): void {
+      if (this.deleted) return
       const scoped = this.hands.get(scope)
       if (scoped?.get(hand)?.connection === connection) {
         scoped.delete(hand)
@@ -2045,6 +2278,7 @@ export function compose<E extends Env>(
     }
 
     private bumpHandVersion(): void {
+      if (this.deleted) return
       this.handVersion++
       this.metadata.set('hand_version', String(this.handVersion))
     }
@@ -2166,6 +2400,10 @@ export function compose<E extends Env>(
     }
 
     private forgetWatcher(socket: WebSocket): void {
+      if (this.deleted) {
+        this.watchSockets.delete(socket)
+        return
+      }
       const watcher = this.watchSockets.get(socket)
       if (!watcher) return
       this.watchSockets.delete(socket)
@@ -2173,10 +2411,131 @@ export function compose<E extends Env>(
         this.ctx.storage.sql.exec('DELETE FROM watch_sockets WHERE id = ?', watcher.state.watch)
     }
 
+    private hasPendingHandRequests(hand: string, runtime: string | undefined): boolean {
+      if (!runtime) return false
+      const prefix = `${hand}\0${runtime}\0`
+      for (const key of this.handRequested.keys()) {
+        if (key.startsWith(prefix)) return true
+      }
+      return false
+    }
+
+    private maxPendingHandDeadline(hand: string, runtime: string | undefined): number | undefined {
+      if (!runtime) return undefined
+      const prefix = `${hand}\0${runtime}\0`
+      let latest: number | undefined
+      for (const [key, tracked] of this.handRequested) {
+        if (!key.startsWith(prefix)) continue
+        if (latest === undefined || tracked.maxDeadline > latest) latest = tracked.maxDeadline
+      }
+      return latest
+    }
+
+    private expirePendingHandRequests(hand: string, runtime: string, now: number): void {
+      const prefix = `${hand}\0${runtime}\0`
+      const expired: { id: number; key: string }[] = []
+      for (const [key, tracked] of this.handRequested) {
+        if (key.startsWith(prefix) && now > tracked.maxDeadline) {
+          const id = Number(key.slice(prefix.length))
+          if (Number.isFinite(id)) expired.push({ id, key })
+        }
+      }
+      if (expired.length === 0) return
+      if (this.tables.has('hand_requests') && !this.deleted) {
+        this.ctx.storage.transactionSync(() => {
+          for (const item of expired) {
+            this.ctx.storage.sql.exec(
+              'DELETE FROM hand_requests WHERE hand = ? AND runtime = ? AND id = ? AND reply IS NULL',
+              hand,
+              runtime,
+              item.id,
+            )
+          }
+          if (this.tables.has('hand_updates')) {
+            this.ctx.storage.sql.exec(
+              'DELETE FROM hand_updates WHERE NOT EXISTS (SELECT 1 FROM hand_requests WHERE hand_requests.hand = hand_updates.hand AND hand_requests.runtime = hand_updates.runtime AND hand_requests.id = hand_updates.id)',
+            )
+          }
+        })
+      }
+      for (const item of expired) {
+        this.handRequested.delete(item.key)
+        this.handUpdates.delete(item.key)
+        const waiters = this.handReplies.get(item.key)
+        if (waiters) {
+          this.handReplies.delete(item.key)
+          for (const wake of waiters) wake(null)
+        }
+      }
+    }
+
+    private async pollHandWithDeadline(
+      executor: HandExecutor,
+      hand: string,
+      runtime: string | undefined,
+      outgoing: Contracts.RemoteRequest,
+      id: number,
+      epoch: number,
+    ): Promise<unknown> {
+      const pending = executor.execute(outgoing, id)
+      if (!runtime || !this.hasPendingHandRequests(hand, runtime)) return pending
+      const tickMs = Math.min(1_000, Math.max(50, Math.floor(effectiveRecoveryDelayMs / 2)))
+      let settled = false
+      let timer: ReturnType<typeof setInterval> | undefined
+      return new Promise((resolve, reject) => {
+        const cleanup = () => {
+          if (timer !== undefined) {
+            clearInterval(timer)
+            timer = undefined
+          }
+        }
+        timer = setInterval(() => {
+          if (settled) return
+          if (this.deleted || Lease.current(this.metadata) !== epoch) {
+            settled = true
+            cleanup()
+            executor.cancel(id)
+            resolve({ closed: 'session deleted' })
+            return
+          }
+          const latest = this.maxPendingHandDeadline(hand, runtime)
+          if (latest === undefined) return
+          const now = Date.now()
+          if (now > latest) {
+            settled = true
+            cleanup()
+            this.expirePendingHandRequests(hand, runtime, now)
+            executor.cancel(id)
+            resolve({ closed: 'hand request deadline elapsed' })
+          }
+        }, tickMs)
+        pending.then(
+          (value) => {
+            if (settled) return
+            settled = true
+            cleanup()
+            resolve(value)
+          },
+          (error) => {
+            if (settled) return
+            settled = true
+            cleanup()
+            reject(error)
+          },
+        )
+      })
+    }
+
     private handFrame(socket: WebSocket, message: string | ArrayBuffer): void {
+      if (this.deleted) return
       const executor = this.handSockets.get(socket)
       if (!executor) return
       const text = typeof message === 'string' ? message : decoder.decode(message)
+      if (encoder.encode(text).byteLength > this.handLimits().max_frame_bytes) {
+        this.failPendingHandRequests(socket)
+        executor.receive(text)
+        return
+      }
       this.recordHandReply(socket, text)
       executor.receive(text)
     }
@@ -2297,7 +2656,7 @@ export function compose<E extends Env>(
     }
 
     private recordHandReply(socket: WebSocket, text: string): void {
-      if (!this.tables.has('hand_requests')) return
+      if (this.deleted || !this.tables.has('hand_requests')) return
       if (!text.includes('"type":"update"') && !text.includes('"type":"reply"')) return
       const attachment = socket.deserializeAttachment() as { connection?: string } | null
       const identity = attachment?.connection
@@ -2491,6 +2850,11 @@ export function compose<E extends Env>(
         this.handSockets.delete(executor.socket)
         return
       }
+      if (this.deleted) {
+        this.handSockets.delete(executor.socket)
+        await executor.dispose('session deleted', 'session deleted').catch(() => undefined)
+        return
+      }
       const hand = requested ?? advertisedNameOf(executor.catalog)
       if (!hand || !handName(hand)) {
         this.handSockets.delete(executor.socket)
@@ -2561,7 +2925,7 @@ export function compose<E extends Env>(
     }
 
     private failPendingHandRequests(socket: WebSocket): void {
-      if (!this.tables.has('hand_requests')) return
+      if (this.deleted || !this.tables.has('hand_requests')) return
       const attachment = socket.deserializeAttachment() as { connection?: string } | null
       const identity = attachment?.connection
         ? this.connections.get(attachment.connection)
@@ -3442,7 +3806,10 @@ export declare namespace create {
     limits?(session: Session, env: E): Limits | undefined | Promise<Limits | undefined>
     maxConcurrentActiveRuntimes?: number
     maxConcurrentSubagents?: number
+    maxCrashRecoveries?: number
     maxHandDeadlineExtendMs?: number
+    maxZeroOutputModelCalls?: number
+    modelStreamIdleMs?: number
     mcp?: {
       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
       servers:
