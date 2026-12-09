@@ -62,3 +62,58 @@ test('SessionOptions.config forwards headless and thinking=max for Claude eval s
   assert.equal(fromDescriptor.headless, true)
   assert.equal(fromDescriptor.thinking, 'max')
 })
+
+test('SessionOptions.config forwards compact_instructions for built-in Codex models only when requested', () => {
+  for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
+    const requested = SessionOptions.config(
+      {
+        session_name: 'eval-compact',
+        provider: 'codex',
+        model,
+        subscription: false,
+        compact_instructions: true,
+      },
+      {
+        app: {},
+        both: false,
+        codexEndpoint: 'https://api.openai.com/v1',
+        date: () => '2026-12-09',
+        enabled: false,
+        env: {} as never,
+        hands: false,
+        limits: {},
+        mcpServers: [],
+        model,
+        provider: 'codex',
+        scope: 'eval',
+        sessionId: 'sess-compact',
+      },
+    )
+    assert.deepEqual(requested.codex_options, { compact_instructions: true })
+
+    const standard = SessionOptions.config(
+      {
+        session_name: 'eval-default',
+        provider: 'codex',
+        model,
+        subscription: false,
+      },
+      {
+        app: {},
+        both: false,
+        codexEndpoint: 'https://api.openai.com/v1',
+        date: () => '2026-12-09',
+        enabled: false,
+        env: {} as never,
+        hands: false,
+        limits: {},
+        mcpServers: [],
+        model,
+        provider: 'codex',
+        scope: 'eval',
+        sessionId: 'sess-default',
+      },
+    )
+    assert.equal(standard.codex_options, undefined)
+  }
+})
