@@ -589,6 +589,8 @@ async function create(
         reader: ReadableStreamDefaultReader<Uint8Array>
         timing: Contracts.ModelTiming
         controller: AbortController | null
+        idle: number
+        streamAbort: AbortController
         upload: number | undefined
       }
     >
@@ -658,6 +660,8 @@ async function create(
         reader: ReadableStreamDefaultReader<Uint8Array>
         timing: Contracts.ModelTiming
         controller: AbortController | null
+        idle: number
+        streamAbort: AbortController
         upload: number | undefined
       }
     >(),
@@ -1123,7 +1127,22 @@ async function create(
             new ReadableStream<Uint8Array>({ start: (controller) => controller.close() })
           ).getReader()
           const held = request.provider == null ? controller : null
-          state.bodies.set(responseBody, { reader, timing, controller: held, upload })
+          const headerIdle = Number(response.headers.get('x-nanocode-stream-idle-ms'))
+          const configuredIdle = request.provider != null ? (options.http_stream_idle_ms ?? 0) : 0
+          const idle =
+            Number.isFinite(headerIdle) && headerIdle > 0
+              ? configuredIdle > 0
+                ? Math.min(headerIdle, configuredIdle)
+                : headerIdle
+              : configuredIdle
+          state.bodies.set(responseBody, {
+            controller: held,
+            idle,
+            reader,
+            streamAbort: controller,
+            timing,
+            upload,
+          })
           internal.onCancel(id, () => {
             if (!state.bodies.delete(responseBody)) return
             internal.finishModel(timing, 'cancelled')
@@ -1138,7 +1157,9 @@ async function create(
           if (!body) throw new Error('provider response body is closed')
           const { reader, timing } = body
           state.counters.body_reads++
+          let idleTimer: ReturnType<typeof setTimeout> | undefined
           internal.onCancel(id, () => {
+            if (idleTimer !== undefined) clearTimeout(idleTimer)
             state.bodies.delete(request.id)
             internal.finishModel(timing, 'cancelled')
             void reader.cancel().catch(() => undefined)
@@ -1147,11 +1168,43 @@ async function create(
           const readStarted = performance.now()
           let chunk: ReadableStreamReadResult<Uint8Array>
           try {
-            chunk = await reader.read()
+            chunk =
+              body.idle > 0
+                ? await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+                    let settled = false
+                    idleTimer = setTimeout(() => {
+                      if (settled) return
+                      settled = true
+                      state.bodies.delete(request.id)
+                      void reader.cancel().catch(() => undefined)
+                      body.streamAbort.abort()
+                      reject(
+                        new Error(
+                          'provider response stream timed out after the stream idle deadline elapsed',
+                        ),
+                      )
+                    }, body.idle)
+                    reader.read().then(
+                      (value) => {
+                        if (settled) return
+                        settled = true
+                        if (idleTimer !== undefined) clearTimeout(idleTimer)
+                        resolve(value)
+                      },
+                      (error) => {
+                        if (settled) return
+                        settled = true
+                        if (idleTimer !== undefined) clearTimeout(idleTimer)
+                        reject(error)
+                      },
+                    )
+                  })
+                : await reader.read()
           } catch (error) {
             internal.finishModel(timing, 'failed')
             throw error
           } finally {
+            if (idleTimer !== undefined) clearTimeout(idleTimer)
             timing.body_read_wait_ms += performance.now() - readStarted
             timing.body_reads++
           }

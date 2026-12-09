@@ -41,13 +41,21 @@ export function blobs(
     async get(key: string): Promise<Uint8Array | null> {
       const found = Lease.alive(await current().blobGet({ epoch: options.epoch, key }))
       if (found.kind === 'stale')
-        throw new StaleLeaseError({ current: found.epoch, epoch: options.epoch })
+        throw new StaleLeaseError({
+          current: found.epoch,
+          deleted: found.deleted,
+          epoch: options.epoch,
+        })
       return found.bytes
     },
     async put(key: string, bytes: Uint8Array): Promise<void> {
       const stored = Lease.alive(await current().blobPut({ bytes, epoch: options.epoch, key }))
       if (stored.kind === 'stale')
-        throw new StaleLeaseError({ current: stored.epoch, epoch: options.epoch })
+        throw new StaleLeaseError({
+          current: stored.epoch,
+          deleted: stored.deleted,
+          epoch: options.epoch,
+        })
     },
   }
 }
@@ -149,7 +157,11 @@ export function create(
         }),
       )
       if (result.kind === 'stale')
-        throw new StaleLeaseError({ current: result.epoch, epoch: options.epoch })
+        throw new StaleLeaseError({
+          current: result.epoch,
+          deleted: result.deleted,
+          epoch: options.epoch,
+        })
       if (result.kind === 'error') rethrowSqlError(result)
       if (attached !== undefined) {
         if (writesGate || (attached.clear_pending_turn === undefined && attached.alarm_ms !== null))
@@ -225,19 +237,23 @@ export declare namespace readOnly {
 
 export class StaleLeaseError extends Error {
   readonly current: number
+  readonly deleted: boolean
   readonly epoch: number
 
   override name = 'RemoteSql.StaleLeaseError'
 
   constructor(options: StaleLeaseError.Options) {
     super(
-      `the runner lease of epoch ${options.epoch} was taken by epoch ${options.current}; this runner writes nothing more`,
+      options.deleted
+        ? 'session deleted'
+        : `the runner lease of epoch ${options.epoch} was taken by epoch ${options.current}; this runner writes nothing more`,
     )
     this.current = options.current
+    this.deleted = options.deleted === true
     this.epoch = options.epoch
   }
 }
 
 export declare namespace StaleLeaseError {
-  type Options = { current: number; epoch: number }
+  type Options = { current: number; deleted?: boolean | undefined; epoch: number }
 }

@@ -1151,6 +1151,10 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         !running.log().includes('different request context'),
         'unexpected cross-request IoContext warning: ' + running.log(),
       )
+      Assert.ok(
+        !running.log().includes('Uncaught Error: session deleted'),
+        'unexpected uncaught session deleted error: ' + running.log(),
+      )
     } finally {
       handWs.close()
     }
@@ -1266,6 +1270,10 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       Assert.ok(
         !running.log().includes('different request context'),
         'unexpected cross-request IoContext warning: ' + running.log(),
+      )
+      Assert.ok(
+        !running.log().includes('Uncaught Error: session deleted'),
+        'unexpected uncaught session deleted error: ' + running.log(),
       )
     } finally {
       activeHand.close()

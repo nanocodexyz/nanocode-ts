@@ -22,6 +22,7 @@ export type Begun =
       attached_hands?: AttachedHand[] | undefined
       child?: string | undefined
       child_notices?: ChildNotice[] | undefined
+      crash_loop?: true | undefined
       epoch: number
       has_gates?: boolean | undefined
       has_subagent_events?: boolean | undefined
@@ -36,6 +37,7 @@ export type Begun =
       value_limit: number
     }
   | { kind: 'busy' }
+  | { kind: 'deleted' }
 
 export type CancelRequest = {
   request_id: string
@@ -44,6 +46,7 @@ export type CancelRequest = {
 
 export type CancelResult = {
   cancelled: boolean
+  deleted?: true | undefined
   running: boolean
 }
 
@@ -98,7 +101,7 @@ export type Sideband = {
   watched: boolean
 }
 
-export type Stale = { epoch: number; kind: 'stale' }
+export type Stale = { deleted?: true | undefined; epoch: number; kind: 'stale' }
 
 export type SteerRequest = {
   prompt: string
@@ -401,21 +404,35 @@ function unpackValue(value: PackedValue): Contracts.SqlValue {
 
 export function packOpenReads(reads: readonly OpenRead[]): string | undefined {
   if (reads.length === 0 || reads.length > openReadsMax) return undefined
+  const seen = new Map<Contracts.SqlValue, number>()
   const packed = JSON.stringify(
-    reads.map((read) => [read.kind, read.statements.map((statement) => statement.map(packValue))]),
+    reads.map((read) => [
+      read.kind,
+      read.statements.map((statement) => {
+        const [sql, ...params] = statement
+        const index = seen.get(sql)
+        if (index === undefined) seen.set(sql, seen.size)
+        return [index ?? sql, ...params.map(packValue)]
+      }),
+    ]),
   )
   return packed.length <= openReadsBytes ? packed : undefined
 }
 
 export function openReadAhead(store: transaction.Store, packed: string): ReadAhead[] {
   const found: ReadAhead[] = []
+  const seen: PackedValue[] = []
   for (const [kind, packedStatements] of JSON.parse(packed) as [
     Contracts.SqlKind,
     PackedValue[][],
   ][]) {
-    const statements = packedStatements.map((statement) =>
-      statement.map(unpackValue),
-    ) as Contracts.Statement[]
+    const statements = packedStatements.map((statement) => {
+      const [first = null, ...params] = statement
+      let sql: PackedValue = first
+      if (typeof sql === 'number') sql = seen[sql] ?? null
+      else seen.push(sql)
+      return [sql, ...params].map(unpackValue)
+    }) as Contracts.Statement[]
     try {
       const rows = store.transaction(kind, 'read_ahead', statements, 'read')
       found.push({ kind, rows, shared: true, statements })

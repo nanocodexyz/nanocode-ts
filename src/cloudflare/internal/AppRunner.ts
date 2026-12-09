@@ -50,6 +50,7 @@ export type ReadMeta = {
   active_cancelled?: boolean | undefined
   active_running?: boolean | undefined
   attached_hands: Lease.AttachedHand[]
+  deleted?: true | undefined
   has_gates: boolean
   has_subagent_events?: boolean | undefined
   lease_fresh?: boolean | undefined
@@ -302,8 +303,12 @@ type RunnerRef<E extends App.Env> = {
   hasSubagentEvents?: boolean | undefined
   live: (events: Contracts.LoggedEvent[]) => void
   metadata: Record<string, string>
+  modelStreamOutcome?:
+    | ((outcome: { producedOutput: boolean; stalled: boolean }) => void)
+    | undefined
   pendingSteers: Lease.PendingSteer[]
   published: (events: Contracts.LoggedEvent[], bytes: number[]) => void
+  turnProgressObserver?: ((events: readonly Contracts.LoggedEvent[]) => void) | undefined
   releaseHands: () => void
   remoteSql?: RemoteSql.Host | undefined
   scope: string
@@ -1124,6 +1129,82 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     return run
   }
 
+  async function notifyChildParent(
+    ref: RunnerRef<E>,
+    requestId: string,
+    turn: Contracts.ChildTurn,
+  ): Promise<void> {
+    if (!ref.child) return
+    try {
+      let parentAccount = ref.descriptor.account_id
+      let parentName = ref.child.parent
+      try {
+        const parsed = JSON.parse(ref.child.parent) as {
+          account_id?: unknown
+          session_name?: unknown
+        }
+        if (typeof parsed.account_id === 'string' && typeof parsed.session_name === 'string') {
+          parentAccount = parsed.account_id
+          parentName = parsed.session_name
+        }
+      } catch {}
+      const rootStub = await options.session(ref.env, {
+        account: parentAccount,
+        name: parentName,
+      })
+      await rootStub
+        .childDone({
+          request_id: requestId,
+          session_id: ref.child.spec.session_id,
+          turn,
+        })
+        .catch(() => undefined)
+    } catch {}
+  }
+
+  async function failTurnCleanly(failOptions: {
+    code: string
+    env: E
+    epoch: number
+    message: string
+    ref: RunnerRef<E>
+    requestId: string
+    runtime: AgentRuntime.AgentRuntime
+    scope: string
+    sessionId: string
+  }): Promise<Contracts.TurnReport> {
+    const { code, env, epoch, message, ref, requestId, runtime, scope, sessionId } = failOptions
+    let finished = false
+    if (typeof runtime.finish === 'function') {
+      try {
+        await runtime.finish(scope, requestId, 'failed', { error: { code, message } })
+        finished = true
+      } catch {}
+    }
+    if (finished) {
+      await persistTurnReport({ env, epoch, ref, requestId, runtime, scope, sessionId })
+      const found = await runtime.turn(scope, requestId).catch(() => null)
+      if (found) return found.report
+    }
+    const fallback: Contracts.TurnReport = {
+      error: { code, message },
+      ok: false,
+      request_id: requestId,
+      status: 'failed',
+    }
+    if (ref.stub.saveTurnReport) {
+      await ref.stub
+        .saveTurnReport({
+          epoch,
+          report: JSON.stringify(fallback),
+          request_id: requestId,
+          scope,
+        })
+        .catch(() => undefined)
+    }
+    return fallback
+  }
+
   async function releaseChildAlarm(ref: RunnerRef<E>): Promise<void> {
     if (!ref.childAlarm) return
     const prefix = `${ref.descriptor.account_id}\0${ref.descriptor.session_name}/child/`
@@ -1152,6 +1233,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     IsolateMemory.setActive(entry.isolateId, isKeyActive(key))
   }
 
+  const effectiveMaxZeroOutputModelCalls = app.maxZeroOutputModelCalls ?? 5
+  const effectiveModelStreamIdleMs = app.modelStreamIdleMs ?? 300_000
   const effectiveRecoveryDelayMs = app.recoveryDelayMs ?? recoveryDelayMs
   const driveStaleMs = Math.max(effectiveRecoveryDelayMs * 2, 100)
   const readFreshMs = Math.min(
@@ -1353,8 +1436,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }): Promise<void> {
     const { env, epoch, ref, requestId, runtime, scope, sessionId } = persistOptions
     if (!ref.stub.saveTurnReport) return
-    const view =
-      persistOptions.turnView ?? (await runtime.turn(scope, requestId).catch(() => null))
+    const view = persistOptions.turnView ?? (await runtime.turn(scope, requestId).catch(() => null))
     if (!view || unfinishedStatuses.has(view.report.status)) return
     const full = await reported(
       runtime,
@@ -1648,7 +1730,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           void call.finally(() => ref.handPending.delete(call))
           const result = Lease.alive(await call)
           if (result.kind === 'stale')
-            throw new RemoteSql.StaleLeaseError({ current: result.epoch, epoch: ref.epoch })
+            throw new RemoteSql.StaleLeaseError({
+              current: result.epoch,
+              deleted: result.deleted,
+              epoch: ref.epoch,
+            })
           if (result.kind === 'refused') throw new Contracts.RemoteRefusalError(result.error)
           return result.value
         },
@@ -1694,6 +1780,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       },
       children: {
         async cancel(id, requestId) {
+          if (
+            ref.abort.signal.aborted &&
+            (ref.current === undefined || !ref.cancelled.has(ref.current))
+          )
+            return
           const active = driving.get(childKey(ref, id))
           if (active && active.requestId === requestId) {
             active.cancelled.add(requestId)
@@ -1791,7 +1882,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }),
           )
           if (checked.kind === 'stale')
-            throw new RemoteSql.StaleLeaseError({ current: checked.epoch, epoch: ref.epoch })
+            throw new RemoteSql.StaleLeaseError({
+              current: checked.epoch,
+              deleted: checked.deleted,
+              epoch: ref.epoch,
+            })
           return checked.allowed
         },
         cancel(id: number) {
@@ -1817,7 +1912,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }),
           )
           if (recorded.kind === 'stale')
-            throw new RemoteSql.StaleLeaseError({ current: recorded.epoch, epoch: ref.epoch })
+            throw new RemoteSql.StaleLeaseError({
+              current: recorded.epoch,
+              deleted: recorded.deleted,
+              epoch: ref.epoch,
+            })
         },
         async recover(request: { call_id?: unknown; session_id?: unknown }) {
           const recovered = Lease.alive(
@@ -1829,11 +1928,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }),
           )
           if (recovered.kind === 'stale')
-            throw new RemoteSql.StaleLeaseError({ current: recovered.epoch, epoch: ref.epoch })
+            throw new RemoteSql.StaleLeaseError({
+              current: recovered.epoch,
+              deleted: recovered.deleted,
+              epoch: ref.epoch,
+            })
           return recovered.frame === null ? null : { frame: recovered.frame }
         },
       },
       modelStarted() {},
+      modelStreamOutcome(outcome) {
+        ref.modelStreamOutcome?.(outcome)
+      },
       signal: () => ref.abort.signal,
       parent: {
         async subagent() {
@@ -1860,6 +1966,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ...(openOptions.readOnly
         ? {}
         : { blobs: RemoteSql.blobs(() => ref.stub, { epoch: openOptions.epoch }) }),
+      ...(effectiveModelStreamIdleMs > 0
+        ? { http_stream_idle_ms: effectiveModelStreamIdleMs }
+        : {}),
       live: (events) => ref.live(events),
       log_retained_turns: app.retainedTurns,
       memory_budget: memoryBudget,
@@ -2137,15 +2246,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (evictingStarted) return
       evictingStarted = true
       ref.releaseHands()
-      void settledWithin(runtime.dispose().catch(() => undefined))
-        .finally(() => {
-          const isolateId = runtimeIsolateIds.get(runtime)
-          if (isolateId !== undefined) {
-            runtimeIsolateIds.delete(runtime)
-            IsolateMemory.unregister(isolateId)
-          }
-          driveEntry.evictApplied = true
-        })
+      void settledWithin(runtime.dispose().catch(() => undefined)).finally(() => {
+        const isolateId = runtimeIsolateIds.get(runtime)
+        if (isolateId !== undefined) {
+          runtimeIsolateIds.delete(runtime)
+          IsolateMemory.unregister(isolateId)
+        }
+        driveEntry.evictApplied = true
+      })
     }
     const cancelPoll = setInterval(() => {
       if (driveEntry.evicting) {
@@ -2165,7 +2273,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         .then(async (found) => {
           const res = Lease.alive(found)
           if (res.kind === 'stale') {
-            ref.abort.abort(new Error('runner lease moved'))
+            if (res.deleted) {
+              driveEntry.evicting = true
+              evictNow()
+            } else {
+              ref.abort.abort(new Error('runner lease moved'))
+            }
             return
           }
           const now = Date.now()
@@ -2210,6 +2323,57 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let appliedThinking = descriptor.thinking
     const sliceStartedAt = Date.now()
     let sliceSteps = 0
+    let consecutiveEmptyModelCalls = 0
+    let modelStreamSeq = 0
+    let countedStreamSeq = 0
+    let zeroOutputAborted = false
+    const checkZeroOutputLimit = () => {
+      if (
+        effectiveMaxZeroOutputModelCalls > 0 &&
+        consecutiveEmptyModelCalls >= effectiveMaxZeroOutputModelCalls &&
+        !zeroOutputAborted
+      ) {
+        zeroOutputAborted = true
+        ref.abort.abort(new Error('turn failed after consecutive empty model responses'))
+      }
+    }
+    ref.modelStreamOutcome = (outcome) => {
+      modelStreamSeq++
+      if (outcome.producedOutput) {
+        consecutiveEmptyModelCalls = 0
+      } else {
+        consecutiveEmptyModelCalls++
+        countedStreamSeq = modelStreamSeq
+        checkZeroOutputLimit()
+      }
+    }
+    ref.turnProgressObserver = (events) => {
+      for (const entry of events) {
+        const outer = parseEventObject(entry.event)
+        if (!outer) continue
+        const inner =
+          outer.source === 'agent' && outer.event && typeof outer.event === 'object'
+            ? (outer.event as Record<string, unknown>)
+            : outer
+        if (inner.type === 'assistant.message' || inner.type === 'tool.call') {
+          consecutiveEmptyModelCalls = 0
+          continue
+        }
+        if (inner.type !== 'model.call.completed') continue
+        const payload =
+          inner.payload && typeof inner.payload === 'object'
+            ? (inner.payload as { usage?: { output_tokens?: unknown } })
+            : undefined
+        const outTokens = payload?.usage?.output_tokens
+        if (typeof outTokens === 'number' && outTokens > 0) {
+          consecutiveEmptyModelCalls = 0
+        } else if (countedStreamSeq < modelStreamSeq || modelStreamSeq === 0) {
+          consecutiveEmptyModelCalls++
+          countedStreamSeq = modelStreamSeq
+          checkZeroOutputLimit()
+        }
+      }
+    }
     try {
       for (;;) {
         driveEntry.lastProgressAt = Date.now()
@@ -2260,7 +2424,42 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           ref.descriptor.thinking = appliedThinking
         }
         await syncHands(runtime, ref, scope)
-        const driven = await runtime.drive(activeId)
+        let driven: Contracts.Driven
+        try {
+          driven = await runtime.drive(activeId)
+        } catch (error) {
+          if (zeroOutputAborted) {
+            const report = await failTurnCleanly({
+              code: 'zero_output_loop',
+              env: ref.env,
+              epoch: ref.epoch,
+              message: 'turn failed after consecutive empty model responses',
+              ref,
+              requestId: activeId,
+              runtime,
+              scope,
+              sessionId,
+            })
+            await releaseChildAlarm(ref)
+            return report
+          }
+          throw error
+        }
+        if (zeroOutputAborted) {
+          const report = await failTurnCleanly({
+            code: 'zero_output_loop',
+            env: ref.env,
+            epoch: ref.epoch,
+            message: 'turn failed after consecutive empty model responses',
+            ref,
+            requestId: activeId,
+            runtime,
+            scope,
+            sessionId,
+          })
+          await releaseChildAlarm(ref)
+          return report
+        }
         sliceSteps++
         await syncHands(runtime, ref, scope)
         await settleSteering(ref)
@@ -2354,6 +2553,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       void remoteSql
       return found.report
     } finally {
+      ref.modelStreamOutcome = undefined
+      ref.turnProgressObserver = undefined
       releaseDrive()
       if (driveEntry.evicting) {
         await retireRuntime(ref, runtime)
@@ -2658,6 +2859,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       })
 
     ref.published = (events, bytes) => {
+      ref.turnProgressObserver?.(events)
       captureRunConfig(ref, events)
       const codexCalls = captureCodexCalls(ref, events)
       if (codexCalls !== undefined && stub.saveMetadata) {
@@ -2752,6 +2954,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     stub: AgentSessionStub
   }): Promise<{
     busy?: boolean
+    crashLoop?: boolean
     deferredQueued?: readonly Lease.PendingTurn[]
     error?: Response
     session?: WarmSession<E>
@@ -2791,6 +2994,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     stub: AgentSessionStub
   }): Promise<{
     busy?: boolean
+    crashLoop?: boolean
     deferredQueued?: readonly Lease.PendingTurn[]
     error?: Response
     session?: WarmSession<E>
@@ -2806,7 +3010,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (active.hasHeartbeat) {
         const remaining =
           driveStaleMs - (Date.now() - Math.max(active.lastHeartbeatAt, active.lastProgressAt))
-        await settledWithin(active.done.catch(() => undefined), Math.max(50, remaining))
+        await settledWithin(
+          active.done.catch(() => undefined),
+          Math.max(50, remaining),
+        )
       } else {
         await active.done.catch(() => undefined)
       }
@@ -2938,14 +3145,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           scope,
         }),
       )
-      if (begun.kind === 'busy') return { busy: true, error: json({ error: 'session is busy' }, 409) }
+      if (begun.kind === 'busy')
+        return { busy: true, error: json({ error: 'session is busy' }, 409) }
       const pending = begun.pending_turns ?? []
       const hasExplicitInput = Object.keys(input).length > 0
       let effectiveInput: Record<string, unknown> = input
       if (!hasExplicitInput && pending.length > 0) {
         try {
           const parsed = JSON.parse(pending[0]!.input) as unknown
-          if (parsed && typeof parsed === 'object') effectiveInput = parsed as Record<string, unknown>
+          if (parsed && typeof parsed === 'object')
+            effectiveInput = parsed as Record<string, unknown>
         } catch {}
       } else if (
         !hasExplicitInput &&
@@ -2954,354 +3163,363 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ) {
         try {
           const parsed = JSON.parse(begun.metadata.turn_shape) as unknown
-          if (parsed && typeof parsed === 'object') effectiveInput = parsed as Record<string, unknown>
+          if (parsed && typeof parsed === 'object')
+            effectiveInput = parsed as Record<string, unknown>
         } catch {}
       }
 
-    const initialized = Object.keys(begun.metadata).length > 0
-    const identity = JSON.stringify({
-      account_id: descriptor.account_id,
-      session_name: descriptor.session_name,
-    })
-    if (begun.metadata.authority && begun.metadata.authority !== identity)
-      throw new Error('session authority mismatch')
+      const initialized = Object.keys(begun.metadata).length > 0
+      const identity = JSON.stringify({
+        account_id: descriptor.account_id,
+        session_name: descriptor.session_name,
+      })
+      if (begun.metadata.authority && begun.metadata.authority !== identity)
+        throw new Error('session authority mismatch')
 
-    const boundError = validateImmutableBindings(begun.metadata, initialized, input, descriptor)
-    if (boundError) return { error: boundError }
+      const boundError = validateImmutableBindings(begun.metadata, initialized, input, descriptor)
+      if (boundError) return { error: boundError }
 
-    shapeTurn(descriptor, effectiveInput)
-    if (
-      descriptor.max_output_tokens === undefined &&
-      begun.metadata.max_output_tokens !== undefined
-    ) {
-      const boundMax = Number(begun.metadata.max_output_tokens)
-      if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
-    }
-    const coldBoundThinking =
-      typeof begun.metadata.thinking === 'string' &&
-      thinkingLevels.includes(begun.metadata.thinking as Contracts.Thinking)
-        ? (begun.metadata.thinking as Contracts.Thinking)
-        : undefined
-    const effectiveThinking =
-      typeof effectiveInput.thinking === 'string' &&
-      thinkingLevels.includes(effectiveInput.thinking as Contracts.Thinking)
-        ? (effectiveInput.thinking as Contracts.Thinking)
-        : undefined
-    descriptor.thinking = effectiveThinking ?? coldBoundThinking
-    descriptor.web_search = effectiveInput.web_search as boolean | undefined
-    descriptor.project_instructions =
-      (effectiveInput.project_instructions as string | undefined) || undefined
-
-    await resolveSubscription(
-      descriptor,
-      descriptor.provider ?? 'claude',
-      descriptor.model,
-      descriptor.payer,
-      env,
-      started,
-    )
-    if (
-      !subscribes &&
-      Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
-    )
-      descriptor.subscription = descriptor.codex_subscription ?? true
-    const subscribed = descriptor.subscription
-    descriptor.subscription = served(
-      descriptor.provider ?? 'claude',
-      descriptor.model,
-      descriptor.subscription,
-      descriptor.payer,
-    )
-    if (descriptor.payer === 'plan' && !descriptor.subscription)
-      return {
-        error: json(
-          {
-            error: subscribed
-              ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan`
-              : `sign in to your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan first, or choose another payer`,
-          },
-          403,
-        ),
+      shapeTurn(descriptor, effectiveInput)
+      if (
+        descriptor.max_output_tokens === undefined &&
+        begun.metadata.max_output_tokens !== undefined
+      ) {
+        const boundMax = Number(begun.metadata.max_output_tokens)
+        if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
       }
+      const coldBoundThinking =
+        typeof begun.metadata.thinking === 'string' &&
+        thinkingLevels.includes(begun.metadata.thinking as Contracts.Thinking)
+          ? (begun.metadata.thinking as Contracts.Thinking)
+          : undefined
+      const effectiveThinking =
+        typeof effectiveInput.thinking === 'string' &&
+        thinkingLevels.includes(effectiveInput.thinking as Contracts.Thinking)
+          ? (effectiveInput.thinking as Contracts.Thinking)
+          : undefined
+      descriptor.thinking = effectiveThinking ?? coldBoundThinking
+      descriptor.web_search = effectiveInput.web_search as boolean | undefined
+      descriptor.project_instructions =
+        (effectiveInput.project_instructions as string | undefined) || undefined
 
-    const selected = typeof input.hand === 'string' ? input.hand : descriptor.hand
-    const initialHandVersion = begun.sideband?.hand_version ?? 0
-    const attached =
-      selected === undefined || acquireOptions.skipHandWait
-        ? { hands: begun.attached_hands ?? [], version: initialHandVersion }
-        : await attachedWith(
-            stub,
-            scope,
-            selected,
-            begun.attached_hands ?? [],
-            initialHandVersion,
-            app.remoteTimeoutMs ?? remoteTimeoutMs,
+      await resolveSubscription(
+        descriptor,
+        descriptor.provider ?? 'claude',
+        descriptor.model,
+        descriptor.payer,
+        env,
+        started,
+      )
+      if (
+        !subscribes &&
+        Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
+      )
+        descriptor.subscription = descriptor.codex_subscription ?? true
+      const subscribed = descriptor.subscription
+      descriptor.subscription = served(
+        descriptor.provider ?? 'claude',
+        descriptor.model,
+        descriptor.subscription,
+        descriptor.payer,
+      )
+      if (descriptor.payer === 'plan' && !descriptor.subscription)
+        return {
+          error: json(
             {
-              epoch: begun.epoch,
-              heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
+              error: subscribed
+                ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan`
+                : `sign in to your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan first, or choose another payer`,
             },
-          )
-    const attachedHands = attached.hands
-    const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
+            403,
+          ),
+        }
 
-    if (
-      existing &&
-      !keepsCrossRequestIo(existing) &&
-      existing.epoch === begun.epoch &&
-      existing.runtime.reusable &&
-      existing.runtime.memoryBytes <= retireBytes &&
-      existing.configKey ===
-        configDigest(
-          descriptor,
-          descriptor.provider ?? 'claude',
-          descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
-          attachedHands,
-        )
-    ) {
-      existing.attachedHands = attachedHands
-      existing.ref.abort = new AbortController()
-      existing.ref.attachedHands = attachedHands
-      existing.ref.handVersion = Math.max(existing.ref.handVersion, attached.version)
-      existing.ref.syncedHandVersion = attached.version
-      existing.ref.env = env
-      existing.ref.stub = stub
-      if (begun.child_notices) existing.ref.childNotices.push(...begun.child_notices)
-      if (begun.sideband) applySideband(existing.ref, begun.sideband)
-      let deferredQueued: readonly Lease.PendingTurn[] | undefined
-      if (begun.pending_turns?.length) {
-        if (acquireOptions.deferQueued) {
-          deferredQueued = begun.pending_turns
-        } else {
-          await runQueued({
-            activeKey: key,
-            queued: begun.pending_turns,
-            ref: existing.ref,
-            remoteSql: existing.remoteSql,
-            runtime: existing.runtime,
-            scope,
-            sessionId: existing.sessionId,
-          })
+      const selected = typeof input.hand === 'string' ? input.hand : descriptor.hand
+      const initialHandVersion = begun.sideband?.hand_version ?? 0
+      const attached =
+        selected === undefined || acquireOptions.skipHandWait
+          ? { hands: begun.attached_hands ?? [], version: initialHandVersion }
+          : await attachedWith(
+              stub,
+              scope,
+              selected,
+              begun.attached_hands ?? [],
+              initialHandVersion,
+              app.remoteTimeoutMs ?? remoteTimeoutMs,
+              {
+                epoch: begun.epoch,
+                heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
+              },
+            )
+      const attachedHands = attached.hands
+      const sessionDate = begun.session_date ?? new Date().toISOString().slice(0, 10)
+
+      if (
+        existing &&
+        !keepsCrossRequestIo(existing) &&
+        existing.epoch === begun.epoch &&
+        existing.runtime.reusable &&
+        existing.runtime.memoryBytes <= retireBytes &&
+        existing.configKey ===
+          configDigest(
+            descriptor,
+            descriptor.provider ?? 'claude',
+            descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
+            attachedHands,
+          )
+      ) {
+        existing.attachedHands = attachedHands
+        existing.ref.abort = new AbortController()
+        existing.ref.attachedHands = attachedHands
+        existing.ref.handVersion = Math.max(existing.ref.handVersion, attached.version)
+        existing.ref.syncedHandVersion = attached.version
+        existing.ref.env = env
+        existing.ref.stub = stub
+        if (begun.child_notices) existing.ref.childNotices.push(...begun.child_notices)
+        if (begun.sideband) applySideband(existing.ref, begun.sideband)
+        let deferredQueued: readonly Lease.PendingTurn[] | undefined
+        if (begun.pending_turns?.length) {
+          if (acquireOptions.deferQueued) {
+            deferredQueued = begun.pending_turns
+          } else {
+            await runQueued({
+              activeKey: key,
+              queued: begun.pending_turns,
+              ref: existing.ref,
+              remoteSql: existing.remoteSql,
+              runtime: existing.runtime,
+              scope,
+              sessionId: existing.sessionId,
+            })
+          }
+        }
+        if (descriptor.thinking !== undefined) {
+          const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
+          if (thinkingError) return { error: thinkingError }
+        }
+        existing.ref.descriptor = descriptor
+        if (begun.has_subagent_events) existing.ref.hasSubagentEvents = true
+        if (begun.metadata.codex_calls && !existing.metadata.codex_calls)
+          existing.metadata.codex_calls = begun.metadata.codex_calls
+        existing.lastUsedAt = Date.now()
+        if (acquireOptions.active) beginUse(key, existing)
+        return {
+          ...(begun.crash_loop ? { crashLoop: true } : {}),
+          ...(deferredQueued ? { deferredQueued } : {}),
+          session: existing,
         }
       }
-      if (descriptor.thinking !== undefined) {
-        const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
-        if (thinkingError) return { error: thinkingError }
+
+      await evict(key)
+      await evictOldest(retireBytes)
+
+      if (!reservation) {
+        reservation = await IsolateMemory.admit({
+          budgetBytes: isolateBudget,
+          child: acquireOptions.child !== undefined,
+          hasWorkspace: app.workspace !== false,
+          maxActive: maxConcurrentActive,
+          waitMs: acquireOptions.admitWaitMs ?? 50,
+        })
+        ownsReservation = true
       }
-      existing.ref.descriptor = descriptor
-      if (begun.has_subagent_events) existing.ref.hasSubagentEvents = true
-      if (begun.metadata.codex_calls && !existing.metadata.codex_calls)
-        existing.metadata.codex_calls = begun.metadata.codex_calls
-      existing.lastUsedAt = Date.now()
-      if (acquireOptions.active) beginUse(key, existing)
-      return { ...(deferredQueued ? { deferredQueued } : {}), session: existing }
-    }
 
-    await evict(key)
-    await evictOldest(retireBytes)
+      const serializedShape = (() => {
+        const shape = extractTurnShape(descriptor)
+        return shape === undefined ? '' : JSON.stringify(shape)
+      })()
+      const nextMeta: Record<string, string> = {
+        ...begun.metadata,
+        authority: identity,
+        claude_orchestration: descriptor.claude_orchestration ?? 'code_mode',
+        codex_orchestration: descriptor.codex_orchestration ?? 'code_mode',
+        executor: descriptor.executor_id ?? '',
+        model_provider: descriptor.provider ?? 'claude',
+        ...(descriptor.max_output_tokens === undefined
+          ? {}
+          : { max_output_tokens: String(descriptor.max_output_tokens) }),
+        ...(descriptor.model === undefined ? {} : { model: descriptor.model }),
+        ...(descriptor.payer === undefined ? {} : { payer: descriptor.payer }),
+        ...(descriptor.subagents === undefined ? {} : { subagents: String(descriptor.subagents) }),
+        ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
+        ...(serializedShape ? { turn_shape: serializedShape } : {}),
+      }
 
-    if (!reservation) {
-      reservation = await IsolateMemory.admit({
-        budgetBytes: isolateBudget,
-        child: acquireOptions.child !== undefined,
-        hasWorkspace: app.workspace !== false,
-        maxActive: maxConcurrentActive,
-        waitMs: acquireOptions.admitWaitMs ?? 50,
-      })
-      ownsReservation = true
-    }
-
-    const serializedShape = (() => {
-      const shape = extractTurnShape(descriptor)
-      return shape === undefined ? '' : JSON.stringify(shape)
-    })()
-    const nextMeta: Record<string, string> = {
-      ...begun.metadata,
-      authority: identity,
-      claude_orchestration: descriptor.claude_orchestration ?? 'code_mode',
-      codex_orchestration: descriptor.codex_orchestration ?? 'code_mode',
-      executor: descriptor.executor_id ?? '',
-      model_provider: descriptor.provider ?? 'claude',
-      ...(descriptor.max_output_tokens === undefined
-        ? {}
-        : { max_output_tokens: String(descriptor.max_output_tokens) }),
-      ...(descriptor.model === undefined ? {} : { model: descriptor.model }),
-      ...(descriptor.payer === undefined ? {} : { payer: descriptor.payer }),
-      ...(descriptor.subagents === undefined ? {} : { subagents: String(descriptor.subagents) }),
-      ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
-      ...(serializedShape ? { turn_shape: serializedShape } : {}),
-    }
-
-    const ref: RunnerRef<E> = {
-      abort: new AbortController(),
-      attachedHands,
-      cancelled: new Set(begun.sideband?.cancelled ?? []),
-      child:
-        begun.child === undefined ? undefined : (JSON.parse(begun.child) as SessionOptions.Child),
-      childAlarm: false,
-      childNotices: [...(begun.child_notices ?? [])],
-      childSpecs: new Map(),
-      descriptor,
-      env,
-      epoch: begun.epoch,
-      handCancels: new Set(),
-      handPending: new Set(),
-      handVersion: attached.version,
-      syncedHandVersion: attached.version,
-      hasSubagentEvents: begun.has_subagent_events ?? false,
-      live: () => {},
-      metadata: nextMeta,
-      pendingSteers: [...(begun.sideband?.pending_steers ?? [])],
-      published: () => {},
-      releaseHands: () => {},
-      scope,
-      steerAcks: new Map(),
-      steering: new Set(),
-      stub,
-      takenSteers: new Set(),
-      watched: begun.sideband?.watched ?? false,
-    }
-
-    const remoteSql = RemoteSql.create(() => ref.stub, {
-      epoch: begun.epoch,
-      onSideband: (sideband) => applySideband(ref, sideband),
-      readAhead: begun.read_ahead,
-      valueLimit: begun.value_limit,
-    })
-    ref.remoteSql = remoteSql
-
-    if (!initialized) {
-      remoteSql.commitNext({
-        bind: metadataBindEntries(scope, descriptor),
-        session_id: begun.session_id,
-      })
-    } else {
-      const updated: Record<string, string> = {}
-      if ((descriptor.hand ?? '') !== (begun.metadata.hand ?? ''))
-        updated[`hand:${scope}`] = descriptor.hand ?? ''
-      if (descriptor.thinking !== undefined && descriptor.thinking !== begun.metadata.thinking)
-        updated[`thinking:${scope}`] = descriptor.thinking
-      if (
-        descriptor.max_output_tokens !== undefined &&
-        String(descriptor.max_output_tokens) !== begun.metadata.max_output_tokens
-      )
-        updated[`max_output_tokens:${scope}`] = String(descriptor.max_output_tokens)
-      if (
-        (hasExplicitInput || pending.length > 0) &&
-        serializedShape !== (begun.metadata.turn_shape ?? '')
-      )
-        updated[`turn_shape:${scope}`] = serializedShape
-      if (Object.keys(updated).length > 0) remoteSql.commitNext({ bind: updated })
-    }
-
-    const open = () =>
-      openRuntime({
+      const ref: RunnerRef<E> = {
+        abort: new AbortController(),
         attachedHands,
+        cancelled: new Set(begun.sideband?.cancelled ?? []),
+        child:
+          begun.child === undefined ? undefined : (JSON.parse(begun.child) as SessionOptions.Child),
+        childAlarm: false,
+        childNotices: [...(begun.child_notices ?? [])],
+        childSpecs: new Map(),
         descriptor,
         env,
         epoch: begun.epoch,
-        ref,
+        handCancels: new Set(),
+        handPending: new Set(),
+        handVersion: attached.version,
+        syncedHandVersion: attached.version,
+        hasSubagentEvents: begun.has_subagent_events ?? false,
+        live: () => {},
+        metadata: nextMeta,
+        pendingSteers: [...(begun.sideband?.pending_steers ?? [])],
+        published: () => {},
+        releaseHands: () => {},
         scope,
-        sessionDate,
-        sessionId: begun.session_id,
-        sql: remoteSql,
+        steerAcks: new Map(),
+        steering: new Set(),
         stub,
-      })
-    const runtime = await open()
-    let sessionRef: WarmSession<E> | undefined
-    const isolateId = IsolateMemory.register(
-      {
-        active: acquireOptions.active === true,
-        child: acquireOptions.child !== undefined,
-        evict: async () => {
-          if (sessionRef && warm.get(key) === sessionRef) {
-            await evict(key, sessionRef)
-          } else {
-            await retireRuntime(ref, runtime)
-          }
-          runtimeIsolateIds.delete(runtime)
-          IsolateMemory.unregister(isolateId)
-        },
-        hasWorkspace: app.workspace !== false,
-        lastUsedAt: () => sessionRef?.lastUsedAt ?? 0,
-        memoryBytes: () => runtime.memoryBytes,
-      },
-      reservation,
-    )
-    adoptedReservation = true
-    runtimeIsolateIds.set(runtime, isolateId)
+        takenSteers: new Set(),
+        watched: begun.sideband?.watched ?? false,
+      }
 
-    const drainDelivery = attachEventDelivery(ref, runtime, stub, scope)
-    const queued = begun.pending_turns ?? []
-    let deferredQueued: readonly Lease.PendingTurn[] | undefined
-    if (queued.length > 0) {
-      if (acquireOptions.deferQueued) {
-        deferredQueued = queued
+      const remoteSql = RemoteSql.create(() => ref.stub, {
+        epoch: begun.epoch,
+        onSideband: (sideband) => applySideband(ref, sideband),
+        readAhead: begun.read_ahead,
+        valueLimit: begun.value_limit,
+      })
+      ref.remoteSql = remoteSql
+
+      if (!initialized) {
+        remoteSql.commitNext({
+          bind: metadataBindEntries(scope, descriptor),
+          session_id: begun.session_id,
+        })
       } else {
-        await runQueued({
-          activeKey: key,
-          queued,
+        const updated: Record<string, string> = {}
+        if ((descriptor.hand ?? '') !== (begun.metadata.hand ?? ''))
+          updated[`hand:${scope}`] = descriptor.hand ?? ''
+        if (descriptor.thinking !== undefined && descriptor.thinking !== begun.metadata.thinking)
+          updated[`thinking:${scope}`] = descriptor.thinking
+        if (
+          descriptor.max_output_tokens !== undefined &&
+          String(descriptor.max_output_tokens) !== begun.metadata.max_output_tokens
+        )
+          updated[`max_output_tokens:${scope}`] = String(descriptor.max_output_tokens)
+        if (
+          (hasExplicitInput || pending.length > 0) &&
+          serializedShape !== (begun.metadata.turn_shape ?? '')
+        )
+          updated[`turn_shape:${scope}`] = serializedShape
+        if (Object.keys(updated).length > 0) remoteSql.commitNext({ bind: updated })
+      }
+
+      const open = () =>
+        openRuntime({
+          attachedHands,
+          descriptor,
+          env,
+          epoch: begun.epoch,
           ref,
-          remoteSql,
-          runtime,
           scope,
+          sessionDate,
           sessionId: begun.session_id,
-        }).catch(async (error: unknown) => {
+          sql: remoteSql,
+          stub,
+        })
+      const runtime = await open()
+      let sessionRef: WarmSession<E> | undefined
+      const isolateId = IsolateMemory.register(
+        {
+          active: acquireOptions.active === true,
+          child: acquireOptions.child !== undefined,
+          evict: async () => {
+            if (sessionRef && warm.get(key) === sessionRef) {
+              await evict(key, sessionRef)
+            } else {
+              await retireRuntime(ref, runtime)
+            }
+            runtimeIsolateIds.delete(runtime)
+            IsolateMemory.unregister(isolateId)
+          },
+          hasWorkspace: app.workspace !== false,
+          lastUsedAt: () => sessionRef?.lastUsedAt ?? 0,
+          memoryBytes: () => runtime.memoryBytes,
+        },
+        reservation,
+      )
+      adoptedReservation = true
+      runtimeIsolateIds.set(runtime, isolateId)
+
+      const drainDelivery = attachEventDelivery(ref, runtime, stub, scope)
+      const queued = begun.pending_turns ?? []
+      let deferredQueued: readonly Lease.PendingTurn[] | undefined
+      if (queued.length > 0) {
+        if (acquireOptions.deferQueued) {
+          deferredQueued = queued
+        } else {
+          await runQueued({
+            activeKey: key,
+            queued,
+            ref,
+            remoteSql,
+            runtime,
+            scope,
+            sessionId: begun.session_id,
+          }).catch(async (error: unknown) => {
+            await runtime.dispose().catch(() => undefined)
+            runtimeIsolateIds.delete(runtime)
+            IsolateMemory.unregister(isolateId)
+            throw error
+          })
+          await drainDelivery.flush()
+        }
+      }
+
+      if (input.thinking !== undefined) {
+        descriptor.thinking = input.thinking as Contracts.Thinking
+        let thinkingError: Response | undefined
+        try {
+          thinkingError = await applyThinking(runtime, descriptor.thinking)
+        } catch (error) {
           await runtime.dispose().catch(() => undefined)
           runtimeIsolateIds.delete(runtime)
           IsolateMemory.unregister(isolateId)
           throw error
-        })
-        await drainDelivery.flush()
+        }
+        if (thinkingError) {
+          await runtime.dispose().catch(() => undefined)
+          runtimeIsolateIds.delete(runtime)
+          IsolateMemory.unregister(isolateId)
+          return { error: thinkingError }
+        }
       }
-    }
 
-    if (input.thinking !== undefined) {
-      descriptor.thinking = input.thinking as Contracts.Thinking
-      let thinkingError: Response | undefined
-      try {
-        thinkingError = await applyThinking(runtime, descriptor.thinking)
-      } catch (error) {
-        await runtime.dispose().catch(() => undefined)
-        runtimeIsolateIds.delete(runtime)
-        IsolateMemory.unregister(isolateId)
-        throw error
-      }
-      if (thinkingError) {
-        await runtime.dispose().catch(() => undefined)
-        runtimeIsolateIds.delete(runtime)
-        IsolateMemory.unregister(isolateId)
-        return { error: thinkingError }
-      }
-    }
-
-    const session: WarmSession<E> = {
-      attachedHands,
-      configKey: configDigest(
-        descriptor,
-        descriptor.provider ?? 'claude',
-        descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
+      const session: WarmSession<E> = {
         attachedHands,
-      ),
-      epoch: begun.epoch,
-      handVersion: ref.handVersion,
-      isolateId,
-      lastUsedAt: Date.now(),
-      metadata: nextMeta,
-      recorded: begun.recorded ?? false,
-      ref,
-      remoteSql,
-      runtime,
-      sessionDate,
-      sessionId: begun.session_id,
-      watched: ref.watched,
-    }
-    sessionRef = session
-    const prior = warm.get(key)
-    if (prior && prior !== session) await evict(key)
-    warm.set(key, session)
-    if (acquireOptions.active) beginUse(key, session)
-    else syncActive(key, session)
-    return { ...(deferredQueued ? { deferredQueued } : {}), session }
+        configKey: configDigest(
+          descriptor,
+          descriptor.provider ?? 'claude',
+          descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
+          attachedHands,
+        ),
+        epoch: begun.epoch,
+        handVersion: ref.handVersion,
+        isolateId,
+        lastUsedAt: Date.now(),
+        metadata: nextMeta,
+        recorded: begun.recorded ?? false,
+        ref,
+        remoteSql,
+        runtime,
+        sessionDate,
+        sessionId: begun.session_id,
+        watched: ref.watched,
+      }
+      sessionRef = session
+      const prior = warm.get(key)
+      if (prior && prior !== session) await evict(key)
+      warm.set(key, session)
+      if (acquireOptions.active) beginUse(key, session)
+      else syncActive(key, session)
+      return {
+        ...(begun.crash_loop ? { crashLoop: true } : {}),
+        ...(deferredQueued ? { deferredQueued } : {}),
+        session,
+      }
     } finally {
       if (ownsReservation && !adoptedReservation) reservation?.release()
     }
@@ -3645,6 +3863,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return { report, status: 200 }
         } catch (error) {
           await evict(key, session)
+          if (error instanceof RemoteSql.StaleLeaseError && error.deleted)
+            return { error: json({ error: 'session deleted' }, 410) }
           const moved =
             error instanceof RemoteSql.StaleLeaseError ||
             (error instanceof Error && error.message === 'turn requires reopen')
@@ -3742,6 +3962,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               }),
             )
             if (queued.kind === 'stale') {
+              if (queued.deleted) return json({ error: 'session deleted' }, 410)
               if (attempt === 0) continue
               throw error
             }
@@ -3845,6 +4066,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               )
               if (queued.kind === 'stale') {
                 await evict(key, session)
+                if (queued.deleted) return json({ error: 'session deleted' }, 410)
                 if (attempt === 0) continue
                 return json({ error: 'runner lease moved; retry request' }, 409)
               }
@@ -4052,6 +4274,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             return json(submitted.turn.report, unfinished ? 202 : 200)
           } catch (error) {
             await evict(key, session)
+            if (error instanceof RemoteSql.StaleLeaseError && error.deleted)
+              return json({ error: 'session deleted' }, 410)
             const moved =
               error instanceof RemoteSql.StaleLeaseError ||
               (error instanceof Error && error.message === 'turn requires reopen')
@@ -4237,8 +4461,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   async function admitRecover(
     params: SessionParams,
   ): Promise<
-    | { admitted: false }
-    | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
+    { admitted: false } | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
   > {
     const key = warmKey(params.account, params.name, params.scope)
     const active = driving.get(key)
@@ -4324,9 +4547,40 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       let pending: Awaited<ReturnType<typeof session.runtime.pending>>
       try {
         pending = await session.runtime.pending(scope)
-      } catch {
+      } catch (error) {
         await evict(key, session)
+        if (error instanceof RemoteSql.StaleLeaseError && error.deleted) return 'done'
         return 'busy'
+      }
+      if (acquired.crashLoop) {
+        const message = 'turn failed after repeated host crashes during recovery'
+        const ids = new Set<string>()
+        for (const item of pending) ids.add(item.report.request_id)
+        for (const item of deferredQueued) ids.add(item.request_id)
+        for (const item of session.ref.pendingSteers) ids.add(item.request_id)
+        for (const requestId of ids) {
+          await failTurnCleanly({
+            code: 'crash_loop',
+            env,
+            epoch: session.epoch,
+            message,
+            ref: session.ref,
+            requestId,
+            runtime: session.runtime,
+            scope,
+            sessionId: session.sessionId,
+          })
+          await stub
+            .clearCancelled({ epoch: session.epoch, request_id: requestId })
+            .catch(() => undefined)
+          if (session.ref.child) {
+            await notifyChildParent(session.ref, requestId, { detail: message, status: 'failed' })
+          }
+        }
+        await delivery.flush()
+        await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
+        await evict(key, session)
+        return 'done'
       }
       const held: number[] = []
       for (const steer of session.ref.pendingSteers.splice(0)) {
@@ -4410,7 +4664,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               session.watched = session.ref.watched
             }
           })
-          .catch(async () => {
+          .catch(async (error: unknown) => {
+            if (error instanceof RemoteSql.StaleLeaseError && error.deleted) {
+              await evict(key)
+              return
+            }
             failed = true
             await evict(key)
           })
@@ -4438,6 +4696,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return 'done'
       }
       if (!failed) {
+        if (session.ref.child) {
+          const childIds = new Set<string>()
+          for (const item of pending) childIds.add(item.report.request_id)
+          for (const item of deferredQueued) childIds.add(item.request_id)
+          for (const requestId of childIds) {
+            const done = await session.runtime.turn(scope, requestId).catch(() => null)
+            if (done && !unfinishedStatuses.has(done.report.status)) {
+              await notifyChildParent(session.ref, requestId, childTurn(done.report))
+            }
+          }
+        }
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
       }
       const retireBytes = runtimeMemoryBudgetBytes
@@ -4598,7 +4867,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           } catch {}
           if (ctx)
             ctx.waitUntil(
-              resumeSession(env, params, parsedSeed, { ifIdle: true, maxDurationMs: 20_000 }),
+              resumeSession(env, params, parsedSeed, { ifIdle: true, maxDurationMs: 20_000 }).catch(
+                () => undefined,
+              ),
             )
           else await resumeSession(env, params, parsedSeed, { ifIdle: true })
         }
@@ -4648,7 +4919,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (ctx && env.SELF) {
         await stub.armRecoveryAlarm({ delay_ms: 0 }).catch(() => undefined)
       } else if (ctx) {
-        ctx.waitUntil(resumeSession(env, params, {}, { ifIdle: true, maxDurationMs: 20_000 }))
+        ctx.waitUntil(
+          resumeSession(env, params, {}, { ifIdle: true, maxDurationMs: 20_000 }).catch(
+            () => undefined,
+          ),
+        )
       } else {
         await resumeSession(env, params, {}, { ifIdle: true })
       }
@@ -4673,8 +4948,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const maxPage = eventPageSize
     const limit = Number(url.searchParams.get('limit') ?? String(maxPage))
     const rawMaxBytes = url.searchParams.get('max_bytes')
-    const requestedMaxBytes =
-      rawMaxBytes === null ? eventPageDefaultBytes : Number(rawMaxBytes)
+    const requestedMaxBytes = rawMaxBytes === null ? eventPageDefaultBytes : Number(rawMaxBytes)
     if (
       !Number.isSafeInteger(after) ||
       after < 0 ||
@@ -4705,6 +4979,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             await stub.readSubagentEvents({ after_id: after - subagentSeqBase, limit, scope }),
           )
         : { events: [], has_more: false }
+      if ('deleted' in sub && sub.deleted) return json({ error: 'session deleted' }, 410)
       const rebased = sub.events.map((event) => ({ ...event, seq: subagentSeqBase + event.seq }))
       page = {
         events: rebased,
@@ -5285,8 +5560,7 @@ export declare namespace create {
     admitRecover?(
       params: SessionParams,
     ): Promise<
-      | { admitted: false }
-      | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
+      { admitted: false } | { admitted: true; reservation?: IsolateMemory.Reservation | undefined }
     >
     evict(account: string, name: string, options?: { deferActive?: boolean }): Promise<void>
     handleCancel(requestId: string, env: E, params: SessionParams): Promise<Response>

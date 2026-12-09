@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type * as Contracts from '../src/Contracts.ts'
-import type * as Lease from '../src/cloudflare/internal/Lease.ts'
+import * as Lease from '../src/cloudflare/internal/Lease.ts'
 import * as RemoteSql from '../src/cloudflare/internal/RemoteSql.ts'
 import { installDstHooks } from './dst/hooks.ts'
 import { Rng, SimDurableObjectState, wrapDoActor } from './dst/sim.ts'
@@ -260,4 +260,37 @@ test('open reads answered from the read ahead match the store under random write
   assert.equal(checked, 300 * 40)
   for (const count of Object.values(seen)) assert.ok(count > 0)
   if (process.env.OPEN_READS_COUNTS) console.log(JSON.stringify(seen))
+})
+
+test('a packed open read list names each repeated statement once and unpacks it back', () => {
+  const repeated = 'SELECT body FROM mws_template WHERE digest = ?1'
+  const digests = Array.from(
+    { length: 12 },
+    (_, index) => new Uint8Array(32).fill(index + 1).buffer,
+  )
+  const reads: Lease.OpenRead[] = [
+    { kind: 'log', statements: [['SELECT max(id) FROM mws_gate']] },
+    ...digests.map((digest) => ({
+      kind: 'log' as const,
+      statements: [[repeated, digest] as Contracts.Statement],
+    })),
+  ]
+  const packed = Lease.packOpenReads(reads)
+  assert.ok(packed)
+  assert.equal(packed.split(repeated).length - 1, 1)
+  const replayed: Contracts.Statement[][] = []
+  const restored = Lease.openReadAhead(
+    {
+      transaction(_kind, _operation, statements) {
+        replayed.push(statements)
+        return statements.map(() => [])
+      },
+    },
+    packed,
+  )
+  assert.equal(restored.length, reads.length)
+  assert.deepEqual(
+    replayed,
+    reads.map((read) => read.statements),
+  )
 })
