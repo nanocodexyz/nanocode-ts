@@ -41,6 +41,7 @@ import {
   remoteMaxFrameBytes,
   remoteTimeoutMs,
   runtimeMemoryBudgetBytes,
+  snapshotBytes,
   snapshotGates,
   workersAiModel,
   workspaceShellOverheadBytes,
@@ -139,6 +140,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   readOpen(request: {
     request_id?: string | undefined
     scope: string
+    skip_read_ahead?: boolean | undefined
   }): Promise<ReadMeta | Lease.Deleted>
   appendSubagentEvents?(request: {
     epoch: number
@@ -363,6 +365,7 @@ async function countPriorModelCalls(
     const page = await runtime.page(scope, cursor, pageSize, { max_bytes: maxBytes })
     for (const entry of page.events) {
       if (entry.seq > after) return counts
+      if (typeof entry.event === 'string' && !entry.event.includes('model.call.completed')) continue
       const outer = parseEventObject(entry.event)
       if (!outer) continue
       const inner =
@@ -2545,8 +2548,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
 
       if (driveEntry.evicting) throw new Error('session evicted')
-      if (slice?.yielded) return undefined as unknown as Contracts.TurnReport
-      await runtime.snapshot({ gates: snapshotGates }).catch(() => undefined)
+      if (slice?.yielded) {
+        await runtime
+          .snapshot({ bytes: snapshotBytes, gates: snapshotGates })
+          .catch(() => undefined)
+        return undefined as unknown as Contracts.TurnReport
+      }
+      await runtime.snapshot({ bytes: snapshotBytes, gates: snapshotGates }).catch(() => undefined)
       await releaseChildAlarm(ref)
       const found = await runtime.turn(scope, requestId)
       if (!found) throw new Error(`turn ${requestId} finished without a report`)
@@ -3926,7 +3934,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             // Isolate is at capacity for a new WASM runtime. Enqueue the async 202 turn directly
             // into DO SQLite pending_turns with ZERO WASM instantiation so callers (e.g. workspace
             // runs) never hit 503 retry exhaustion and the DO alarm dispatches POST /recover.
-            const readMeta = Lease.alive(await stub.readOpen({ request_id: requestId, scope }))
+            const readMeta = Lease.alive(
+              await stub.readOpen({ request_id: requestId, scope, skip_read_ahead: true }),
+            )
             if (readMeta.turn_report !== undefined) {
               try {
                 return json(JSON.parse(readMeta.turn_report), 200)

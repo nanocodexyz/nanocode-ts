@@ -270,16 +270,24 @@ const gateSql = {
   head: 'SELECT CAST(coalesce(g.root, m.root) AS TEXT), CAST(coalesce(g.id - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), substr(g.body, CAST(?3 AS INTEGER)), m.id, CAST(m.slot AS TEXT) FROM mws_root m LEFT JOIN mws_gate g ON g.id = (SELECT g2.id FROM mws_gate g2 WHERE g2.id >= m.slot * CAST(?2 AS INTEGER) AND g2.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g2.id DESC LIMIT 1) WHERE m.session = CAST(?1 AS INTEGER)',
   key: 'SELECT CAST(session AS TEXT) FROM mws_root WHERE id = ?1',
   live: 'SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id',
+  liveBytes:
+    'SELECT COALESCE(SUM(length(g.body)), 0) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER)',
   page: 'SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest LIMIT CAST(?3 AS INTEGER)',
+  pageBytes:
+    'SELECT COALESCE(SUM(length(body)), 0) FROM (SELECT body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest LIMIT CAST(?3 AS INTEGER))',
   records:
     'SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest',
   root: "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_gate' AND instr(sql, ' root INTEGER') > 0",
   carry: 'ALTER TABLE mws_gate ADD COLUMN root INTEGER',
   after:
     'SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), CAST(?3 AS INTEGER) + 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id',
+  afterBytes:
+    'SELECT COALESCE(SUM(length(g.body)), 0) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(coalesce((SELECT t.root FROM mws_gate t WHERE t.id >= m.slot * CAST(?2 AS INTEGER) AND t.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY t.id DESC LIMIT 1), m.root), CAST(?3 AS INTEGER) + 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER)',
   template: 'SELECT body FROM mws_template WHERE digest = ?1',
   templates:
     'SELECT digest, body FROM mws_template WHERE length(digest) = 32 ORDER BY digest LIMIT ?1',
+  templatesBytes:
+    'SELECT COALESCE(SUM(length(body)), 0) FROM (SELECT body FROM mws_template WHERE length(digest) = 32 ORDER BY digest LIMIT ?1)',
 } as const
 
 const gateSpan = '4294967296'
@@ -290,20 +298,36 @@ const readAheadTemplates = 16
 
 const snapshotPageRows = 16
 
+export const readAheadMaxBytes = 4 * 1024 * 1024
+
+function rowsByteSize(rows: readonly (readonly (readonly Contracts.SqlValue[])[])[]): number {
+  let total = 0
+  for (const result of rows)
+    for (const row of result)
+      for (const cell of row) {
+        if (cell instanceof ArrayBuffer) total += cell.byteLength
+        else if (ArrayBuffer.isView(cell)) total += cell.byteLength
+        else if (typeof cell === 'string') total += cell.length * 2
+        else total += 8
+      }
+  return total
+}
+
 function latin1(text: string): ArrayBuffer {
   return Uint8Array.from(text, (char) => char.charCodeAt(0)).buffer
 }
 
 /**
  * Runs the gate log reads of a read-only open in this one call, so they cost no round trip each.
- * A read that fails is left out (the runtime's own read then fails as it did), and templates are
- * bounded to the first readAheadTemplates rows. It reads what the runtime's reads would, plus the
- * session's mws_root row for its key, and writes nothing.
+ * A read that fails or exceeds the remaining byte budget is left out (the runtime falls back to
+ * sqlRead as before), preventing oversized gate/template blobs from causing Worker/DO OOM during
+ * read-ahead RPC serialization.
  */
 export function readAhead(store: transaction.Store, options: readAhead.Options): ReadAhead[] {
   const tables = options.tables
   if (!['mws_gate', 'mws_root', 'mws_template', 'nanocode_formats'].every((t) => tables.has(t)))
     return []
+  let remaining = options.maxBytes ?? readAheadMaxBytes
   const found: ReadAhead[] = []
   const run = (statements: Contracts.Statement[]) => {
     try {
@@ -312,9 +336,22 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
       return undefined
     }
   }
+  const withinBudget = (bytesStatement: Contracts.Statement): boolean => {
+    const measured = run([bytesStatement])?.[0]?.[0]?.[0]
+    if (measured === undefined || measured === null) return true
+    const bytes = Number(measured)
+    return !Number.isFinite(bytes) || bytes <= remaining
+  }
+  const push = (entry: ReadAhead): boolean => {
+    const size = rowsByteSize(entry.rows)
+    if (size > remaining) return false
+    remaining -= size
+    found.push(entry)
+    return true
+  }
   const once = (statements: Contracts.Statement[]) => {
     const rows = run(statements)
-    if (rows) found.push({ kind: 'log', rows, shared: false, statements })
+    if (rows) push({ kind: 'log', rows, shared: false, statements })
   }
   once([[gateSql.format, 'gatelog']])
   once([[gateSql.records, latin1('\0nanocode-session\0'), latin1('\0nanocode-session\x01')]])
@@ -326,7 +363,7 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
     } catch {}
     rooted = run(probe)
   }
-  if (rooted) found.push({ kind: 'log', rows: rooted, shared: false, statements: probe })
+  if (rooted) push({ kind: 'log', rows: rooted, shared: false, statements: probe })
   const key = run([[gateSql.key, options.session_id]])?.[0]?.[0]?.[0]
   if (typeof key === 'string') {
     const snapshot = '\0nanocode-snapshot\0' + options.session_id
@@ -335,21 +372,25 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
       [gateSql.head, key, gateSpan, gateTail],
       [gateSql.live, key, gateSpan, latin1(snapshot)],
     ]
-    const opened = run(open)
-    if (opened) {
-      found.push({ kind: 'log', rows: opened, shared: false, statements: open })
+    const opened = withinBudget([gateSql.liveBytes, key, gateSpan, latin1(snapshot)])
+      ? run(open)
+      : undefined
+    if (opened && push({ kind: 'log', rows: opened, shared: false, statements: open })) {
       if (opened[0]?.length) {
-        once([
-          [
-            gateSql.page,
-            latin1(snapshot + '\0'),
-            latin1(snapshot + '\x01'),
-            String(snapshotPageRows),
-          ],
-        ])
+        const pageArgs = [
+          latin1(snapshot + '\0'),
+          latin1(snapshot + '\x01'),
+          String(snapshotPageRows),
+        ] as const
+        if (withinBudget([gateSql.pageBytes, ...pageArgs])) once([[gateSql.page, ...pageArgs]])
         const last = opened[1]?.[0]?.[1]
         const kept = options.snapshot_seq
-        if (typeof last === 'string' && kept !== undefined && BigInt(last) > BigInt(kept))
+        if (
+          typeof last === 'string' &&
+          kept !== undefined &&
+          BigInt(last) > BigInt(kept) &&
+          withinBudget([gateSql.afterBytes, key, gateSpan, kept])
+        )
           once([
             [gateSql.head, key, gateSpan, gateTail],
             [gateSql.after, key, gateSpan, kept],
@@ -357,18 +398,25 @@ export function readAhead(store: transaction.Store, options: readAhead.Options):
       }
     }
   }
-  for (const [digest, body] of run([[gateSql.templates, readAheadTemplates]])?.[0] ?? [])
-    found.push({
-      kind: 'log',
-      rows: [[[body ?? null]]],
-      shared: true,
-      statements: [[gateSql.template, digest ?? null]],
-    })
+  if (withinBudget([gateSql.templatesBytes, readAheadTemplates])) {
+    for (const [digest, body] of run([[gateSql.templates, readAheadTemplates]])?.[0] ?? []) {
+      if (
+        !push({
+          kind: 'log',
+          rows: [[[body ?? null]]],
+          shared: true,
+          statements: [[gateSql.template, digest ?? null]],
+        })
+      )
+        break
+    }
+  }
   return found
 }
 
 export declare namespace readAhead {
   type Options = {
+    maxBytes?: number | undefined
     session_id: string
     snapshot_seq?: string | undefined
     tables: ReadonlySet<string>
@@ -419,7 +467,13 @@ export function packOpenReads(reads: readonly OpenRead[]): string | undefined {
   return packed.length <= openReadsBytes ? packed : undefined
 }
 
-export function openReadAhead(store: transaction.Store, packed: string): ReadAhead[] {
+export function openReadAhead(
+  store: transaction.Store,
+  packed: string,
+  options?: { maxBytes?: number | undefined },
+): ReadAhead[] {
+  let remaining = options?.maxBytes ?? readAheadMaxBytes
+  let gateTableBytes: number | undefined
   const found: ReadAhead[] = []
   const seen: PackedValue[] = []
   for (const [kind, packedStatements] of JSON.parse(packed) as [
@@ -433,8 +487,33 @@ export function openReadAhead(store: transaction.Store, packed: string): ReadAhe
       else seen.push(sql)
       return [sql, ...params].map(unpackValue)
     }) as Contracts.Statement[]
+    const readsGateBodies = statements.some(
+      (statement) =>
+        typeof statement[0] === 'string' &&
+        /\bmws_gate\b/i.test(statement[0]) &&
+        /\bbody\b/i.test(statement[0]),
+    )
+    if (readsGateBodies) {
+      if (gateTableBytes === undefined) {
+        try {
+          const measured = store.transaction(
+            kind,
+            'read_ahead',
+            [['SELECT COALESCE(SUM(length(body)), 0) FROM mws_gate']],
+            'read',
+          )?.[0]?.[0]?.[0]
+          gateTableBytes = Number.isFinite(Number(measured)) ? Number(measured) : 0
+        } catch {
+          gateTableBytes = 0
+        }
+      }
+      if (gateTableBytes > remaining) continue
+    }
     try {
       const rows = store.transaction(kind, 'read_ahead', statements, 'read')
+      const size = rowsByteSize(rows)
+      if (size > remaining) continue
+      remaining -= size
       found.push({ kind, rows, shared: true, statements })
     } catch {}
   }
