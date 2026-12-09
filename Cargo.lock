@@ -1177,17 +1177,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nanocode-shell"
-version = "0.7.0"
-dependencies = [
- "nanocode-bytes",
- "psh-classify",
- "psh-engine",
- "psh-syntax",
- "psh-utils",
-]
-
-[[package]]
 name = "nanocode-store-sqlite"
 version = "0.7.0"
 dependencies = [
@@ -1393,16 +1382,20 @@ dependencies = [
  "futures-channel",
  "futures-executor",
  "futures-util",
+ "memchr",
  "nanocode",
+ "nanocode-backend-claude-client",
  "nanocode-board",
  "nanocode-code-mode",
  "nanocode-durability-core",
+ "nanocode-gatelog",
  "nanocode-http",
  "nanocode-partitions",
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-tool-host",
  "nanocode-turnlog",
+ "nanocode-zstd",
  "serde",
  "serde_json",
  "tracing",
@@ -1437,7 +1430,6 @@ dependencies = [
  "nanocode-digest",
  "nanocode-durability-core",
  "nanocode-platform",
- "nanocode-shell",
  "nanocode-sync",
  "nanocode-sys",
  "serde_json",
@@ -1478,52 +1470,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "psh-classify"
-version = "0.0.0"
-dependencies = [
- "psh-syntax",
-]
-
-[[package]]
-name = "psh-engine"
-version = "0.0.0"
-dependencies = [
- "psh-regex",
- "psh-syntax",
-]
-
-[[package]]
-name = "psh-pattern"
-version = "0.0.0"
-dependencies = [
- "memchr",
- "nanocode-sys",
-]
-
-[[package]]
-name = "psh-regex"
-version = "0.0.0"
-
-[[package]]
-name = "psh-syntax"
-version = "0.0.0"
-
-[[package]]
-name = "psh-utils"
-version = "0.0.0"
-dependencies = [
- "djs-libm",
- "memchr",
- "nanocode-compression",
- "nanocode-digest",
- "nanocode-sys",
- "psh-classify",
- "psh-engine",
- "psh-pattern",
- "psh-regex",
 ]
 
 [[package]]

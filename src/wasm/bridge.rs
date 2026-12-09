@@ -67,6 +67,9 @@ impl nanocode_code_mode::code_mode::SnapshotStore for HostSnapshots {
 }
 
 #[cfg(feature = "agents")]
+pub type HostFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
+
+#[cfg(feature = "agents")]
 pub struct HostRowSource;
 
 #[cfg(feature = "agents")]

@@ -150,7 +150,7 @@ let previousGates;
 try { previousGates = readFileSync("dist/nanocode_wasm_gates.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousGates?.equals(gatesBytes)) writeFileSync("dist/nanocode_wasm_gates.wasm", gatesBytes);
 
-const board = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "board", "--no-default-features", "--target-dir", "target/board"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags() } });
+const board = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "board", "--no-default-features", "--features", "board", "--target-dir", "target/board"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags() } });
 if (board.error) throw board.error;
 if (board.status !== 0) process.exit(board.status ?? 1);
 optimize("target/board/wasm32-unknown-unknown/board/nanocode_wasm.wasm", "target/board/wasm32-unknown-unknown/board/nanocode_board.opt.wasm", ["-Oz", "--converge", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
@@ -158,6 +158,15 @@ const boardBytes = readFileSync("target/board/wasm32-unknown-unknown/board/nanoc
 let previousBoard;
 try { previousBoard = readFileSync("dist/nanocode_board.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousBoard?.equals(boardBytes)) writeFileSync("dist/nanocode_board.wasm", boardBytes);
+
+const resume = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "resume", "--no-default-features", "--features", "resume-only", "--target-dir", "target/resume"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("-C link-arg=-zstack-size=262144") } });
+if (resume.error) throw resume.error;
+if (resume.status !== 0) process.exit(resume.status ?? 1);
+optimize("target/resume/wasm32-unknown-unknown/resume/nanocode_wasm.wasm", "target/resume/wasm32-unknown-unknown/resume/nanocode_resume.opt.wasm", ["-Oz", "--converge", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
+const resumeBytes = readFileSync("target/resume/wasm32-unknown-unknown/resume/nanocode_resume.opt.wasm");
+let previousResume;
+try { previousResume = readFileSync("dist/nanocode_resume.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+if (!previousResume?.equals(resumeBytes)) writeFileSync("dist/nanocode_resume.wasm", resumeBytes);
 
 fetchCrates("interpreter");
 const interpreter = spawnSync("cargo", ["build", "--locked", "--offline", "--release", "--target", "wasm32-unknown-unknown", "--target-dir", "../target/interpreter"], { cwd: "interpreter", stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags() } });

@@ -17,15 +17,18 @@ bench = false
 
 [features]
 default = ["full"]
-agents = ["dep:blake3", "dep:nanocode", "dep:nanocode-code-mode", "dep:nanocode-http", "dep:nanocode-sync"]
-full = ["agents", "nanocode/local-cells", "nanocode/subagents"]
+board = ["dep:nanocode-board"]
+code-mode = ["dep:nanocode-code-mode"]
+agents = ["dep:blake3", "dep:nanocode", "dep:nanocode-http", "dep:nanocode-sync", "dep:nanocode-tool-host"]
+resume-only = ["dep:memchr", "dep:nanocode-backend-claude-client", "dep:nanocode-gatelog", "dep:nanocode-http", "dep:nanocode-sync", "dep:nanocode-zstd"]
+full = ["agents", "board", "code-mode", "nanocode/local-cells", "nanocode/subagents"]
 heap-count = ["agents"]
 
 [dependencies]
 nanocode = { path = "../nanocodex/crates/nanocode", optional = true, default-features = false }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-nanocode-board = { path = "../nanocodex/crates/runtime/board" }
+nanocode-board = { path = "../nanocodex/crates/runtime/board", optional = true }
 nanocode-code-mode = { path = "../nanocodex/crates/runtime/code-mode", optional = true }
 nanocode-durability-core = { path = "../nanocodex/crates/core/durability" }
 nanocode-partitions = { path = "../nanocodex/crates/core/partitions" }
@@ -33,7 +36,11 @@ nanocode-platform = { path = "../nanocodex/crates/core/platform" }
 nanocode-sync = { path = "../nanocodex/crates/core/sync", optional = true }
 nanocode-http = { path = "../nanocodex/crates/core/http", optional = true }
 nanocode-turnlog = { path = "../nanocodex/crates/core/turnlog" }
-nanocode-tool-host = { path = "../nanocodex/crates/runtime/tool-host" }
+nanocode-tool-host = { path = "../nanocodex/crates/runtime/tool-host", optional = true }
+memchr = { version = "2", optional = true }
+nanocode-backend-claude-client = { path = "../nanocodex/crates/backends/claude/client", optional = true }
+nanocode-gatelog = { path = "../nanocodex/crates/core/gatelog", optional = true }
+nanocode-zstd = { path = "../nanocodex/crates/core/zstd", optional = true }
 blake3 = { version = "1.8.7", default-features = false, features = ["wasm32_simd"], optional = true }
 futures-channel = "0.3.31"
 futures-executor = "0.3.31"
@@ -56,6 +63,18 @@ strip = "symbols"
 
 [profile.board]
 inherits = "wasm"
+
+[profile.resume]
+inherits = "wasm"
+
+[profile.resume.package.blake3]
+opt-level = 3
+
+[profile.resume.package.memchr]
+opt-level = 3
+
+[profile.resume.package.nanocode-zstd]
+opt-level = 3
 
 [profile.gates]
 inherits = "wasm"

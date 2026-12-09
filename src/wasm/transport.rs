@@ -7,13 +7,12 @@ use std::{
     time::Duration,
 };
 
-use nanocode::{
-    codex::transport::host::{
-        ConnectedHost, HostConnectRequest, HostConnection, HostConnectionMetadata, HostError,
-        HostFuture, HostHttpResponse, HostMessage, HostTransport, send_http, send_http_body,
-    },
-    http::{BoxFuture, Error, Request, RequestBody, Response, Sender, origin},
+#[cfg(feature = "full")]
+use nanocode::codex::transport::host::{
+    ConnectedHost, HostConnectRequest, HostConnection, HostConnectionMetadata, HostError,
+    HostFuture, HostHttpResponse, HostMessage, HostTransport, send_http, send_http_body,
 };
+use nanocode_http::layer::{BoxFuture, Error, Request, RequestBody, Response, Sender, origin};
 use nanocode_sync::StreamExt;
 use nanocode_http::{
     StatusCode,
@@ -33,6 +32,7 @@ impl WorkerTransport {
     pub const MCP: Self = Self(None);
 }
 
+#[cfg(feature = "full")]
 fn host_error(value: impl std::fmt::Display) -> HostError {
     HostError::new(value.to_string())
 }
@@ -61,6 +61,7 @@ fn transport_layer_error(value: impl std::fmt::Display) -> Error {
     Error::new(detail).retryable(transient)
 }
 
+#[cfg(feature = "full")]
 fn transport_host_error(value: impl std::fmt::Display) -> HostError {
     let detail = value.to_string();
     let transient = is_transient_host_error(&detail);
@@ -260,12 +261,14 @@ impl Sender for WorkerTransport {
     }
 }
 
+#[cfg(feature = "full")]
 struct Socket {
     id: u32,
     open: bool,
     closed: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "full")]
 impl HostConnection for Socket {
     fn send<'a>(&'a self, message: &'a str) -> HostFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
@@ -323,12 +326,14 @@ impl HostConnection for Socket {
     }
 }
 
+#[cfg(feature = "full")]
 impl Drop for Socket {
     fn drop(&mut self) {
         self.close();
     }
 }
 
+#[cfg(feature = "full")]
 impl HostTransport for WorkerTransport {
     fn connect<'a>(
         &'a self,
