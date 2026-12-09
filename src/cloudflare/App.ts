@@ -735,8 +735,8 @@ export function compose<E extends Env>(
     async ackSteers(request: {
       epoch: number
       ids: readonly number[]
-    }): Promise<Lease.Stale | { kind: 'acked' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'acked' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return this.ctx.storage.transactionSync(() => {
         const epoch = Lease.current(this.metadata)
@@ -1149,7 +1149,7 @@ export function compose<E extends Env>(
       }
     }
 
-    async begin(request: Lease.BeginRequest): Promise<Lease.Begun> {
+    async begin(request: Lease.BeginRequest): Promise<Lease.Begun | Lease.Deleted> {
       if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       if (
@@ -1235,8 +1235,8 @@ export function compose<E extends Env>(
       }
     }
 
-    async blobGet(request: Lease.get.Request): Promise<Lease.get.ReturnType> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    async blobGet(request: Lease.get.Request): Promise<Lease.Deleted | Lease.get.ReturnType> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return Lease.get(this.blobs, {
         ...request,
@@ -1245,8 +1245,8 @@ export function compose<E extends Env>(
       })
     }
 
-    async blobPut(request: Lease.put.Request): Promise<Lease.put.ReturnType> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    async blobPut(request: Lease.put.Request): Promise<Lease.Deleted | Lease.put.ReturnType> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return Lease.put(this.blobs, {
         ...request,
@@ -1255,14 +1255,14 @@ export function compose<E extends Env>(
       })
     }
 
-    async cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult> {
-      if (this.deleted) return { cancelled: false, deleted: true, running: false }
+    async cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult | Lease.Deleted> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       this.cancelled.add(request.request_id)
       return { cancelled: false, running: true }
     }
 
-    async childDone(request: Lease.ChildNotice): Promise<{ kind: 'deleted' | 'stored' }> {
+    async childDone(request: Lease.ChildNotice): Promise<Lease.Deleted | { kind: 'stored' }> {
       if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       this.metadata.transaction(() => {
@@ -1280,8 +1280,8 @@ export function compose<E extends Env>(
       return { kind: 'stored' }
     }
 
-    async childPending(): Promise<AppRunner.ChildPending | null> {
-      if (this.deleted) return null
+    async childPending(): Promise<AppRunner.ChildPending | Lease.Deleted | null> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const turn = this.metadata.get('child_turn')
       return turn === undefined ? null : (JSON.parse(turn) as AppRunner.ChildPending)
@@ -1290,8 +1290,8 @@ export function compose<E extends Env>(
     async clearCancelled(request: {
       epoch: number
       request_id: string
-    }): Promise<Lease.Stale | { kind: 'cleared' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'cleared' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
@@ -1323,8 +1323,8 @@ export function compose<E extends Env>(
 
     async enqueueSteer(
       request: Lease.SteerRequest,
-    ): Promise<{ accepted: boolean; deleted?: true | undefined; id?: number; running: boolean }> {
-      if (this.deleted) return { accepted: false, deleted: true, running: false }
+    ): Promise<Lease.Deleted | { accepted: boolean; id?: number; running: boolean }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch <= 0) return { accepted: false, running: false }
@@ -1352,8 +1352,8 @@ export function compose<E extends Env>(
       input: string
       request_id: string
       scope: string
-    }): Promise<Lease.Stale | { kind: 'queued' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'queued' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const stored = this.metadata.transaction(() => {
         const epoch = Lease.current(this.metadata)
@@ -1397,8 +1397,10 @@ export function compose<E extends Env>(
     async heartbeat(request: {
       epoch: number
       request_id?: string | undefined
-    }): Promise<Lease.Stale | { cancelled?: string[]; hand_version: number; kind: 'ok' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<
+      Lease.Deleted | Lease.Stale | { cancelled?: string[]; hand_version: number; kind: 'ok' }
+    > {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
@@ -1427,8 +1429,8 @@ export function compose<E extends Env>(
       connection: string
       epoch: number
       scope?: string | undefined
-    }): Promise<Lease.Stale | { allowed: boolean; kind: 'checked' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { allowed: boolean; kind: 'checked' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
@@ -1445,8 +1447,8 @@ export function compose<E extends Env>(
     async handCancel(request: {
       epoch: number
       id: number
-    }): Promise<Lease.Stale | { kind: 'cancelled' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'cancelled' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
@@ -1456,7 +1458,7 @@ export function compose<E extends Env>(
     }
 
     async handExecute(request: Lease.HandExecuteRequest): Promise<Lease.HandExecuteResult> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
@@ -1571,8 +1573,8 @@ export function compose<E extends Env>(
       epoch: number
       request: Contracts.RemoteRequest
       scope: string
-    }): Promise<Lease.Stale | { kind: 'recorded' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
@@ -1591,8 +1593,8 @@ export function compose<E extends Env>(
       epoch: number
       scope?: string | undefined
       session_id?: unknown
-    }): Promise<Lease.Stale | { frame: string | null; kind: 'recovered' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { frame: string | null; kind: 'recovered' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
@@ -1719,8 +1721,10 @@ export function compose<E extends Env>(
       })
     }
 
-    async markRecorded(request: { epoch: number }): Promise<Lease.Stale | { kind: 'recorded' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    async markRecorded(request: {
+      epoch: number
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return this.metadata.transaction(() => {
         const epoch = Lease.current(this.metadata)
@@ -1733,8 +1737,8 @@ export function compose<E extends Env>(
     async leaseHeld(request: {
       epoch: number
       scope: string
-    }): Promise<{ attached_hands: Lease.AttachedHand[]; held: boolean }> {
-      if (this.deleted) return { attached_hands: [], held: false }
+    }): Promise<Lease.Deleted | { attached_hands: Lease.AttachedHand[]; held: boolean }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return {
         attached_hands: this.attachedHands(request.scope),
@@ -1742,8 +1746,8 @@ export function compose<E extends Env>(
       }
     }
 
-    async readMeta(request: { scope: string }): Promise<AppRunner.ReadMeta> {
-      if (this.deleted) return this.deletedReadMeta()
+    async readMeta(request: { scope: string }): Promise<AppRunner.ReadMeta | Lease.Deleted> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return this.describeRead(request)
     }
@@ -1757,8 +1761,8 @@ export function compose<E extends Env>(
     async readOpen(request: {
       request_id?: string | undefined
       scope: string
-    }): Promise<AppRunner.ReadMeta> {
-      if (this.deleted) return this.deletedReadMeta()
+    }): Promise<AppRunner.ReadMeta | Lease.Deleted> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const meta = this.describeRead({ scope: request.scope })
       if (request.request_id !== undefined) {
@@ -1813,8 +1817,8 @@ export function compose<E extends Env>(
       report: string
       request_id: string
       scope: string
-    }): Promise<Lease.Stale | { kind: 'saved' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'saved' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return this.ctx.storage.transactionSync(() => {
         if (request.epoch !== undefined) {
@@ -1890,8 +1894,8 @@ export function compose<E extends Env>(
       epoch: number
       events: ReadonlyArray<{ created_at: number; event: string; request_id: string }>
       scope: string
-    }): Promise<Lease.Stale | { kind: 'appended' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'appended' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return this.ctx.storage.transactionSync(() => {
         const epoch = Lease.current(this.metadata)
@@ -1911,12 +1915,12 @@ export function compose<E extends Env>(
       })
     }
 
-    async readSubagentEvents(request: { after_id: number; limit: number; scope: string }): Promise<{
-      deleted?: true | undefined
-      events: Contracts.LoggedEvent[]
-      has_more: boolean
-    }> {
-      if (this.deleted) return { deleted: true, events: [], has_more: false }
+    async readSubagentEvents(request: {
+      after_id: number
+      limit: number
+      scope: string
+    }): Promise<Lease.Deleted | { events: Contracts.LoggedEvent[]; has_more: boolean }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       if (!this.tables.has('subagent_events')) return { events: [], has_more: false }
       const rows = this.ctx.storage.sql
@@ -1948,8 +1952,8 @@ export function compose<E extends Env>(
     async saveMetadata(request: {
       entries: Record<string, string>
       epoch: number
-    }): Promise<Lease.Stale | { kind: 'saved' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'saved' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return this.metadata.transaction(() => {
         const epoch = Lease.current(this.metadata)
@@ -1963,8 +1967,8 @@ export function compose<E extends Env>(
       body: string
       epoch: number
       scope: string
-    }): Promise<Lease.Stale | { kind: 'saved' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'saved' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return this.ctx.storage.transactionSync(() => {
         const epoch = Lease.current(this.metadata)
@@ -1982,8 +1986,8 @@ export function compose<E extends Env>(
     async setAlarm(request: {
       delay_ms: number | null
       epoch: number
-    }): Promise<Lease.Stale | { kind: 'set' }> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    }): Promise<Lease.Deleted | Lease.Stale | { kind: 'set' }> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
@@ -1998,16 +2002,16 @@ export function compose<E extends Env>(
       return { kind: 'set' }
     }
 
-    async sqlRead(request: Lease.read.Request): Promise<Lease.read.ReturnType> {
-      if (this.deleted) return { kind: 'error', message: 'session deleted', name: 'Error' }
+    async sqlRead(request: Lease.read.Request): Promise<Lease.Deleted | Lease.read.ReturnType> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       return Lease.read(this.store, request)
     }
 
     async sqlTransaction(
       request: Lease.transaction.Request,
-    ): Promise<Lease.transaction.ReturnType> {
-      if (this.deleted) return { deleted: true, epoch: 0, kind: 'stale' }
+    ): Promise<Lease.Deleted | Lease.transaction.ReturnType> {
+      if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const result = Lease.transaction(this.store, { ...request, metadata: this.metadata })
       if (result.kind === 'rows') {

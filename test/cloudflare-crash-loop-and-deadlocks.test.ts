@@ -158,12 +158,10 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
     assert.equal(beginAfter.kind, 'deleted')
 
     const hb = await session.heartbeat({ epoch, request_id: 'req-del' })
-    assert.equal(hb.kind, 'stale')
-    assert.equal(hb.deleted, true)
+    assert.equal(hb.kind, 'deleted')
 
     const hc = await session.handCancel({ epoch, id: 1 })
-    assert.equal(hc.kind, 'stale')
-    assert.equal(hc.deleted, true)
+    assert.equal(hc.kind, 'deleted')
 
     const he = await session.handExecute({
       connection,
@@ -172,8 +170,7 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
       request: { op: 'remote_poll' },
       scope: 'owner',
     })
-    assert.equal(he.kind, 'stale')
-    assert.equal(he.deleted, true)
+    assert.equal(he.kind, 'deleted')
 
     const hr = await session.handRecord({
       connection,
@@ -181,12 +178,10 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
       request: { dispatches: [], frame: '{}', op: 'remote_send' },
       scope: 'owner',
     })
-    assert.equal(hr.kind, 'stale')
-    assert.equal(hr.deleted, true)
+    assert.equal(hr.kind, 'deleted')
 
     const hrec = await session.handRecover({ call_id: 'c1', epoch, scope: 'owner' })
-    assert.equal(hrec.kind, 'stale')
-    assert.equal(hrec.deleted, true)
+    assert.equal(hrec.kind, 'deleted')
 
     const tx = await session.sqlTransaction({
       access: 'write',
@@ -195,29 +190,27 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
       label: 'after-delete',
       statements: [['SELECT 1']],
     })
-    assert.equal(tx.kind, 'stale')
-    assert.equal(tx.deleted, true)
+    assert.equal(tx.kind, 'deleted')
 
     const rd = await session.sqlRead({
       database: 'store',
       label: 'after-delete',
       statements: [['SELECT 1']],
     })
-    assert.equal(rd.kind, 'error')
-    assert.equal(rd.message, 'session deleted')
+    assert.equal(rd.kind, 'deleted')
 
     const meta = await session.readOpen({ request_id: 'req-del', scope: 'owner' })
-    assert.equal(meta.deleted, true)
+    assert.equal('kind' in meta && meta.kind, 'deleted')
 
     const cancelled = await session.cancelTurn({ request_id: 'req-del', scope: 'owner' })
-    assert.equal(cancelled.deleted, true)
+    assert.equal('kind' in cancelled && cancelled.kind, 'deleted')
 
     const steered = await session.enqueueSteer({
       prompt: 'after delete',
       request_id: 'req-steer',
       scope: 'owner',
     })
-    assert.equal(steered.deleted, true)
+    assert.equal('kind' in steered && steered.kind, 'deleted')
 
     const childDone = await session.childDone({
       request_id: 'req-c',
@@ -227,7 +220,7 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
     assert.equal(childDone.kind, 'deleted')
 
     const held = await session.leaseHeld({ epoch, scope: 'owner' })
-    assert.equal(held.held, false)
+    assert.equal('kind' in held && held.kind, 'deleted')
 
     await session.webSocketMessage(serverWs as unknown as WebSocket, '{"type":"ping"}')
     await session.webSocketClose(serverWs as unknown as WebSocket, 1000, 'bye')

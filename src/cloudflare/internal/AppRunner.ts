@@ -71,28 +71,28 @@ export type AgentSessionStub = RemoteSql.Stub & {
   ackSteers(request: {
     epoch: number
     ids: readonly number[]
-  }): Promise<Lease.Stale | { kind: 'acked' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'acked' }>
   armRecoveryAlarm(request: { delay_ms: number; handoff?: boolean }): Promise<void>
-  begin(request: Lease.BeginRequest): Promise<Lease.Begun>
+  begin(request: Lease.BeginRequest): Promise<Lease.Begun | Lease.Deleted>
   claimSelfTicket(ticket: string): Promise<App.SelfTicket | null>
   clearRecoveryAlarm(request: { expected_alarm_at: number }): Promise<void>
-  cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult>
-  childDone(request: Lease.ChildNotice): Promise<{ kind: 'deleted' | 'stored' }>
-  childPending(): Promise<ChildPending | null>
+  cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult | Lease.Deleted>
+  childDone(request: Lease.ChildNotice): Promise<Lease.Deleted | { kind: 'stored' }>
+  childPending(): Promise<ChildPending | Lease.Deleted | null>
   leaseHeld(request: {
     epoch: number
     scope: string
-  }): Promise<{ attached_hands: Lease.AttachedHand[]; held: boolean }>
+  }): Promise<Lease.Deleted | { attached_hands: Lease.AttachedHand[]; held: boolean }>
   clearCancelled(request: {
     epoch: number
     request_id: string
-  }): Promise<Lease.Stale | { kind: 'cleared' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'cleared' }>
   deliverEvents(
     request: Lease.DeliverEventsRequest,
   ): Promise<Lease.Stale | { kind: 'delivered'; watched: boolean }>
   enqueueSteer(
     request: Lease.SteerRequest,
-  ): Promise<{ accepted: boolean; deleted?: true | undefined; id?: number; running: boolean }>
+  ): Promise<Lease.Deleted | { accepted: boolean; id?: number; running: boolean }>
   enqueueTurn(request: {
     alarm_ms: number
     bind?: Record<string, string> | undefined
@@ -100,14 +100,17 @@ export type AgentSessionStub = RemoteSql.Stub & {
     input: string
     request_id: string
     scope: string
-  }): Promise<Lease.Stale | { kind: 'queued' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'queued' }>
   fetch(request: Request): Promise<Response>
   handAllowed(request: {
     connection: string
     epoch: number
     scope?: string | undefined
-  }): Promise<Lease.Stale | { allowed: boolean; kind: 'checked' }>
-  handCancel(request: { epoch: number; id: number }): Promise<Lease.Stale | { kind: 'cancelled' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { allowed: boolean; kind: 'checked' }>
+  handCancel(request: {
+    epoch: number
+    id: number
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'cancelled' }>
   handExecute(request: Lease.HandExecuteRequest): Promise<Lease.HandExecuteResult>
   handList(request: { scope: string }): Promise<{ hands: Lease.AttachedHand[]; version: number }>
   handRecord(request: {
@@ -115,51 +118,58 @@ export type AgentSessionStub = RemoteSql.Stub & {
     epoch: number
     request: Contracts.RemoteRequest
     scope: string
-  }): Promise<Lease.Stale | { kind: 'recorded' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }>
   takeCrash(): Promise<number | null>
   handRecover(request: {
     call_id?: unknown
     epoch: number
     scope?: string | undefined
     session_id?: unknown
-  }): Promise<Lease.Stale | { frame: string | null; kind: 'recovered' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { frame: string | null; kind: 'recovered' }>
   heartbeat?(request: {
     epoch: number
     request_id?: string | undefined
-  }): Promise<Lease.Stale | { cancelled?: string[]; hand_version?: number; kind: 'ok' }>
-  markRecorded(request: { epoch: number }): Promise<Lease.Stale | { kind: 'recorded' }>
-  readMeta(request: { scope: string }): Promise<ReadMeta>
-  readOpen(request: { request_id?: string | undefined; scope: string }): Promise<ReadMeta>
+  }): Promise<
+    Lease.Deleted | Lease.Stale | { cancelled?: string[]; hand_version?: number; kind: 'ok' }
+  >
+  markRecorded(request: {
+    epoch: number
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }>
+  readMeta(request: { scope: string }): Promise<ReadMeta | Lease.Deleted>
+  readOpen(request: {
+    request_id?: string | undefined
+    scope: string
+  }): Promise<ReadMeta | Lease.Deleted>
   appendSubagentEvents?(request: {
     epoch: number
     events: ReadonlyArray<{ created_at: number; event: string; request_id: string }>
     scope: string
-  }): Promise<Lease.Stale | { kind: 'appended' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'appended' }>
   readSubagentEvents?(request: {
     after_id: number
     limit: number
     scope: string
-  }): Promise<{ deleted?: true | undefined; events: Contracts.LoggedEvent[]; has_more: boolean }>
+  }): Promise<Lease.Deleted | { events: Contracts.LoggedEvent[]; has_more: boolean }>
   saveMetadata?(request: {
     entries: Record<string, string>
     epoch: number
-  }): Promise<Lease.Stale | { kind: 'saved' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'saved' }>
   saveSubagentDirectory(request: {
     body: string
     epoch: number
     scope: string
-  }): Promise<Lease.Stale | { kind: 'saved' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'saved' }>
   saveTurnReport?(request: {
     epoch?: number | undefined
     report: string
     request_id: string
     scope: string
-  }): Promise<Lease.Stale | { kind: 'saved' }>
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'saved' }>
   setAlarm(request: {
     delay_ms: number | null
     epoch: number
-  }): Promise<Lease.Stale | { kind: 'set' }>
-  sqlRead(request: Lease.read.Request): Promise<Lease.read.ReturnType>
+  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'set' }>
+  sqlRead(request: Lease.read.Request): Promise<Lease.Deleted | Lease.read.ReturnType>
   subagentDirectory(request: { scope: string }): Promise<string | null>
 }
 
@@ -953,10 +963,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const stub = await childStub(ref, start.id)
     if (!ref.childAlarm) {
       ref.childAlarm = true
-      await ref.stub.setAlarm({
-        delay_ms: recoveryDelayMs,
-        epoch: ref.epoch,
-      })
+      Lease.alive(
+        await ref.stub.setAlarm({
+          delay_ms: recoveryDelayMs,
+          epoch: ref.epoch,
+        }),
+      )
     }
 
     const info: SessionOptions.Child = {
@@ -1716,7 +1728,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           })
           ref.handPending.add(call)
           void call.finally(() => ref.handPending.delete(call))
-          const result = await call
+          const result = Lease.alive(await call)
           if (result.kind === 'stale')
             throw new RemoteSql.StaleLeaseError({
               current: result.epoch,
@@ -1778,7 +1790,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             active.cancelled.add(requestId)
             active.abort.abort(new Error('turn cancelled'))
           }
-          await (await childStub(ref, id)).cancelTurn({ request_id: requestId, scope: ref.scope })
+          Lease.alive(
+            await (
+              await childStub(ref, id)
+            ).cancelTurn({ request_id: requestId, scope: ref.scope }),
+          )
         },
         async close(id) {
           ref.childSpecs.delete(id)
@@ -1789,7 +1805,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           ref.childSpecs.set(spec.session_id, spec)
         },
         async pending(id) {
-          return (await childStub(ref, id)).childPending()
+          return Lease.alive(await (await childStub(ref, id)).childPending())
         },
         async run(id, requestId, prompt, revision) {
           const notice = ref.childNotices.find(
@@ -1823,9 +1839,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           const active = driving.get(childKey(ref, id))
           if (!active || active.requestId !== requestId) return false
           const steer = steerId ?? crypto.randomUUID()
-          const queued = await (
-            await childStub(ref, id)
-          ).enqueueSteer({ prompt, request_id: steer, scope: ref.scope })
+          const queued = Lease.alive(
+            await (
+              await childStub(ref, id)
+            ).enqueueSteer({ prompt, request_id: steer, scope: ref.scope }),
+          )
           if (!queued.accepted || queued.id === undefined) return queued.accepted
           await active.steer({
             created_at: Date.now(),
@@ -1856,11 +1874,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       hand: {
         active() {},
         async allowed(connection: string) {
-          const checked = await ref.stub.handAllowed({
-            connection,
-            epoch: ref.epoch,
-            scope: ref.scope,
-          })
+          const checked = Lease.alive(
+            await ref.stub.handAllowed({
+              connection,
+              epoch: ref.epoch,
+              scope: ref.scope,
+            }),
+          )
           if (checked.kind === 'stale')
             throw new RemoteSql.StaleLeaseError({
               current: checked.epoch,
@@ -1883,12 +1903,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return remoteHandExecutor(renamed ? renamed.connection : connection)
         },
         async record(connection: string, request: Contracts.RemoteRequest) {
-          const recorded = await ref.stub.handRecord({
-            connection,
-            epoch: ref.epoch,
-            request,
-            scope: ref.scope,
-          })
+          const recorded = Lease.alive(
+            await ref.stub.handRecord({
+              connection,
+              epoch: ref.epoch,
+              request,
+              scope: ref.scope,
+            }),
+          )
           if (recorded.kind === 'stale')
             throw new RemoteSql.StaleLeaseError({
               current: recorded.epoch,
@@ -1897,12 +1919,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             })
         },
         async recover(request: { call_id?: unknown; session_id?: unknown }) {
-          const recovered = await ref.stub.handRecover({
-            call_id: request.call_id,
-            epoch: ref.epoch,
-            scope: ref.scope,
-            session_id: request.session_id,
-          })
+          const recovered = Lease.alive(
+            await ref.stub.handRecover({
+              call_id: request.call_id,
+              epoch: ref.epoch,
+              scope: ref.scope,
+              session_id: request.session_id,
+            }),
+          )
           if (recovered.kind === 'stale')
             throw new RemoteSql.StaleLeaseError({
               current: recovered.epoch,
@@ -2246,7 +2270,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (!ref.stub.heartbeat) return
       void ref.stub
         .heartbeat({ epoch: ref.epoch, request_id: id })
-        .then(async (res) => {
+        .then(async (found) => {
+          const res = Lease.alive(found)
           if (res.kind === 'stale') {
             if (res.deleted) {
               driveEntry.evicting = true
@@ -3014,6 +3039,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       } else {
         const held = stub
           .leaseHeld({ epoch: existing.epoch, scope })
+          .then((found) => Lease.alive(found))
           .catch(() => ({ attached_hands: [], held: false }))
         shapeTurn(descriptor, input)
         if (
@@ -3109,15 +3135,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     try {
-      const begun = await stub.begin({
-        ...(acquireOptions.active ? { active: true } : {}),
-        ...(acquireOptions.child ? { child: acquireOptions.child } : {}),
-        ...(acquireOptions.ifIdle ? { if_idle: true } : {}),
-        ...(acquireOptions.requestId ? { request_id: acquireOptions.requestId } : {}),
-        ...(existing ? { reuse_epoch: existing.epoch } : {}),
-        scope,
-      })
-      if (begun.kind === 'deleted') return { error: json({ error: 'session deleted' }, 410) }
+      const begun = Lease.alive(
+        await stub.begin({
+          ...(acquireOptions.active ? { active: true } : {}),
+          ...(acquireOptions.child ? { child: acquireOptions.child } : {}),
+          ...(acquireOptions.ifIdle ? { if_idle: true } : {}),
+          ...(acquireOptions.requestId ? { request_id: acquireOptions.requestId } : {}),
+          ...(existing ? { reuse_epoch: existing.epoch } : {}),
+          scope,
+        }),
+      )
       if (begun.kind === 'busy')
         return { busy: true, error: json({ error: 'session is busy' }, 409) }
       const pending = begun.pending_turns ?? []
@@ -3584,14 +3611,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const report = prep.submitted!.turn.report
     if (!unfinishedStatuses.has(report.status)) return json(report, 200)
     if (prep.submitted!.submitted === 'accepted') {
-      const queued = await stub.enqueueTurn({
-        alarm_ms: recoveryDelayMs,
-        bind: metadataBindEntries(scope, descriptor),
-        epoch: session.epoch,
-        input: body,
-        request_id: requestId,
-        scope,
-      })
+      const queued = Lease.alive(
+        await stub.enqueueTurn({
+          alarm_ms: recoveryDelayMs,
+          bind: metadataBindEntries(scope, descriptor),
+          epoch: session.epoch,
+          input: body,
+          request_id: requestId,
+          scope,
+        }),
+      )
       if (queued.kind === 'stale') return undefined
     }
     ctx.waitUntil(
@@ -3664,8 +3693,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       // "steered" promises the model sees the steer, so it is in pending_steers before the
       // answer even when this isolate's running turn takes it at once: a turn holds a steer
       // only in memory until it writes its log.
-      const queued = await stub.enqueueSteer({ prompt, request_id: requestId, scope })
-      if (queued.deleted) return json({ error: 'session deleted' }, 410)
+      const queued = Lease.alive(await stub.enqueueSteer({ prompt, request_id: requestId, scope }))
       if (!queued.accepted)
         return json({ error: 'no running turn takes steering; submit the message as a turn' }, 409)
       const active = driving.get(key)
@@ -3898,15 +3926,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             // Isolate is at capacity for a new WASM runtime. Enqueue the async 202 turn directly
             // into DO SQLite pending_turns with ZERO WASM instantiation so callers (e.g. workspace
             // runs) never hit 503 retry exhaustion and the DO alarm dispatches POST /recover.
-            const readMeta = await stub.readOpen({ request_id: requestId, scope })
-            if (readMeta.deleted) return json({ error: 'session deleted' }, 410)
+            const readMeta = Lease.alive(await stub.readOpen({ request_id: requestId, scope }))
             if (readMeta.turn_report !== undefined) {
               try {
                 return json(JSON.parse(readMeta.turn_report), 200)
               } catch {}
             }
-            const begun = await stub.begin({ if_idle: true, scope })
-            if (begun.kind === 'deleted') return json({ error: 'session deleted' }, 410)
+            const begun = Lease.alive(await stub.begin({ if_idle: true, scope }))
             if (begun.kind === 'busy') throw error
             const boundError = validateImmutableBindings(
               begun.metadata,
@@ -3925,14 +3951,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             descriptor.web_search = input.web_search as boolean | undefined
             descriptor.project_instructions =
               (input.project_instructions as string | undefined) || undefined
-            const queued = await stub.enqueueTurn({
-              alarm_ms: Math.min(recoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500)),
-              bind: metadataBindEntries(scope, descriptor),
-              epoch: begun.epoch,
-              input: body,
-              request_id: requestId,
-              scope,
-            })
+            const queued = Lease.alive(
+              await stub.enqueueTurn({
+                alarm_ms: Math.min(recoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500)),
+                bind: metadataBindEntries(scope, descriptor),
+                epoch: begun.epoch,
+                input: body,
+                request_id: requestId,
+                scope,
+              }),
+            )
             if (queued.kind === 'stale') {
               if (queued.deleted) return json({ error: 'session deleted' }, 410)
               if (attempt === 0) continue
@@ -4026,14 +4054,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             const submitted = prep.submitted!
             const unfinished = unfinishedStatuses.has(submitted.turn.report.status)
             if (unfinished) {
-              const queued = await stub.enqueueTurn({
-                alarm_ms: recoveryDelayMs,
-                bind: metadataBindEntries(scope, descriptor),
-                epoch: session.epoch,
-                input: body,
-                request_id: requestId,
-                scope,
-              })
+              const queued = Lease.alive(
+                await stub.enqueueTurn({
+                  alarm_ms: recoveryDelayMs,
+                  bind: metadataBindEntries(scope, descriptor),
+                  epoch: session.epoch,
+                  input: body,
+                  request_id: requestId,
+                  scope,
+                }),
+              )
               if (queued.kind === 'stale') {
                 await evict(key, session)
                 if (queued.deleted) return json({ error: 'session deleted' }, 410)
@@ -4804,8 +4834,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       })
       if (found && !unfinishedStatuses.has(found.status)) return json(found)
     }
-    const meta = await stub.readOpen({ request_id: requestId, scope })
-    if (meta.deleted) return json({ error: 'session deleted' }, 410)
+    const meta = Lease.alive(await stub.readOpen({ request_id: requestId, scope }))
     if (meta.turn_report !== undefined) {
       if (active && driving.get(key) === active && active.requestId === requestId) {
         await reclaimZombieDrive(key, active)
@@ -4946,7 +4975,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let hasSubagentEvents = false
     if (after >= subagentSeqBase) {
       const sub = stub.readSubagentEvents
-        ? await stub.readSubagentEvents({ after_id: after - subagentSeqBase, limit, scope })
+        ? Lease.alive(
+            await stub.readSubagentEvents({ after_id: after - subagentSeqBase, limit, scope }),
+          )
         : { events: [], has_more: false }
       if ('deleted' in sub && sub.deleted) return json({ error: 'session deleted' }, 410)
       const rebased = sub.events.map((event) => ({ ...event, seq: subagentSeqBase + event.seq }))
@@ -4976,8 +5007,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return next
         })
       } else {
-        const meta = await stub.readOpen({ scope })
-        if (meta.deleted) return json({ error: 'session deleted' }, 410)
+        const meta = Lease.alive(await stub.readOpen({ scope }))
         runConfig = meta.metadata.run_config
         codexCalls = meta.metadata.codex_calls
         hasSubagentEvents = meta.has_subagent_events ?? false
@@ -5010,7 +5040,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (!page.has_more && hasSubagentEvents && stub.readSubagentEvents) {
         const remaining = limit - page.events.length
         if (remaining > 0) {
-          const sub = await stub.readSubagentEvents({ after_id: 0, limit: remaining, scope })
+          const sub = Lease.alive(
+            await stub.readSubagentEvents({ after_id: 0, limit: remaining, scope }),
+          )
           const rebased = sub.events.map((event) => ({
             ...event,
             seq: subagentSeqBase + event.seq,
@@ -5046,8 +5078,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (descriptor.read_only) return json({ error: 'session access is read-only' }, 403)
     const key = warmKey(account, name, scope)
     const active = driving.get(key)
-    const result = await stub.cancelTurn({ request_id: requestId, scope })
-    if (result.deleted) return json({ error: 'session deleted' }, 410)
+    const result = Lease.alive(await stub.cancelTurn({ request_id: requestId, scope }))
     if (active && active.requestId === requestId) {
       active.cancelRequested.add(requestId)
       for (
@@ -5170,8 +5201,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const root = app.workspace?.cwd ?? '/workspace'
     const url = new URL(request.url)
     if (request.method === 'GET') {
-      const meta = await stub.readMeta({ scope })
-      if (meta.deleted) return json({ error: 'session deleted' }, 410)
+      const meta = Lease.alive(await stub.readMeta({ scope }))
       const fs = SqlFileSystem.create(RemoteSql.readOnly(stub, { valueLimit: meta.value_limit }), {
         scope,
       })
@@ -5187,8 +5217,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     const key = warmKey(params.account, params.name, scope)
     const held = warm.get(key)
-    const begun = await stub.begin({ ...(held ? { reuse_epoch: held.epoch } : {}), scope })
-    if (begun.kind === 'deleted') return json({ error: 'session deleted' }, 410)
+    const begun = Lease.alive(
+      await stub.begin({ ...(held ? { reuse_epoch: held.epoch } : {}), scope }),
+    )
     if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
     const remoteSql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
     const fs = SqlFileSystem.create(remoteSql, { scope })
@@ -5239,8 +5270,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return json({ error: error instanceof Error ? error.message : String(error) }, 409)
       }
     }
-    const meta = await stub.readMeta({ scope })
-    if (meta.deleted) return json({ error: 'session deleted' }, 410)
+    const meta = Lease.alive(await stub.readMeta({ scope }))
     if (!meta.has_gates)
       return json({ error: 'the session has no conversation to ask about yet' }, 409)
     const runtime = await openReadOnlyRuntime(meta, env, params)
@@ -5292,8 +5322,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               }),
             ),
           )
-        const meta = await stub.readMeta({ scope })
-        if (meta.deleted) return json({ error: 'session deleted' }, 410)
+        const meta = Lease.alive(await stub.readMeta({ scope }))
         if (!meta.has_gates) return json({ agents: [], next_after_agent_id: null })
         const runtime = await openReadOnlyRuntime(meta, env, params)
         try {
@@ -5321,8 +5350,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         const found = agents.find((entry) => entry.agent_id === id)
         return found ? json(found) : json({ error: 'subagent not found' }, 404)
       }
-      const meta = await stub.readMeta({ scope })
-      if (meta.deleted) return json({ error: 'session deleted' }, 410)
+      const meta = Lease.alive(await stub.readMeta({ scope }))
       if (!meta.has_gates)
         return id === undefined ? json({ agents: [] }) : json({ error: 'subagent not found' }, 404)
       const runtime = await openReadOnlyRuntime(meta, env, params)
@@ -5347,8 +5375,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         reusable.ref.env = env
         reusable.ref.stub = stub
       }
-      const meta = reusable ? undefined : await stub.readMeta({ scope })
-      if (meta?.deleted) return json({ error: 'session deleted' }, 410)
+      const meta = reusable ? undefined : Lease.alive(await stub.readMeta({ scope }))
       const hasStoredSubagents = reusable
         ? (reusable.ref.hasSubagentEvents ?? false)
         : (meta?.has_subagent_events ?? false)
@@ -5359,7 +5386,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         let cursor = after
         let hasMore = false
         for (let scanned = 0; scanned < subagentScanPages; scanned++) {
-          const page = await stub.readSubagentEvents({ after_id: afterId, limit: maxPage, scope })
+          const page = Lease.alive(
+            await stub.readSubagentEvents({ after_id: afterId, limit: maxPage, scope }),
+          )
           for (const rawEvent of page.events) {
             const event = { ...rawEvent, seq: subagentSeqBase + rawEvent.seq }
             afterId = rawEvent.seq
