@@ -46,6 +46,7 @@ export type Host = {
     recover(request: { call_id?: unknown; session_id?: unknown }): Promise<{ frame: string } | null>
   }
   modelStarted(): void
+  modelStreamOutcome?(outcome: { producedOutput: boolean; stalled: boolean }): void
   parent: {
     subagent(): Promise<Contracts.Subagent | null>
     tool(name: string, input: unknown, context: unknown): Promise<unknown>
@@ -480,7 +481,7 @@ export function runtime<E extends App.Env>(
           throw new Contracts.RemoteRefusalError("the hand's access token expired or was revoked")
         }
         if (request.op === 'remote_send' && request.dispatches && request.connection != null)
-          host.hand.record(request.connection, request)
+          void Promise.resolve(host.hand.record(request.connection, request)).catch(() => undefined)
         host.hand.active(1)
         try {
           const hostSignal = host.signal?.()
@@ -573,14 +574,42 @@ export function runtime<E extends App.Env>(
       host.dispatching()
       const response = await responding
       const diagnostic = response.headers.get('x-nanocode-model-diagnostic')
+      const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+      const streamIdleMs = options.app.modelStreamIdleMs ?? 300_000
+      const headerIdleMs = Number(response.headers.get('x-nanocode-stream-idle-ms'))
+      const effectiveStreamIdleMs =
+        Number.isFinite(headerIdleMs) && headerIdleMs > 0
+          ? streamIdleMs > 0
+            ? Math.min(headerIdleMs, streamIdleMs)
+            : headerIdleMs
+          : streamIdleMs
+      const watchedBody =
+        response.ok &&
+        response.body &&
+        contentType.includes('text/event-stream') &&
+        (effectiveStreamIdleMs > 0 || host.modelStreamOutcome !== undefined)
+          ? watchEventStream(
+              response.body,
+              effectiveStreamIdleMs,
+              combinedSignal,
+              host.modelStreamOutcome,
+            )
+          : response.body
       if (diagnostic) {
         host.diagnostic(diagnostic, timing)
         const headers = new Headers(response.headers)
         headers.delete('x-nanocode-model-diagnostic')
-        return new Response(response.body, {
+        return new Response(watchedBody, {
           status: response.status,
           statusText: response.statusText,
           headers,
+        })
+      }
+      if (watchedBody !== response.body) {
+        return new Response(watchedBody, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
         })
       }
       return response
@@ -592,7 +621,8 @@ export function runtime<E extends App.Env>(
         if (host.blocked()) throw new Error('request authority stopped')
         const combinedSignal = combineSignals(signal, host.signal?.())
         host.dispatched()
-        const spare = host.spares.take(request) ?? (await host.spares.adopt(request, combinedSignal))
+        const spare =
+          host.spares.take(request) ?? (await host.spares.adopt(request, combinedSignal))
         if (spare) {
           host.dispatching()
           return {
@@ -687,6 +717,126 @@ function attributed(request: Contracts.RemoteRequest): Contracts.RemoteRequest {
     frames[entry.index] = `${frame.slice(0, -1)},"subagent":${JSON.stringify(entry.subagent)}}`
   }
   return { ...request, frames }
+}
+
+function sseLineHasOutput(line: string): boolean {
+  if (!line.startsWith('data:')) return false
+  const payload = line.slice(5).trim()
+  if (!payload || payload === '[DONE]') return false
+  try {
+    const parsed = JSON.parse(payload) as Record<string, unknown>
+    const type = parsed.type
+    if (type === 'ping' || type === 'message_start' || type === 'message_stop') return false
+    if (type === 'message_delta') {
+      const usage = parsed.usage as { output_tokens?: unknown } | undefined
+      return typeof usage?.output_tokens === 'number' && usage.output_tokens > 0
+    }
+    if (type === 'response.created' || type === 'response.in_progress') return false
+    if (type === 'response.completed') {
+      const response = parsed.response as
+        | { output?: unknown[]; usage?: { output_tokens?: unknown } }
+        | undefined
+      const tokens = response?.usage?.output_tokens
+      return (
+        (typeof tokens === 'number' && tokens > 0) ||
+        (Array.isArray(response?.output) && response.output.length > 0)
+      )
+    }
+    return true
+  } catch {
+    return true
+  }
+}
+
+function watchEventStream(
+  body: ReadableStream<Uint8Array>,
+  idleMs: number,
+  signal: AbortSignal,
+  onOutcome: ((outcome: { producedOutput: boolean; stalled: boolean }) => void) | undefined,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let carry = ''
+  let producedOutput = false
+  let settled = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const finish = (stalled: boolean) => {
+    if (settled) return
+    settled = true
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    onOutcome?.({ producedOutput, stalled })
+  }
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      const armTimer = () => {
+        if (idleMs <= 0 || settled) return
+        if (timer !== undefined) clearTimeout(timer)
+        timer = setTimeout(() => {
+          if (settled) return
+          finish(true)
+          void reader.cancel().catch(() => undefined)
+          controller.error(new Error('provider response stream timed out without output'))
+        }, idleMs)
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        void reader.cancel().catch(() => undefined)
+      }
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+      armTimer()
+      void (async () => {
+        try {
+          for (;;) {
+            const next = await reader.read()
+            if (settled) return
+            if (next.done) {
+              const tail = carry + decoder.decode()
+              if (tail && sseLineHasOutput(tail)) producedOutput = true
+              finish(false)
+              controller.close()
+              return
+            }
+            if (next.value.byteLength > 0) {
+              const text = carry + decoder.decode(next.value, { stream: true })
+              const lines = text.split(/\r?\n/)
+              carry = lines.pop() ?? ''
+              let chunkProgress = false
+              for (const line of lines) {
+                if (sseLineHasOutput(line)) {
+                  producedOutput = true
+                  chunkProgress = true
+                }
+              }
+              if (chunkProgress) armTimer()
+              controller.enqueue(next.value)
+            }
+          }
+        } catch (error) {
+          if (!settled) {
+            finish(false)
+            controller.error(error)
+          }
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+        }
+      })()
+    },
+    cancel(reason) {
+      if (!settled) finish(false)
+      return reader.cancel(reason)
+    },
+  })
 }
 
 function withHand(

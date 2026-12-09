@@ -633,6 +633,7 @@ export type HostOptions = {
   blobs?: BlobHost
   engine?: EngineFactory
   gate_shard?: GateShardHost
+  http_stream_idle_ms?: number
   log_at_risk?: number
   log_model_boundaries?: boolean
   log_restarts?: number
