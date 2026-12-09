@@ -4087,14 +4087,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               const delegateLongTurnToRecover =
                 Boolean(env.SELF) &&
                 app.backgroundSliceMs === undefined &&
-                deferredQueued.length === 0 &&
-                (descriptor.thinking === 'high' ||
-                  descriptor.thinking === 'max' ||
-                  descriptor.thinking === 'xhigh')
+                deferredQueued.length === 0
               if (delegateLongTurnToRecover) {
-                // High/max reasoning single-step model calls routinely exceed Cloudflare's 30s
-                // post-response ctx.waitUntil cap. Hand off immediately to DO alarm -> streaming
-                // SELF /recover (25m slice) so waitUntil never kills the drive or drops finally.
                 await stub.armRecoveryAlarm({ delay_ms: 0, handoff: true }).catch(() => undefined)
                 await evict(key, session)
               } else {
