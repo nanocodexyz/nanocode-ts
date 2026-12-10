@@ -272,14 +272,16 @@ impl GateStore for HostShards {
                 let mut batch_bytes = 0usize;
                 let mut end = row_index;
                 while end < write.rows.len() {
-                    let row_size = LENGTH_BYTES * 2 + write.rows[end].0.len() + write.rows[end].1.len();
+                    let row_size =
+                        LENGTH_BYTES * 2 + write.rows[end].0.len() + write.rows[end].1.len();
                     if end > row_index && batch_bytes + row_size > SNAPSHOT_BATCH_BYTES {
                         break;
                     }
                     batch_bytes += row_size;
                     end += 1;
                 }
-                if end == write.rows.len() && batch_bytes + write.head.len() <= SNAPSHOT_BATCH_BYTES {
+                if end == write.rows.len() && batch_bytes + write.head.len() <= SNAPSHOT_BATCH_BYTES
+                {
                     break;
                 }
                 let mut stage = Vec::with_capacity(LENGTH_BYTES + batch_bytes);
@@ -444,8 +446,6 @@ impl GateStore for HostShards {
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
-            // A host shard answers each chunk by its gate and ordinal, so it keeps a framed gate's
-            // chunks as the plain rows they were framed from, which readers take as they come.
             let chunks = pack_chunks(gate.plain_chunks());
             let mut body = Vec::with_capacity(gate.bytes.len() + chunks.len());
             body.extend_from_slice(&gate.bytes);

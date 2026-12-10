@@ -30,7 +30,12 @@ thread_local! {
     static VALUE_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-pub(crate) type Saved = (Option<Migrated>, bool, Option<usize>, std::collections::HashMap<usize, u32>);
+pub(crate) type Saved = (
+    Option<Migrated>,
+    bool,
+    Option<usize>,
+    std::collections::BTreeMap<usize, u32>,
+);
 
 pub(crate) fn save() -> Saved {
     let saved = (
@@ -82,7 +87,7 @@ struct Transaction<'a> {
 }
 
 thread_local! {
-    static SENT: std::cell::RefCell<std::collections::HashMap<usize, u32>> = std::cell::RefCell::default();
+    static SENT: std::cell::RefCell<std::collections::BTreeMap<usize, u32>> = std::cell::RefCell::default();
 }
 
 struct Interned<'a> {
@@ -98,8 +103,8 @@ impl<'a> Interned<'a> {
                 .map(|statement| {
                     let next = u32::try_from(sent.len()).unwrap_or(u32::MAX);
                     match sent.entry(statement.sql.as_ptr() as usize) {
-                        std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
+                        std::collections::btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
                             Err(*entry.insert(next))
                         }
                     }
@@ -333,8 +338,8 @@ fn intern(sql: &'static str) -> Result<u32, u32> {
     SENT.with_borrow_mut(|sent| {
         let next = u32::try_from(sent.len()).unwrap_or(u32::MAX);
         match sent.entry(sql.as_ptr() as usize) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
-            std::collections::hash_map::Entry::Vacant(entry) => Err(*entry.insert(next)),
+            std::collections::btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
+            std::collections::btree_map::Entry::Vacant(entry) => Err(*entry.insert(next)),
         }
     })
 }
@@ -414,7 +419,11 @@ impl Sql for GateWorker {
     }
 
     fn dialect(&self) -> SqlDialect {
-        if PG.get() { SqlDialect::Postgres } else { SqlDialect::Sqlite }
+        if PG.get() {
+            SqlDialect::Postgres
+        } else {
+            SqlDialect::Sqlite
+        }
     }
 
     fn row_bytes_max(&self) -> Option<u64> {

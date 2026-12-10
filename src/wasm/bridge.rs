@@ -238,11 +238,7 @@ fn arm_timer(now: f64, deadline: f64) {
                     let _ = tx.send(());
                 }
             }
-            timers
-                .waiters
-                .values()
-                .map(|(dl, _)| *dl)
-                .reduce(f64::min)
+            timers.waiters.values().map(|(dl, _)| *dl).reduce(f64::min)
         });
         if let Some(next_dl) = next_deadline {
             arm_timer(now, next_dl);

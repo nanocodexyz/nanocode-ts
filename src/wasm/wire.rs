@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::BTreeMap};
 
 use nanocode_code_mode::remote::{WireDecoder, WireEncoder};
 
@@ -6,8 +6,8 @@ use super::bridge;
 
 struct WireState {
     next_id: u32,
-    encoders: HashMap<u32, WireEncoder>,
-    decoders: HashMap<u32, WireDecoder>,
+    encoders: BTreeMap<u32, WireEncoder>,
+    decoders: BTreeMap<u32, WireDecoder>,
     output: Vec<u8>,
 }
 
@@ -15,14 +15,15 @@ impl WireState {
     fn new() -> Self {
         Self {
             next_id: 1,
-            encoders: HashMap::new(),
-            decoders: HashMap::new(),
+            encoders: BTreeMap::new(),
+            decoders: BTreeMap::new(),
             output: Vec::new(),
         }
     }
 
     fn alloc_id(&mut self) -> u32 {
         let id = self.next_id;
+        assert!(id != 0, "wire id must be nonzero");
         self.next_id = self.next_id.wrapping_add(1).max(1);
         id
     }
@@ -79,11 +80,7 @@ pub extern "C" fn wire_encoder_new() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wire_encoder_encode(
-    handle: u32,
-    pointer: *mut u8,
-    length: usize,
-) -> i32 {
+pub unsafe extern "C" fn wire_encoder_encode(handle: u32, pointer: *mut u8, length: usize) -> i32 {
     let bytes = unsafe { bridge::take_bytes(pointer, length) };
     WIRE.with_borrow_mut(|state| {
         let frames = match parse_length_prefixed(&bytes) {
@@ -119,11 +116,7 @@ pub extern "C" fn wire_decoder_new(max_frame_bytes: usize) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wire_decoder_decode(
-    handle: u32,
-    pointer: *mut u8,
-    length: usize,
-) -> i32 {
+pub unsafe extern "C" fn wire_decoder_decode(handle: u32, pointer: *mut u8, length: usize) -> i32 {
     let bytes = unsafe { bridge::take_bytes(pointer, length) };
     WIRE.with_borrow_mut(|state| {
         let Some(decoder) = state.decoders.get_mut(&handle) else {

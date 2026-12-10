@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::BTreeMap};
 
 use nanocode::durability::{
     BranchCursor, BranchExport, BranchImport, BranchPage, BranchPoint, SessionStore, SessionSummary,
@@ -16,10 +16,10 @@ pub enum At {
 }
 
 thread_local! {
-    static IMPORTS: RefCell<HashMap<String, (BranchExport, BranchImport)>> = RefCell::new(HashMap::new());
+    static IMPORTS: RefCell<BTreeMap<String, (BranchExport, BranchImport)>> = RefCell::new(BTreeMap::new());
 }
 
-pub(crate) type Saved = HashMap<String, (BranchExport, BranchImport)>;
+pub(crate) type Saved = BTreeMap<String, (BranchExport, BranchImport)>;
 
 pub(crate) fn save() -> Saved {
     IMPORTS.with(|v| std::mem::take(&mut *v.borrow_mut()))

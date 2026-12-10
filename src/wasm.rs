@@ -41,26 +41,22 @@ use std::{
 #[cfg(feature = "full")]
 use nanocode::antigravity::GoogleBuilder;
 #[cfg(not(nanocode_gates_only))]
-use nanocode_code_mode::embedded::CodeModeHost;
-#[cfg(not(nanocode_gates_only))]
-use nanocode_code_mode::remote::{CodeModeExecutors, PLACEMENT_INSTRUCTIONS};
-#[cfg(not(nanocode_gates_only))]
 use nanocode::{
     AgentId, SubagentControl,
     durability::{BranchCursor, BranchExport, BranchPage},
 };
 use nanocode::{
-    ClaudeClient, ClaudeHarness, ClaudeModel,
-    HarnessFamily, ModelInfo, ModelSelection, ModelTransport, Nanocode, NanocodeError,
-    PromptRejection, ServiceTier, SteerReceiptStatus, Thinking, Tools,
+    ClaudeClient, ClaudeHarness, ClaudeModel, HarnessFamily, ModelInfo, ModelSelection,
+    ModelTransport, Nanocode, NanocodeError, PromptRejection, ServiceTier, SteerReceiptStatus,
+    Thinking, Tools,
     agent::input::UserInput,
     backend::Prompt,
     claude::ClaudeEnvironment,
     durability::{InitialSettings, SessionRecord, SessionStore},
     hedge::{HedgePolicy, Hedging},
     session_host::{
-        Driven, ImportedTurn, InboxError, LogEntry, LoggedEvent, Replaced, Submission,
-        Submitted, TurnInbox, TurnRecord, TurnState,
+        Driven, ImportedTurn, InboxError, LogEntry, LoggedEvent, Replaced, Submission, Submitted,
+        TurnInbox, TurnRecord, TurnState,
     },
     tool_contract::{Tool, ToolCollection},
 };
@@ -69,11 +65,14 @@ use nanocode::{
     CodexHarness, Model, OpenAi,
     agent::ExecutionEnvironment,
     codex::{
-        CyberAccessProgram as SdkCyberAccessProgram, OpenAiAuth,
-        auto_compact_token_limit,
+        CyberAccessProgram as SdkCyberAccessProgram, OpenAiAuth, auto_compact_token_limit,
         transport::{ChatGateway, ResponsesGateway, ResponsesHistory, ResponsesTransport},
     },
 };
+#[cfg(not(nanocode_gates_only))]
+use nanocode_code_mode::embedded::CodeModeHost;
+#[cfg(not(nanocode_gates_only))]
+use nanocode_code_mode::remote::{CodeModeExecutors, PLACEMENT_INSTRUCTIONS};
 use serde::{Deserialize, Serialize};
 
 use serde_json::{Map, Value, json, value::RawValue};
@@ -300,7 +299,12 @@ struct Hedge {
     window: Option<NonZeroUsize>,
 }
 
-type Endpoints = (Option<Endpoint>, Option<Endpoint>, Option<Endpoint>, Option<Endpoint>);
+type Endpoints = (
+    Option<Endpoint>,
+    Option<Endpoint>,
+    Option<Endpoint>,
+    Option<Endpoint>,
+);
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -464,7 +468,9 @@ fn parse_raw_opt<T: serde::de::DeserializeOwned>(
     raw: Option<Box<RawValue>>,
 ) -> Result<Option<T>, String> {
     match raw {
-        Some(raw) => serde_json::from_str::<Option<T>>(raw.get()).map_err(|error| error.to_string()),
+        Some(raw) => {
+            serde_json::from_str::<Option<T>>(raw.get()).map_err(|error| error.to_string())
+        }
         None => Ok(None),
     }
 }
@@ -1111,11 +1117,8 @@ fn claude_harness(
     let http = nanocode::claude::transport::HttpClient::new(
         nanocode::claude::transport::SenderTransport(wire_transport),
     );
-    let mut client = ClaudeClient::with_auth_headers(
-        http,
-        url,
-        nanocode_http::header::HeaderMap::new(),
-    );
+    let mut client =
+        ClaudeClient::with_auth_headers(http, url, nanocode_http::header::HeaderMap::new());
     if endpoint.subscription {
         client = client.subscription_compatibility();
     }
@@ -1864,7 +1867,11 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         load_mcp(mcp_servers, &log, &mut shared).await?
     };
     #[cfg(nanocode_gates_only)]
-    if config.mcp_servers.as_deref().is_some_and(|raw| raw.get() != "[]" && raw.get() != "null") {
+    if config
+        .mcp_servers
+        .as_deref()
+        .is_some_and(|raw| raw.get() != "[]" && raw.get() != "null")
+    {
         return Err(configuration(
             "this module runs Claude gate-log sessions without MCP servers",
         ));
@@ -1895,7 +1902,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .log_query(&config.session_id)
             .await
             .map_err(configuration)?;
-        log.declare(tool.definition().name(), nanocode_turnlog::EffectClass::None);
+        log.declare(
+            tool.definition().name(),
+            nanocode_turnlog::EffectClass::None,
+        );
         shared.push(tool);
     }
     let claude_is_openai =
@@ -2003,7 +2013,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .add_shared_tools(
                 hands
                     .iter()
-                    .filter(|_| !(matches!(family, Provider::Pi) || (claude_direct && matches!(family, Provider::Claude))))
+                    .filter(|_| {
+                        !(matches!(family, Provider::Pi)
+                            || (claude_direct && matches!(family, Provider::Claude)))
+                    })
                     .chain(shared.iter())
                     .cloned()
                     .chain(search(family))
@@ -2012,7 +2025,13 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .map_err(configuration)?;
         #[cfg(nanocode_gates_only)]
         let tools = base
-            .add_shared_tools(shared.iter().cloned().chain(search(family)).chain(image(family)))
+            .add_shared_tools(
+                shared
+                    .iter()
+                    .cloned()
+                    .chain(search(family))
+                    .chain(image(family)),
+            )
             .map_err(configuration)?;
         #[cfg(not(nanocode_gates_only))]
         if placement || local {
@@ -2026,36 +2045,41 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         }
         Ok(tools)
     };
-    let gated = |tools: Tools,
-                 settings: nanocode::tool_contract::ToolSettings,
-                 family: Provider,
-                 extract: &dyn Fn(Vec<String>) -> Option<Arc<dyn nanocode::gates::Extract>>| {
-        #[cfg(feature = "full")]
-        let own = matches!(
-            (family, config.provider),
-            (Provider::Claude, Provider::Claude)
-                | (Provider::Codex, Provider::Codex)
-                | (Provider::Antigravity, Provider::Antigravity)
-                | (Provider::Pi, Provider::Pi)
-        );
-        #[cfg(not(feature = "full"))]
-        let own = matches!((family, config.provider), (Provider::Claude, Provider::Claude));
-        if own {
-            let Log::Gates(gates) = log.as_ref();
-            let names = gates::CODE_MODE_TOOLS
-                .iter()
-                .filter(|_| local || placement)
-                .map(|name| (*name).to_owned())
-                .chain(
-                    tools
-                        .registered_tools()
-                        .map(|tool| tool.definition().name().to_owned()),
-                )
-                .collect();
-            let extract = extract(names)
-                .ok_or_else(|| configuration("this model's harness reads no gate log output"))?;
-            gates.extract(extract).map_err(configuration)?;
-        }
+    let gated =
+        |tools: Tools,
+         settings: nanocode::tool_contract::ToolSettings,
+         family: Provider,
+         extract: &dyn Fn(Vec<String>) -> Option<Arc<dyn nanocode::gates::Extract>>| {
+            #[cfg(feature = "full")]
+            let own = matches!(
+                (family, config.provider),
+                (Provider::Claude, Provider::Claude)
+                    | (Provider::Codex, Provider::Codex)
+                    | (Provider::Antigravity, Provider::Antigravity)
+                    | (Provider::Pi, Provider::Pi)
+            );
+            #[cfg(not(feature = "full"))]
+            let own = matches!(
+                (family, config.provider),
+                (Provider::Claude, Provider::Claude)
+            );
+            if own {
+                let Log::Gates(gates) = log.as_ref();
+                let names = gates::CODE_MODE_TOOLS
+                    .iter()
+                    .filter(|_| local || placement)
+                    .map(|name| (*name).to_owned())
+                    .chain(
+                        tools
+                            .registered_tools()
+                            .map(|tool| tool.definition().name().to_owned()),
+                    )
+                    .collect();
+                let extract = extract(names).ok_or_else(|| {
+                    configuration("this model's harness reads no gate log output")
+                })?;
+                gates.extract(extract).map_err(configuration)?;
+            }
             let builder = tools
                 .into_builder()
                 .effect_gate(log.gate())
@@ -2177,11 +2201,11 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
     #[cfg(not(nanocode_gates_only))]
     {
-    if !config.subagents.unwrap_or(true) {
-        builder = builder.without_subagents();
-    } else if config.remote_children {
-        builder = builder.child_host(children::HostChildren);
-    }
+        if !config.subagents.unwrap_or(true) {
+            builder = builder.without_subagents();
+        } else if config.remote_children {
+            builder = builder.child_host(children::HostChildren);
+        }
     }
     builder = builder
         .workspace(config.workspace.as_deref().unwrap_or("/"))
@@ -2478,9 +2502,10 @@ fn harnessed(
         };
         let item = (!context)
             .then(|| {
-                decision["splice"]["items"].as_array()?.iter().find(|item| {
-                    item["type"] == "message" && item["role"] == "user"
-                })
+                decision["splice"]["items"]
+                    .as_array()?
+                    .iter()
+                    .find(|item| item["type"] == "message" && item["role"] == "user")
             })
             .flatten()
             .cloned();
@@ -2494,7 +2519,8 @@ fn harnessed(
                 hand: None,
                 first: None,
                 item_id: last_item_id.clone(),
-                session_id: last_session_id.clone(),            }),
+                session_id: last_session_id.clone(),
+            }),
         ));
         if let (Some(item), Some(workspace)) = (item, workspace) {
             context = true;
@@ -2510,7 +2536,8 @@ fn harnessed(
                     hand: None,
                     first: None,
                     item_id: last_item_id.clone(),
-                    session_id: last_session_id.clone(),                }),
+                    session_id: last_session_id.clone(),
+                }),
             ));
         }
     }
@@ -2675,7 +2702,9 @@ fn count_turn_messages(facts: &[nanocode_durability_core::StoredFact]) -> u64 {
                         let added = splice["messages"]
                             .as_array()
                             .map_or(0, |items| items.len() as u64);
-                        count = count.saturating_sub(to.saturating_sub(from)).saturating_add(added);
+                        count = count
+                            .saturating_sub(to.saturating_sub(from))
+                            .saturating_add(added);
                     }
                 }
             }
@@ -2711,7 +2740,10 @@ fn shift_splice(
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw.get()) else {
         return Ok(Fact::Input(input));
     };
-    let Some(splice) = value.get_mut("splice").and_then(serde_json::Value::as_object_mut) else {
+    let Some(splice) = value
+        .get_mut("splice")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
         return Ok(Fact::Input(input));
     };
     let Some(from) = splice.get("from").and_then(serde_json::Value::as_u64) else {
@@ -2759,7 +2791,10 @@ fn group_turns(
                 _ => match turns.iter().position(|chunk| chunk.turn == turn_id) {
                     Some(idx) => idx,
                     None => {
-                        let at = turn_times.get(turn_id).copied().or_else(|| uuidv7_millis(turn_id));
+                        let at = turn_times
+                            .get(turn_id)
+                            .copied()
+                            .or_else(|| uuidv7_millis(turn_id));
                         let mut chunk_facts = Vec::new();
                         if turns.is_empty() {
                             preamble.append(&mut pending);
@@ -2790,7 +2825,11 @@ fn group_turns(
             }
         } else if let Some(idx) = current {
             if let Fact::Decision(Decision::Time { unix_millis }) = &fact {
-                turns[idx].at = Some(turns[idx].at.map_or(*unix_millis, |cur| cur.min(*unix_millis)));
+                turns[idx].at = Some(
+                    turns[idx]
+                        .at
+                        .map_or(*unix_millis, |cur| cur.min(*unix_millis)),
+                );
             }
             turns[idx].facts.push(fact);
         } else {
@@ -2824,8 +2863,12 @@ fn split_index(
     }
     let first_gate = &gate_only[0];
     let last_gate = &gate_only[gate_only.len() - 1];
-    let gate_start = first_gate.at.or_else(|| gate_window.map(|(created, _)| created));
-    let gate_end = last_gate.at.or_else(|| gate_window.map(|(_, updated)| updated));
+    let gate_start = first_gate
+        .at
+        .or_else(|| gate_window.map(|(created, _)| created));
+    let gate_end = last_gate
+        .at
+        .or_else(|| gate_window.map(|(_, updated)| updated));
 
     let resolve_ids = |lo: usize, hi: usize| -> Option<usize> {
         let slice = &log_turns[lo..hi];
@@ -2883,9 +2926,9 @@ fn merge_turns(
     gate_turns: Vec<TurnChunk>,
     gate_window: Option<(u64, u64)>,
 ) -> Result<Vec<(u64, nanocode_durability_core::StoredFact)>, String> {
-    use std::collections::HashSet;
+    use std::collections::BTreeSet;
 
-    let log_ids: HashSet<String> = log_turns.iter().map(|chunk| chunk.turn.clone()).collect();
+    let log_ids: BTreeSet<String> = log_turns.iter().map(|chunk| chunk.turn.clone()).collect();
     let mut last_overlap_in_log: Option<usize> = None;
     let mut gate_overlap_before = 0u64;
     let mut seen_gate_only = false;
@@ -2895,7 +2938,8 @@ fn merge_turns(
         if log_ids.contains(&chunk.turn) {
             if !seen_gate_only {
                 if let Some(idx) = log_turns.iter().position(|held| held.turn == chunk.turn) {
-                    last_overlap_in_log = Some(last_overlap_in_log.map_or(idx, |prev| prev.max(idx)));
+                    last_overlap_in_log =
+                        Some(last_overlap_in_log.map_or(idx, |prev| prev.max(idx)));
                 }
                 gate_overlap_before += chunk.messages;
             }
@@ -2953,9 +2997,7 @@ fn merge_turns(
         || ordered
             .first()
             .is_some_and(|chunk| chunk.facts.iter().any(is_template_fact));
-    if !has_initial_template
-        && let Some(template) = earliest_template
-    {
+    if !has_initial_template && let Some(template) = earliest_template {
         log_preamble.insert(0, template);
     }
 
@@ -3457,9 +3499,7 @@ fn remerge_turns(
         || ordered
             .first()
             .is_some_and(|facts| facts.iter().any(is_template_fact));
-    if !has_initial_template
-        && let Some(template) = earliest_template
-    {
+    if !has_initial_template && let Some(template) = earliest_template {
         log_preamble.insert(0, template);
     }
 
@@ -3491,7 +3531,12 @@ fn template_tool_names(body: &[u8]) -> Vec<String> {
         .get("rendering")
         .and_then(|v| v.get("request"))
         .and_then(|v| v.get("tools"))
-        .or_else(|| value.get("template").and_then(|v| v.get("request")).and_then(|v| v.get("tools")))
+        .or_else(|| {
+            value
+                .get("template")
+                .and_then(|v| v.get("request"))
+                .and_then(|v| v.get("tools"))
+        })
         .or_else(|| value.get("render").and_then(|v| v.get("tools")))
         .or_else(|| value.get("template").and_then(|v| v.get("tools")));
     let Some(items) = tools.and_then(serde_json::Value::as_array) else {
@@ -4217,7 +4262,9 @@ fn dispatch_bytes(bytes: &[u8]) -> Dispatch {
             Err(error) => Dispatch::Ready(Err(error)),
         },
         "snapshot" => match parse_payload::<SnapshotArgs>(payload) {
-            Ok(args) => pending_value(async move { ready()?.snapshot(args.gates, args.bytes).await }),
+            Ok(args) => {
+                pending_value(async move { ready()?.snapshot(args.gates, args.bytes).await })
+            }
             Err(error) => Dispatch::Ready(Err(error)),
         },
         "turn" => match parse_payload::<TurnArgs>(payload) {
@@ -4554,7 +4601,9 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
                 workspace,
             },
         )),
-        Cold::Append { scope, events } => pending_value(async move { append(&scope, events).await }),
+        Cold::Append { scope, events } => {
+            pending_value(async move { append(&scope, events).await })
+        }
         Cold::Cancel {
             scope,
             request_id,
@@ -4578,7 +4627,9 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
             error,
             kind,
             retry_at,
-        } => pending_value(async move { retry(&scope, &request_id, &error, &kind, retry_at).await }),
+        } => {
+            pending_value(async move { retry(&scope, &request_id, &error, &kind, retry_at).await })
+        }
         Cold::Finish {
             scope,
             request_id,
@@ -4756,7 +4807,11 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
                     return Err("budget_usd must be a positive number of USD or null".into());
                 }
                 Some(usd) => {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "usd * 1e9 rounds to u64 nano-USD; finite positive checked above"
+                    )]
                     let nano = (usd * 1e9).round() as u64;
                     Some(nanocode::UsdAmount::from_nano_usd(nano))
                 }
@@ -4861,7 +4916,9 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
             export,
             cursor,
             max_bytes,
-        } => pending_raw(async move { raw(&branch::page(&session_id, &export, cursor, max_bytes).await?) }),
+        } => pending_raw(async move {
+            raw(&branch::page(&session_id, &export, cursor, max_bytes).await?)
+        }),
         #[cfg(not(nanocode_gates_only))]
         Cold::ImportBranch { session_id, export } => pending_value(async move {
             let next = branch::import(&session_id, export, None).await?;

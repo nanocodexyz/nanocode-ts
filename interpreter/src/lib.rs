@@ -1,4 +1,4 @@
-#![allow(clippy::missing_safety_doc)]
+#![expect(clippy::missing_safety_doc, reason = "unsafe boundary functions need no safety doc per AGENTS.md")]
 
 use std::cell::{Cell, RefCell};
 
@@ -51,7 +51,9 @@ fn put<T>(list: &mut Vec<Option<T>>, value: T) -> u32 {
         return index as u32;
     }
     list.push(Some(value));
-    (list.len() - 1) as u32
+    let len = list.len();
+    assert!(len <= u32::MAX as usize + 1, "instance list must not exceed u32::MAX");
+    (len - 1) as u32
 }
 
 fn output(text: &str) {

@@ -19,8 +19,6 @@ use super::store::WorkerStore;
 
 thread_local! {
     static BOARDS: RefCell<BTreeMap<u32, Option<Vec<Board>>>> = const { RefCell::new(BTreeMap::new()) };
-    /// Per open board, each partition's next seq when it last opened from or saved a checkpoint,
-    /// so a close does not rewrite a checkpoint the fold has not moved past.
     static SAVED: RefCell<BTreeMap<u32, Vec<u64>>> = const { RefCell::new(BTreeMap::new()) };
 }
 
@@ -41,8 +39,6 @@ pub(crate) enum Request {
         actor: String,
         partitions: NonZeroU32,
         scope: String,
-        /// Events a partition folds past its last checkpoint before it saves another; 0 saves
-        /// none on its own. Unset keeps nanocode's default.
         #[serde(default)]
         checkpoint_every: Option<u64>,
         #[serde(default)]
@@ -131,8 +127,6 @@ async fn answer(request: Request) -> Result<Value, String> {
             saved.map(Value::Bool)
         }
         Request::Close { board } => {
-            // A closing board saves its fold for the next open; a failed save only means that
-            // open replays more, so the close still succeeds.
             if let Some(Some(mut boards)) = BOARDS.with_borrow_mut(|boards| boards.remove(&board)) {
                 let _ = checkpoint(board, &mut boards, false).await;
             }
@@ -152,8 +146,9 @@ async fn answer(request: Request) -> Result<Value, String> {
             checkpoint_every,
             retain,
         } => {
-            // Each Board.open instantiates its own module, so this setting is this board's.
-            checkpoints::checkpoint_every(checkpoint_every.unwrap_or(checkpoints::CHECKPOINT_EVERY));
+            checkpoints::checkpoint_every(
+                checkpoint_every.unwrap_or(checkpoints::CHECKPOINT_EVERY),
+            );
             open(&scope, &actor, partitions, retain).await
         }
         Request::Opened { board } => BOARDS.with_borrow(|boards| {
@@ -293,9 +288,6 @@ async fn open(
     Ok(json!(handle))
 }
 
-/// Saves each partition's fold as its scope's checkpoint; unless forced, only the partitions
-/// whose fold moved past the checkpoint this handle opened from or saved last. Returns whether
-/// any partition saved one.
 async fn checkpoint(handle: u32, boards: &mut [Board], force: bool) -> Result<bool, String> {
     let mut marks = SAVED.with_borrow(|saved| saved.get(&handle).cloned().unwrap_or_default());
     marks.resize(boards.len(), 0);
@@ -338,7 +330,9 @@ fn text_limit(boards: &[Board]) -> Value {
 fn opened(opened: &Opened) -> Value {
     match opened {
         Opened::Resumed => json!({ "from": "resumed" }),
-        Opened::Checkpoint { seq, tail } => json!({ "from": "checkpoint", "seq": seq, "tail": tail }),
+        Opened::Checkpoint { seq, tail } => {
+            json!({ "from": "checkpoint", "seq": seq, "tail": tail })
+        }
         Opened::Replay(fallback) => {
             let (kind, detail) = match fallback {
                 Fallback::Unsupported => ("unsupported", None),
@@ -399,7 +393,10 @@ fn unknown(board: u32) -> String {
 }
 
 fn route(boards: &[Board], by: Option<&str>, op: Op) -> Result<(Vec<usize>, Op), String> {
-    let writer = boards.first().ok_or("the board has no partitions")?.writer();
+    let writer = boards
+        .first()
+        .ok_or("the board has no partitions")?
+        .writer();
     let merged = Merged::new(boards.iter().map(Board::fold).collect());
     match merged.place(by.unwrap_or(writer), op) {
         (Route::One(partition), op) => Ok((vec![partition.0 as usize], op)),
@@ -648,9 +645,10 @@ fn view(merged: &Merged<'_>, task: &Task, at_ms: u64) -> Value {
             }
             claimed
         }
-        Phase::Done { result, worker } => {
-            finished(json!({ "outcome": { "done": result }, "phase": "done" }), worker.as_deref())
-        }
+        Phase::Done { result, worker } => finished(
+            json!({ "outcome": { "done": result }, "phase": "done" }),
+            worker.as_deref(),
+        ),
         Phase::Failed { error, worker } => finished(
             json!({ "outcome": { "failed": error }, "phase": "failed" }),
             worker.as_deref(),

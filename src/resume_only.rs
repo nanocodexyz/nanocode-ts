@@ -453,7 +453,11 @@ fn snapshot_rows_and_tip(
                 params: &head_params,
             },
         ];
-        let queries: &[Query<'_>] = if first { &both } else { std::slice::from_ref(&page_query) };
+        let queries: &[Query<'_>] = if first {
+            &both
+        } else {
+            std::slice::from_ref(&page_query)
+        };
         streamed(queries, |statement, columns| match statement {
             0 => {
                 seen += 1;
@@ -591,10 +595,10 @@ fn check_wire_chunk_roles(
     let mut start = 0usize;
     for msg in first..first + messages {
         let at = msg * 4;
-        let Some(slice) = lengths.get(at..at + 4) else {
+        let Some(&[b0, b1, b2, b3]) = lengths.get(at..at + 4) else {
             return false;
         };
-        let len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        let len = u32::from_le_bytes([b0, b1, b2, b3]) as usize;
         let Some(end) = start.checked_add(len) else {
             return false;
         };
@@ -613,8 +617,10 @@ fn wire_body_prefix_len(lengths: &[u8], first: usize, count: usize) -> Option<us
     let mut total = 0usize;
     for i in 0..count {
         let at = (first + i) * 4;
-        let slice = lengths.get(at..at + 4)?;
-        let len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        let &[b0, b1, b2, b3] = lengths.get(at..at + 4)? else {
+            return None;
+        };
+        let len = u32::from_le_bytes([b0, b1, b2, b3]) as usize;
         if i > 0 {
             total = total.checked_add(1)?;
         }
@@ -804,7 +810,9 @@ fn render_spliced_direct(
         0 => &[],
         id => shipped(u64::from(id))?.bytes(),
     };
-    let records_at = block_count.checked_mul(FOLD_BLOCK)?.checked_add(FOLD_HEAD)?;
+    let records_at = block_count
+        .checked_mul(FOLD_BLOCK)?
+        .checked_add(FOLD_HEAD)?;
     let index_at = records_at.checked_add(records_len)?;
     let frames_at = index_at.checked_add(index_len)?;
     if frames_at.checked_add(frames_len) != Some(section.len()) {
@@ -1145,7 +1153,8 @@ fn text(bytes: &[u8], range: Range<usize>) -> Option<String> {
                             if !(0xDC00..=0xDFFF).contains(&lo) {
                                 return None;
                             }
-                            let cp = 0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00));
+                            let cp =
+                                0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00));
                             out.push(char::from_u32(cp)?);
                         } else if (0xDC00..=0xDFFF).contains(&hi) {
                             return None;
@@ -1177,7 +1186,14 @@ fn quoted(out: &mut Vec<u8>, s: &str) {
             0x0D => b"\\r",
             0x00..=0x1F => {
                 out.extend_from_slice(&bytes[start..i]);
-                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]);
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ]);
                 start = i + 1;
                 continue;
             }
@@ -1789,8 +1805,8 @@ fn render(request: Request) -> Result<Outcome, &'static str> {
         .route
         .as_deref()
         .and_then(|bytes| std::str::from_utf8(bytes).ok());
-    let total_tokens = template.total_tokens_reminder
-        && route.is_none_or(total_tokens_reminder_model);
+    let total_tokens =
+        template.total_tokens_reminder && route.is_none_or(total_tokens_reminder_model);
     let user_id_bytes = format_api_user_id(
         template.install.as_deref(),
         template.account.as_deref(),

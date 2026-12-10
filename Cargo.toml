@@ -137,11 +137,18 @@ opt-level = 3
 opt-level = "s"
 
 [patch.crates-io]
+graviola = { path = "../nanocodex/crates/patches/graviola" }
+indexmap = { path = "../nanocodex/crates/core/indexmap" }
+itoa = { path = "../nanocodex/crates/core/itoa" }
+memchr = { path = "../nanocodex/crates/core/memchr" }
+rustls = { path = "../nanocodex/crates/patches/rustls" }
+rustls-pki-types = { path = "../nanocodex/crates/patches/rustls-pki-types" }
+rustls-platform-verifier = { path = "../nanocodex/crates/patches/rustls-platform-verifier" }
+rustls-webpki = { path = "../nanocodex/crates/patches/rustls-webpki" }
 serde = { path = "../nanocodex/crates/patches/serde" }
 serde_core = { path = "../nanocodex/crates/patches/serde_core" }
 serde_derive = { path = "../nanocodex/crates/core/serde-derive" }
 serde_json = { path = "../nanocodex/crates/patches/serde_json" }
-itoa = { path = "../nanocodex/crates/core/itoa" }
 unicode-normalization = { path = "../nanocodex/crates/core/unicode-normalization" }
 
 [lints.rust]

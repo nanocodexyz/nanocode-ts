@@ -178,8 +178,10 @@ impl ShellExecutor for HostShell {
                         if !output.is_empty() && !output.ends_with('\n') {
                             output.push('\n');
                         }
-                        output.push_str("[output truncated by workspace shell]
-");
+                        output.push_str(
+                            "[output truncated by workspace shell]
+",
+                        );
                     }
                     let original = output.len().saturating_add(3) / 4;
                     let (output, _) = redact_and_limit(

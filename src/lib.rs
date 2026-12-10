@@ -1,9 +1,13 @@
 #[cfg(all(target_family = "wasm", feature = "board", not(feature = "agents")))]
 mod board_wasm;
-#[cfg(all(target_family = "wasm", feature = "resume-only", not(feature = "agents")))]
-mod resume_only;
 #[cfg(all(target_family = "wasm", feature = "agents"))]
 mod resume;
+#[cfg(all(
+    target_family = "wasm",
+    feature = "resume-only",
+    not(feature = "agents")
+))]
+mod resume_only;
 #[cfg(all(target_family = "wasm", feature = "agents"))]
 #[cfg_attr(
     not(feature = "full"),

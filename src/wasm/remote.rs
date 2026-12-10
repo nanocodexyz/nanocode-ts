@@ -83,12 +83,8 @@ pub struct ToolSelection {
 
 pub struct ToolSelections(HashMap<String, ToolSelection>);
 
-
 impl ToolSelections {
-    pub fn new(
-        mut selections: HashMap<String, ToolSelection>,
-        claude_direct: bool,
-    ) -> Self {
+    pub fn new(mut selections: HashMap<String, ToolSelection>, claude_direct: bool) -> Self {
         if claude_direct {
             selections
                 .entry("claude".to_owned())
@@ -330,7 +326,9 @@ impl RemoteLink for WorkerLink {
 
     fn changed(&self) {
         spawn(async {
-            let _ = super::bridge::call_binary(&super::bridge::encode_tag(super::bridge::OpTag::Wake)).await;
+            let _ =
+                super::bridge::call_binary(&super::bridge::encode_tag(super::bridge::OpTag::Wake))
+                    .await;
         });
     }
 
@@ -423,7 +421,8 @@ pub fn catalog(frame: &str, max_frame_bytes: usize, definitions: bool) -> Result
     let (catalog, lease) = decode_catalog(frame, max_frame_bytes)?;
     let mut identity = json!({"name": catalog.name, "runtime_id": catalog.runtime_id, "catalog_hash": lease.catalog_hash()});
     if definitions {
-        let fields = serde_json::from_str::<HashMap<String, &RawValue>>(frame).map_err(|e| e.to_string())?;
+        let fields =
+            serde_json::from_str::<HashMap<String, &RawValue>>(frame).map_err(|e| e.to_string())?;
         if let Some(raw) = fields.get("definitions") {
             identity["definitions"] = Value::String(raw.get().to_owned());
         }
