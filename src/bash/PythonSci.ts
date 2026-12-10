@@ -272,6 +272,9 @@ function trackFileSystem(
       markPath(logs, mute, path)
     }
   if (memory.links) wrapped.links = (path, follow) => memory.links!(path, follow)
+  if (memory.listMany) wrapped.listMany = (paths) => memory.listMany!(paths)
+  if (memory.readMany) wrapped.readMany = (paths) => memory.readMany!(paths)
+  if (memory.statMany) wrapped.statMany = (paths) => memory.statMany!(paths)
   if (memory.writeMany)
     wrapped.writeMany = async (dirs, files) => {
       const refused = await memory.writeMany!(dirs, files)
