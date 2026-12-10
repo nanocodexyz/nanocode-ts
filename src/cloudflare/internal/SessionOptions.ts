@@ -73,6 +73,7 @@ export const codexSwitches = [
 ] as const
 
 export const finishLevers = [
+  'async_tools',
   'brief_final',
   'brief_finish',
   'finish_ambiguity',

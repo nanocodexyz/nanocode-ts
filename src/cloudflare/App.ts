@@ -94,6 +94,7 @@ export type SelfTicket = {
 }
 
 export type SessionDescriptor = SessionAuthority & {
+  async_tools?: boolean
   brief_final?: boolean
   brief_finish?: boolean
   claude_orchestration?: Contracts.ClaudeOrchestration
