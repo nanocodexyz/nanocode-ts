@@ -1,5 +1,6 @@
 import * as Contracts from './Contracts.ts'
 import * as Mcp from './Mcp.ts'
+import * as InstructionsCache from './internal/InstructionsCache.ts'
 import * as Published from './internal/Published.ts'
 import * as Resume from './internal/Resume.ts'
 import * as Utf8 from './internal/Utf8.ts'
@@ -8,6 +9,11 @@ import * as Timing from './Timing.ts'
 type Cold = {
   config: Record<string, unknown>
   endpoint: string
+  pendingInstructions?: {
+    host: string | undefined
+    root: string
+    workspace: Contracts.WorkspaceHost
+  }
   session_id: string
   tools: readonly Contracts.HostTool[]
   used: boolean
@@ -494,6 +500,79 @@ async function localResumeEngine(module: WebAssembly.Module): Promise<Contracts.
   }
 }
 
+function fillRandom(target: Uint8Array<ArrayBuffer>): void {
+  for (let offset = 0; offset < target.byteLength; offset += 65_536)
+    crypto.getRandomValues(target.subarray(offset, Math.min(offset + 65_536, target.byteLength)))
+}
+
+function moduleSnapshots(module: WebAssembly.Module): Map<bigint, Uint8Array> {
+  let stored = snapshots.get(module)
+  if (!stored) {
+    stored = new Map<bigint, Uint8Array>()
+    snapshots.set(module, stored)
+  }
+  return stored
+}
+
+function engineHostImports(
+  bytes: (pointer: number, length: number) => Uint8Array<ArrayBuffer>,
+  pusherOf: () => BodyPusher,
+  stored: Map<bigint, Uint8Array>,
+  hostOf: () => Contracts.EngineHost,
+) {
+  return {
+    body_begin: (slot: number, length: number) => pusherOf().begin(slot, length),
+    body_drop: (slot: number) => pusherOf().drop(slot),
+    body_push: (slot: number, pointer: number, length: number) =>
+      pusherOf().push(slot, pointer, length),
+    body_push_cache: (slot: number, lo: number, hi: number, pointer: number, length: number) =>
+      pusherOf().pushCache(slot, lo, hi, pointer, length),
+    body_push_cached: (slot: number, lo: number, hi: number) => pusherOf().pushCached(slot, lo, hi),
+    chunk_put: (lo: number, hi: number, pointer: number, length: number) =>
+      pusherOf().chunkPut(lo, hi, pointer, length),
+    chunk_length: (lo: number, hi: number) => pusherOf().chunkLength(lo, hi),
+    chunk_get: (lo: number, hi: number, pointer: number, length: number) =>
+      pusherOf().chunkGet(lo, hi, pointer, length),
+    chunk_read: (lo: number, hi: number, at: number, pointer: number, length: number) =>
+      pusherOf().chunkRead(lo, hi, at, pointer, length),
+    chunk_drop: (lo: number, hi: number) => pusherOf().chunkDrop(lo, hi),
+    row_read: (key: number, keyLength: number, pointer: number, length: number) => {
+      const body = hostOf().rowRead?.(bytes(key, keyLength).slice(), length)
+      if (!body || body.byteLength !== length) return 0
+      bytes(pointer, length).set(body)
+      return 1
+    },
+    dispatch: (id: number, pointer: number, length: number) =>
+      hostOf().dispatch(id, bytes(pointer, length)),
+    dispatch_body: (
+      id: number,
+      pointer: number,
+      length: number,
+      body: number,
+      bodyLength: number,
+    ) => hostOf().dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice()),
+    dispatch_pushed: (id: number, pointer: number, length: number, slot: number) =>
+      hostOf().dispatch(id, bytes(pointer, length), pusherOf().take(slot)),
+    cancel: (id: number) => hostOf().cancel(id),
+    clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
+    calendar_date: (pointer: number, length: number) =>
+      calendarDate(sharedDecoder.decode(bytes(pointer, length))),
+    random: (pointer: number, length: number) => {
+      fillRandom(bytes(pointer, length))
+    },
+    reply: (id: number, pointer: number, length: number) =>
+      hostOf().reply(id, bytes(pointer, length)),
+    panicked: (pointer: number, length: number) => hostOf().panicked(bytes(pointer, length)),
+    snapshot_length: (setup: bigint) => stored.get(setup)?.length ?? 0,
+    snapshot_read: (setup: bigint, pointer: number, length: number) => {
+      bytes(pointer, length).set(stored.get(setup)!)
+    },
+    snapshot_write: (setup: bigint, pointer: number, length: number) => {
+      stored.set(setup, bytes(pointer, length).slice())
+    },
+  }
+}
+
 export async function localEngine(
   module: WebAssembly.Module,
   host: Contracts.EngineHost,
@@ -508,61 +587,16 @@ export async function localEngine(
   let exports: Exports | undefined
   let sql: ((statements: Uint8Array) => Uint8Array) | undefined
   let reply: Uint8Array = new Uint8Array(0)
-  const stored = snapshots.get(module) ?? new Map<bigint, Uint8Array>()
-  snapshots.set(module, stored)
+  const stored = moduleSnapshots(module)
   const bytes = (pointer: number, length: number) =>
     new Uint8Array(exports!.memory.buffer, pointer, length)
   const pusher = createBodyPusher(bytes)
-  const imports = {
-    body_begin: (slot: number, length: number) => pusher.begin(slot, length),
-    body_drop: (slot: number) => pusher.drop(slot),
-    body_push: (slot: number, pointer: number, length: number) =>
-      pusher.push(slot, pointer, length),
-    body_push_cache: (slot: number, lo: number, hi: number, pointer: number, length: number) =>
-      pusher.pushCache(slot, lo, hi, pointer, length),
-    body_push_cached: (slot: number, lo: number, hi: number) => pusher.pushCached(slot, lo, hi),
-    chunk_put: (lo: number, hi: number, pointer: number, length: number) =>
-      pusher.chunkPut(lo, hi, pointer, length),
-    chunk_length: (lo: number, hi: number) => pusher.chunkLength(lo, hi),
-    chunk_get: (lo: number, hi: number, pointer: number, length: number) =>
-      pusher.chunkGet(lo, hi, pointer, length),
-    chunk_read: (lo: number, hi: number, at: number, pointer: number, length: number) =>
-      pusher.chunkRead(lo, hi, at, pointer, length),
-    chunk_drop: (lo: number, hi: number) => pusher.chunkDrop(lo, hi),
-    row_read: (key: number, keyLength: number, pointer: number, length: number) => {
-      const body = host.rowRead?.(bytes(key, keyLength).slice(), length)
-      if (!body || body.byteLength !== length) return 0
-      bytes(pointer, length).set(body)
-      return 1
-    },
-    dispatch: (id: number, pointer: number, length: number) =>
-      host.dispatch(id, bytes(pointer, length)),
-    dispatch_body: (
-      id: number,
-      pointer: number,
-      length: number,
-      body: number,
-      bodyLength: number,
-    ) => host.dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice()),
-    dispatch_pushed: (id: number, pointer: number, length: number, slot: number) =>
-      host.dispatch(id, bytes(pointer, length), pusher.take(slot)),
-    cancel: (id: number) => host.cancel(id),
-    clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
-    calendar_date: (pointer: number, length: number) =>
-      calendarDate(sharedDecoder.decode(bytes(pointer, length))),
-    random: (pointer: number, length: number) => {
-      crypto.getRandomValues(bytes(pointer, length))
-    },
-    reply: (id: number, pointer: number, length: number) => host.reply(id, bytes(pointer, length)),
-    panicked: (pointer: number, length: number) => host.panicked(bytes(pointer, length)),
-    snapshot_length: (setup: bigint) => stored.get(setup)?.length ?? 0,
-    snapshot_read: (setup: bigint, pointer: number, length: number) => {
-      bytes(pointer, length).set(stored.get(setup)!)
-    },
-    snapshot_write: (setup: bigint, pointer: number, length: number) => {
-      stored.set(setup, bytes(pointer, length).slice())
-    },
-  }
+  const imports = engineHostImports(
+    bytes,
+    () => pusher,
+    stored,
+    () => host,
+  )
   const resume = {
     sql: (pointer: number, length: number) => {
       if (!sql) throw new Error('the resume path reads SQL only while it renders')
@@ -632,8 +666,7 @@ async function create(
                 ? new Uint8Array(part)
                 : new Uint8Array(part.buffer, part.byteOffset, part.byteLength)
             let hex = 'b:'
-            for (let i = 0; i < view.byteLength; i++)
-              hex += view[i]!.toString(16).padStart(2, '0')
+            for (let i = 0; i < view.byteLength; i++) hex += view[i]!.toString(16).padStart(2, '0')
             return hex
           }
           return 's:' + String(part)
@@ -678,10 +711,7 @@ async function create(
                 cached[idx] = rows
                 entries?.set(keys[idx]!, rows)
                 const sqlText = missStmts[j]![0]
-                if (
-                  entries &&
-                  sqlText.startsWith('SELECT digest, body FROM mws_template WHERE ')
-                ) {
+                if (entries && sqlText.startsWith('SELECT digest, body FROM mws_template WHERE ')) {
                   for (const row of rows) {
                     if (row.length === 2 && row[0] !== null) {
                       entries.set(
@@ -1488,10 +1518,19 @@ async function create(
               (found) => found !== null,
               () => true,
             )
-        case 'file_write':
-          return (await internal.workspace().write(request.path, request.contents)) ?? null
-        case 'file_remove':
-          return (await internal.workspace().remove(request.path)) ?? null
+        case 'file_write': {
+          const workspace = internal.workspace()
+          const result = (await workspace.write(request.path, request.contents)) ?? null
+          if (InstructionsCache.isInstructionFile(request.path))
+            InstructionsCache.invalidate(workspace, request.path)
+          return result
+        }
+        case 'file_remove': {
+          const workspace = internal.workspace()
+          const result = (await workspace.remove(request.path)) ?? null
+          InstructionsCache.invalidate(workspace, request.path)
+          return result
+        }
         case 'shell_run': {
           const controller = new AbortController()
           internal.onCancel(id, () => controller.abort())
@@ -1550,12 +1589,11 @@ async function create(
         case 'cell_read':
           return await readBytes(internal.workspace(), cellPath(request.cwd, request.path))
         case 'cell_write': {
-          await writeBytes(
-            internal.workspace(),
-            cellPath(request.cwd, request.path),
-            request.body,
-            request.append === true,
-          )
+          const workspace = internal.workspace()
+          const target = cellPath(request.cwd, request.path)
+          await writeBytes(workspace, target, request.body, request.append === true)
+          if (InstructionsCache.isInstructionFile(target))
+            InstructionsCache.invalidate(workspace, target)
           return null
         }
         case 'socket_open': {
@@ -2356,9 +2394,30 @@ async function create(
       state.warming ??= (async () => {
         const cold = state.cold
         try {
-          if (!state.engine) await internal.instantiate()
+          const [, project] = await Promise.all([
+            !state.engine ? internal.instantiate() : Promise.resolve(),
+            cold?.pendingInstructions
+              ? InstructionsCache.read(
+                  cold.pendingInstructions.workspace,
+                  cold.pendingInstructions.root,
+                  hostOptions.project_instructions_cache_ms,
+                )
+              : Promise.resolve(undefined),
+          ])
           await internal.send('configure', configureFields(sql, hostOptions, state.reads))
-          if (cold) await internal.init(cold.config)
+          if (cold) {
+            if (cold.pendingInstructions) {
+              const merged = mergeProjectInstructions(
+                cold.config as Contracts.AgentConfiguration,
+                project,
+                cold.pendingInstructions.host,
+              )
+              cold.config = merged
+              state.lastInit = merged
+              cold.pendingInstructions = undefined
+            }
+            await internal.init(cold.config)
+          }
           state.cold = undefined
           state.resumeEngine?.close?.()
           state.resumeEngine = undefined
@@ -2651,72 +2710,99 @@ async function create(
         blobs: state.options.blobs,
         gate_shard: state.options.gate_shard,
       }
-      const project =
-        config.workspace && options.workspace && !config.environment?.project_instructions
-          ? await projectInstructions(options.workspace, config.workspace)
-          : undefined
       const host = options.instructions?.trim() ? options.instructions : undefined
-      const combined = [config.environment?.project_instructions ?? project, host]
-        .filter((text): text is string => !!text?.trim())
-        .join('\n\n')
-      if (combined && combined !== config.environment?.project_instructions)
-        config = {
-          ...config,
-          environment: {
-            ...(config.environment ?? { cwd: config.workspace }),
-            project_instructions: combined,
-          },
-        }
+      const needsProject = Boolean(
+        config.workspace && options.workspace && !config.environment?.project_instructions,
+      )
       state.hands = config.hands ?? false
       state.remote = config.remote ?? false
       state.subscription = config.subscription
-      const init = {
-        ...config,
-        runtime_id: state.runtimeId,
-        started_ms: state.started,
-        provider: config.provider ?? 'claude',
-        remote: state.remote,
-        hands: state.hands,
-        code_mode: config.code_mode,
-        event_coalesce_ms: config.event_coalesce_ms ?? 0,
-        tools: config.tools ?? [],
-      }
-      state.lastInit = init
+      const provider = config.provider ?? 'claude'
       const resumable =
         hostOptions.resume === true &&
         hostOptions.gate_shard === undefined &&
-        init.provider === 'claude' &&
-        !Contracts.isOpenAiModel(init.model) &&
-        init.code_mode === false &&
-        !init.subscription &&
-        !init.hands &&
-        !init.remote &&
-        (init.gateway === undefined || init.gateway === 'vercel') &&
-        !init.mcp_servers?.length
+        provider === 'claude' &&
+        !Contracts.isOpenAiModel(config.model) &&
+        config.code_mode === false &&
+        !config.subscription &&
+        !state.hands &&
+        !state.remote &&
+        (config.gateway === undefined || config.gateway === 'vercel') &&
+        !config.mcp_servers?.length
+      const buildInit = (resolvedConfig: Contracts.AgentConfiguration) => ({
+        ...resolvedConfig,
+        runtime_id: state.runtimeId,
+        started_ms: state.started,
+        provider,
+        remote: state.remote,
+        hands: state.hands,
+        code_mode: resolvedConfig.code_mode,
+        event_coalesce_ms: resolvedConfig.event_coalesce_ms ?? 0,
+        tools: resolvedConfig.tools ?? [],
+      })
       if (resumable && state.warming === undefined) {
+        const peeked = needsProject
+          ? InstructionsCache.peek(
+              options.workspace!,
+              config.workspace!,
+              hostOptions.project_instructions_cache_ms,
+            )
+          : { hit: true as const, value: undefined }
+        const resolvedConfig = peeked.hit
+          ? mergeProjectInstructions(config, peeked.value, host)
+          : mergeProjectInstructions(config, undefined, host)
+        const init = buildInit(resolvedConfig)
+        state.lastInit = init
         state.cold = {
           config: init,
           endpoint: config.endpoint,
+          ...(peeked.hit
+            ? {}
+            : {
+                pendingInstructions: {
+                  host,
+                  root: config.workspace!,
+                  workspace: options.workspace!,
+                },
+              }),
           session_id: config.session_id,
           tools: init.tools,
           used: false,
         }
         return
       }
+      const readProject = () =>
+        needsProject
+          ? InstructionsCache.read(
+              options.workspace!,
+              config.workspace!,
+              hostOptions.project_instructions_cache_ms,
+            )
+          : Promise.resolve(undefined)
       if (state.warming === undefined) {
-        if (!state.engine) await internal.instantiate()
+        const [project] = await Promise.all([
+          readProject(),
+          !state.engine ? internal.instantiate() : Promise.resolve(),
+        ])
+        const init = buildInit(mergeProjectInstructions(config, project, host))
+        state.lastInit = init
         state.warming = Promise.resolve()
         await internal.init(init, configureFields(sql, hostOptions, state.reads))
         return
       }
-      await internal.warm({
-        code_mode: init.code_mode ?? !init.remote,
-        scope: config.scope,
-        session_id: config.session_id,
-        provider: init.provider,
-        placement: init.hands || init.remote,
-        workspace: init.workspace,
-      })
+      const [project] = await Promise.all([
+        readProject(),
+        internal.warm({
+          code_mode: config.code_mode ?? !state.remote,
+          scope: config.scope,
+          session_id: config.session_id,
+          provider,
+          placement: state.hands || state.remote,
+          workspace: config.workspace,
+        }),
+      ])
+      const init = buildInit(mergeProjectInstructions(config, project, host))
+      state.lastInit = init
       await internal.init(init)
     },
 
@@ -3484,15 +3570,22 @@ export async function writeBytes(
     throw new Error(result.stderr.trim() || 'write exited with ' + result.exit_code)
 }
 
-async function projectInstructions(
-  workspace: Contracts.WorkspaceHost,
-  root: string,
-): Promise<string | undefined> {
-  for (const name of ['AGENTS.override.md', 'AGENTS.md']) {
-    const text = await workspace.read(root.replace(/\/+$/, '') + '/' + name).catch(() => null)
-    if (text?.trim()) return text
+function mergeProjectInstructions(
+  config: Contracts.AgentConfiguration,
+  project: string | undefined,
+  host: string | undefined,
+): Contracts.AgentConfiguration {
+  const combined = [config.environment?.project_instructions ?? project, host]
+    .filter((text): text is string => !!text?.trim())
+    .join('\n\n')
+  if (!combined || combined === config.environment?.project_instructions) return config
+  return {
+    ...config,
+    environment: {
+      ...(config.environment ?? { cwd: config.workspace }),
+      project_instructions: combined,
+    },
   }
-  return undefined
 }
 
 export function sharedEngineFactory(module: WebAssembly.Module): Contracts.EngineFactory {
@@ -3509,12 +3602,12 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
   let active: {
     host: Contracts.EngineHost
     pusher: BodyPusher
-    stored: Map<bigint, Uint8Array>
     sql: ((statements: Uint8Array) => Uint8Array) | undefined
     reply: Uint8Array
   }
 
   let nextId = 0
+  const stored = moduleSnapshots(module)
 
   const bytes = (pointer: number, length: number) =>
     new Uint8Array(wasm.memory.buffer, pointer, length)
@@ -3526,58 +3619,12 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     wasm.activate(pointer, encoded.byteLength)
   }
 
-  const imports = {
-    body_begin: (slot: number, length: number) => active.pusher.begin(slot, length),
-    body_drop: (slot: number) => active.pusher.drop(slot),
-    body_push: (slot: number, pointer: number, length: number) =>
-      active.pusher.push(slot, pointer, length),
-    body_push_cache: (slot: number, lo: number, hi: number, pointer: number, length: number) =>
-      active.pusher.pushCache(slot, lo, hi, pointer, length),
-    body_push_cached: (slot: number, lo: number, hi: number) =>
-      active.pusher.pushCached(slot, lo, hi),
-    chunk_put: (lo: number, hi: number, pointer: number, length: number) =>
-      active.pusher.chunkPut(lo, hi, pointer, length),
-    chunk_length: (lo: number, hi: number) => active.pusher.chunkLength(lo, hi),
-    chunk_get: (lo: number, hi: number, pointer: number, length: number) =>
-      active.pusher.chunkGet(lo, hi, pointer, length),
-    chunk_read: (lo: number, hi: number, at: number, pointer: number, length: number) =>
-      active.pusher.chunkRead(lo, hi, at, pointer, length),
-    chunk_drop: (lo: number, hi: number) => active.pusher.chunkDrop(lo, hi),
-    row_read: (key: number, keyLength: number, pointer: number, length: number) => {
-      const body = active.host.rowRead?.(bytes(key, keyLength).slice(), length)
-      if (!body || body.byteLength !== length) return 0
-      bytes(pointer, length).set(body)
-      return 1
-    },
-    dispatch: (id: number, pointer: number, length: number) =>
-      active.host.dispatch(id, bytes(pointer, length)),
-    dispatch_body: (
-      id: number,
-      pointer: number,
-      length: number,
-      body: number,
-      bodyLength: number,
-    ) => active.host.dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice()),
-    dispatch_pushed: (id: number, pointer: number, length: number, slot: number) =>
-      active.host.dispatch(id, bytes(pointer, length), active.pusher.take(slot)),
-    cancel: (id: number) => active.host.cancel(id),
-    clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
-    calendar_date: (pointer: number, length: number) =>
-      calendarDate(sharedDecoder.decode(bytes(pointer, length))),
-    random: (pointer: number, length: number) => {
-      crypto.getRandomValues(bytes(pointer, length))
-    },
-    reply: (id: number, pointer: number, length: number) =>
-      active.host.reply(id, bytes(pointer, length)),
-    panicked: (pointer: number, length: number) => active.host.panicked(bytes(pointer, length)),
-    snapshot_length: (setup: bigint) => active.stored.get(setup)?.length ?? 0,
-    snapshot_read: (setup: bigint, pointer: number, length: number) => {
-      bytes(pointer, length).set(active.stored.get(setup)!)
-    },
-    snapshot_write: (setup: bigint, pointer: number, length: number) => {
-      active.stored.set(setup, bytes(pointer, length).slice())
-    },
-  }
+  const imports = engineHostImports(
+    bytes,
+    () => active.pusher,
+    stored,
+    () => active.host,
+  )
   const resumeImports = {
     sql: (pointer: number, length: number) => {
       if (!active.sql) throw new Error('the resume path reads SQL only while it renders')
@@ -3589,23 +3636,34 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     },
   }
 
-  const instance = instantiateModule(module, { host: imports, resume: resumeImports })
+  let loading: WebAssembly.Instance | Promise<WebAssembly.Instance> | undefined
   let wasm: Exports
 
   return async (
     _module: WebAssembly.Module,
     host: Contracts.EngineHost,
   ): Promise<Contracts.Engine> => {
-    if (!wasm) wasm = (await instance).exports as unknown as Exports
+    if (!wasm) {
+      if (!loading) {
+        const created = instantiateModule(module, { host: imports, resume: resumeImports })
+        loading =
+          created instanceof Promise
+            ? created.catch((error) => {
+                loading = undefined
+                throw error
+              })
+            : created
+      }
+      wasm = (await loading).exports as unknown as Exports
+    }
     const pusher = createBodyPusher(bytes)
-    const stored = new Map<bigint, Uint8Array>()
     const objectId = String(nextId++)
     return {
       get memoryBytes() {
         return wasm.memory.buffer.byteLength
       },
       enter(call, id, length, fill) {
-        active = { host, pusher, stored, sql: undefined, reply: new Uint8Array(0) }
+        active = { host, pusher, sql: undefined, reply: new Uint8Array(0) }
         setObject(objectId)
         if (call && fill) {
           const pointer = wasm.allocate(length)
@@ -3615,7 +3673,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
         wasm.poll()
       },
       resume(input, read) {
-        active = { host, pusher, stored, sql: read, reply: new Uint8Array(0) }
+        active = { host, pusher, sql: read, reply: new Uint8Array(0) }
         setObject(objectId)
         try {
           const pointer = wasm.allocate(input.byteLength)

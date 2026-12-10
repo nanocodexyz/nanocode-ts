@@ -1205,7 +1205,10 @@ export declare namespace create {
           cwd?: string
           files?: Record<string, string>
           github?: GitHub.Options
-          psh?: WebAssembly.Module | Promise<WebAssembly.Module>
+          psh?:
+            | WebAssembly.Module
+            | Promise<WebAssembly.Module>
+            | (() => Promise<WebAssembly.Module>)
           // python3's options: sci: PythonSci.local() runs scripts that import polars in this process.
           python?: Python.Options
         }

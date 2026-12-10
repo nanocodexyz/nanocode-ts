@@ -3859,7 +3859,10 @@ export declare namespace create {
           limits?: Partial<Bash.Limits>
           maxFileBytes?: number
           mounts?(authority: SessionAuthority, env: E): Record<string, FileSystem.FileSystem>
-          psh?: WebAssembly.Module | Promise<WebAssembly.Module>
+          psh?:
+            | WebAssembly.Module
+            | Promise<WebAssembly.Module>
+            | (() => Promise<WebAssembly.Module>)
           pythonCpuMs?: number
           pythonData?(
             env: E,

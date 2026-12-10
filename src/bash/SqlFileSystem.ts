@@ -1,4 +1,5 @@
 import type * as Contracts from '../Contracts.ts'
+import * as InstructionsCache from '../internal/InstructionsCache.ts'
 import {
   FsError,
   normalize,
@@ -40,6 +41,22 @@ const stagingPrefix = '//staging'
 const breathOperations = 64
 
 const listedMs = 1000
+
+const scopeAnchors = new WeakMap<Contracts.SqlHost, Map<string, object>>()
+
+function anchorFor(sql: Contracts.SqlHost, scope: string): object {
+  let map = scopeAnchors.get(sql)
+  if (!map) {
+    map = new Map()
+    scopeAnchors.set(sql, map)
+  }
+  let anchor = map.get(scope)
+  if (!anchor) {
+    anchor = {}
+    map.set(scope, anchor)
+  }
+  return anchor
+}
 
 const reads = new Set(['stat', 'get', 'links', 'resolve', 'list', 'children', 'tail'])
 
@@ -108,6 +125,7 @@ export type SqlFileSystem = FileSystem &
 
 export function create(sql: Contracts.SqlHost, options: create.Options = {}): SqlFileSystem {
   const scope = options.scope ?? ''
+  const anchor = anchorFor(sql, scope)
   const maxFileBytes = options.maxFileBytes ?? defaultMaxFileBytes
   const chunkBytes = Math.min(
     defaultChunkBytes,
@@ -411,6 +429,8 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
             ...chunkStatements(target, data, 0),
           ])
         else await staged(target, data, mode)
+        if (InstructionsCache.isInstructionFile(target))
+          InstructionsCache.invalidate(anchor, target)
         return
       }
       if (!data.length) return
@@ -430,6 +450,8 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
             ...chunkStatements(target, content, 0),
           ])
         else await staged(target, content, mode)
+        if (InstructionsCache.isInstructionFile(target))
+          InstructionsCache.invalidate(anchor, target)
         return
       }
       const [last] = await run('tail', [
@@ -455,6 +477,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
           fill ? seq : seq + 1,
         ),
       ])
+      if (InstructionsCache.isInstructionFile(target)) InstructionsCache.invalidate(anchor, target)
     },
 
     async writeMany(dirs: string[], files: NewFile[]): Promise<string[]> {
@@ -525,6 +548,9 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         bytes += file.data.length
       }
       await flush()
+      for (const file of files)
+        if (InstructionsCache.isInstructionFile(file.path))
+          InstructionsCache.invalidate(anchor, file.path)
       return refused
     },
 
@@ -580,6 +606,8 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         [`DELETE FROM ${filesTable} WHERE scope = ? AND path = ?`, scope, target],
         ...drop(target),
       ])
+      if (row.kind === 'directory' || InstructionsCache.isInstructionFile(target))
+        InstructionsCache.invalidate(anchor, target)
     },
 
     async chmod(path: string, mode: number): Promise<void> {
@@ -690,9 +718,18 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
           ...subtree,
         ],
       ])
+      if (
+        node.kind === 'directory' ||
+        InstructionsCache.isInstructionFile(source) ||
+        InstructionsCache.isInstructionFile(target)
+      ) {
+        InstructionsCache.invalidate(anchor, source)
+        InstructionsCache.invalidate(anchor, target)
+      }
     },
   }
 
+  InstructionsCache.attachAnchor(fs, (path) => ({ owner: anchor, path }))
   return fs
 }
 
