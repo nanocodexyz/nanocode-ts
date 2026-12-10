@@ -159,7 +159,7 @@ let previousBoard;
 try { previousBoard = readFileSync("dist/nanocode_board.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousBoard?.equals(boardBytes)) writeFileSync("dist/nanocode_board.wasm", boardBytes);
 
-const resume = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "resume", "--no-default-features", "--features", "resume-only", "--target-dir", "target/resume"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("-C link-arg=-zstack-size=262144") } });
+const resume = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "resume", "--no-default-features", "--features", "resume-only", "--target-dir", "target/resume"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_gates_only", "-C link-arg=-zstack-size=262144") } });
 if (resume.error) throw resume.error;
 if (resume.status !== 0) process.exit(resume.status ?? 1);
 optimize("target/resume/wasm32-unknown-unknown/resume/nanocode_wasm.wasm", "target/resume/wasm32-unknown-unknown/resume/nanocode_resume.opt.wasm", ["-Oz", "--converge", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
@@ -186,7 +186,7 @@ try { previousPsh = readFileSync("dist/psh.wasm"); } catch (error) { if (error.c
 if (!previousPsh?.equals(pshBytes)) writeFileSync("dist/psh.wasm", pshBytes);
 
 process.env.NANOCODE_CC = pythonCompiler.path;
-optimize(buildPython(), "target/python/python.opt.wasm", ["-Oz", "--strip-debug", "--strip-producers"]);
+optimize(buildPython(), "target/python/python.opt.wasm", ["-Oz", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
 const { module: pythonBytes, image: pythonImage } = bakePython(readFileSync("target/python/python.opt.wasm"), { image: true });
 let previousPython;
 try { previousPython = readFileSync("dist/python.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }

@@ -20,7 +20,7 @@ default = ["full"]
 board = ["dep:nanocode-board"]
 code-mode = ["dep:nanocode-code-mode"]
 agents = ["dep:blake3", "dep:nanocode", "dep:nanocode-http", "dep:nanocode-sync", "dep:nanocode-tool-host"]
-resume-only = ["dep:memchr", "dep:nanocode-backend-claude-client", "dep:nanocode-gatelog", "dep:nanocode-http", "dep:nanocode-sync", "dep:nanocode-zstd"]
+resume-only = ["dep:memchr", "dep:nanocode-backend-claude-client", "dep:nanocode-gatelog", "dep:nanocode-http", "dep:nanocode-zstd"]
 full = ["agents", "board", "code-mode", "nanocode/local-cells", "nanocode/subagents"]
 heap-count = ["agents"]
 
@@ -72,6 +72,9 @@ opt-level = 3
 
 [profile.resume.package.memchr]
 opt-level = 3
+
+[profile.resume.package.nanocode-gatelog]
+opt-level = "z"
 
 [profile.resume.package.nanocode-zstd]
 opt-level = 3

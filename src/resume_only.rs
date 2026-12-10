@@ -1,28 +1,15 @@
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    future::Future,
-    ops::Range,
-    sync::Arc,
-    task::{Context, Poll, Waker},
-    time::Duration,
-};
+use std::{cell::RefCell, ops::Range};
 
 use nanocode_backend_claude_client::{
     ANTHROPIC_VERSION, PreparedWire, SplicedWire, SubscriptionIdentity, messages_headers,
 };
-use nanocode_durability_core::{
-    Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
-    StoreFuture,
-};
 use nanocode_gatelog::{
-    ClientId, GateStore, Hash, ID_BYTES, InputClass, Session, SqlGates, hash, put_var,
+    CHECK_BYTES, ClientId, Hash, ID_BYTES, InputClass, Session, SnapshotSink, check, hash,
+    open_template, put_var,
     sections::{self, Assembler, Sections},
-    shipped,
+    shipped, snapshot_rows_range,
 };
 use nanocode_http::types::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
-use serde::Deserialize;
-use serde_json::value::RawValue;
 
 #[link(wasm_import_module = "resume")]
 unsafe extern "C" {
@@ -54,7 +41,13 @@ const FOLD_CLEARABLE: u8 = 2;
 const SHAPE: &str = "the lean resume module declined this session";
 const EPHEMERAL: &[u8] = br#"{"type":"ephemeral"}"#;
 const CACHE_BREAKPOINTS: usize = 4;
-const TOKEN_BUDGET: u64 = 15_000_000;
+const TOTAL_TOKENS_REMINDER: &[u8] = br#",{"role":"system","content":[{"type":"text","text":"<total_tokens>15000000 tokens left</total_tokens>"}]}"#;
+const SQL_RECORDS_PAGE: &str = "SELECT digest, body FROM mws_template WHERE digest >= ?1 AND digest < ?2 ORDER BY digest LIMIT CAST(?3 AS INTEGER)";
+const SQL_HEAD: &str = "SELECT CAST(coalesce(g.root, m.root) AS TEXT), CAST(coalesce(g.id - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), substr(g.body, CAST(?3 AS INTEGER)), m.id, CAST(m.slot AS TEXT) FROM mws_root m LEFT JOIN mws_gate g ON g.id = (SELECT g2.id FROM mws_gate g2 WHERE g2.id >= m.slot * CAST(?2 AS INTEGER) AND g2.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g2.id DESC LIMIT 1) WHERE m.session = CAST(?1 AS INTEGER)";
+const SQL_TEMPLATE: &str = "SELECT body FROM mws_template WHERE digest = ?1";
+const SNAPSHOT_PAGE_ROWS: i64 = 16;
+const SPAN: i64 = 1 << u32::BITS;
+const TAIL: i64 = -(CHECK_BYTES as i64);
 const REQUEST_FIELDS: [&str; 11] = [
     "model",
     "max_tokens",
@@ -92,14 +85,12 @@ const TOTAL_TOKENS_REMINDER_MODELS: [&str; 20] = [
     "claude-mythos-5-1",
 ];
 
-#[derive(Deserialize)]
 struct Request {
     prompt: String,
     request_id: String,
     session_id: String,
 }
 
-#[derive(Deserialize)]
 struct SnapHead {
     last: u64,
     root: u64,
@@ -110,37 +101,25 @@ struct SnapHead {
     format: u32,
 }
 
-#[derive(Deserialize)]
-struct SplicedSkeleton<'a> {
-    #[serde(default)]
-    indexed: bool,
-    #[serde(default)]
-    continuing: bool,
-    #[serde(default, borrow)]
-    open: Option<&'a RawValue>,
-    #[serde(default, borrow)]
-    inputs: Vec<&'a RawValue>,
-    #[serde(default, borrow)]
-    pending: BTreeMap<&'a str, &'a RawValue>,
-    #[serde(default, borrow)]
-    settled: Vec<&'a RawValue>,
-    #[serde(borrow)]
-    messages: &'a RawValue,
-    #[serde(borrow)]
-    phase: &'a RawValue,
+enum Param<'a> {
+    Int(i64),
+    Bytes(&'a [u8]),
 }
 
-struct HostSql;
+struct Query<'a> {
+    sql: &'static str,
+    params: &'a [Param<'a>],
+}
 
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(bytes);
 }
 
-fn word_u32(bytes: &[u8], at: &mut usize) -> Result<u32, StoreError> {
+fn word_u32(bytes: &[u8], at: &mut usize) -> Result<u32, String> {
     let read = bytes
         .get(*at..*at + 4)
-        .ok_or_else(|| StoreError::Backend("a resume SQL reply ends early".to_owned()))?;
+        .ok_or_else(|| "a resume SQL reply ends early".to_owned())?;
     *at += 4;
     Ok(u32::from_le_bytes([read[0], read[1], read[2], read[3]]))
 }
@@ -149,39 +128,33 @@ fn word<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
     bytes[at..at + N].try_into().expect("slice word")
 }
 
-fn encoded(statements: &[SqlQuery<'_>]) -> Result<Vec<u8>, StoreError> {
+fn encoded(statements: &[Query<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(statements.len() as u32).to_le_bytes());
     for statement in statements {
         put(&mut out, statement.sql.as_bytes());
         out.extend_from_slice(&(statement.params.len() as u32).to_le_bytes());
-        for param in &statement.params {
+        for param in statement.params {
             match param {
-                SqlParam::Text(text) => {
-                    out.push(0);
-                    put(&mut out, text.as_bytes());
-                }
-                SqlParam::Int(int) => {
+                Param::Int(int) => {
                     out.push(0);
                     put(&mut out, int.to_string().as_bytes());
                 }
-                SqlParam::Bytes(bytes) => {
+                Param::Bytes(bytes) => {
                     out.push(1);
                     put(&mut out, bytes);
-                }
-                SqlParam::BytesArray(_) => {
-                    return Err(StoreError::Backend(
-                        "the resume SQL host binds no byte arrays".to_owned(),
-                    ));
                 }
             }
         }
     }
-    Ok(out)
+    out
 }
 
-fn streamed(statements: &[SqlQuery<'_>], sink: &mut dyn SqlSink) -> Result<(), StoreError> {
-    let request = encoded(statements)?;
+fn streamed(
+    statements: &[Query<'_>],
+    mut each: impl FnMut(usize, &[Option<&[u8]>]) -> Result<(), String>,
+) -> Result<(), String> {
+    let request = encoded(statements);
     let length = unsafe { sql(request.as_ptr(), request.len()) };
     let mut reply = vec![0u8; length];
     unsafe { sql_read(reply.as_mut_ptr()) };
@@ -201,9 +174,7 @@ fn streamed(statements: &[SqlQuery<'_>], sink: &mut dyn SqlSink) -> Result<(), S
             }
             let end = at + length as usize;
             if end > reply.len() {
-                return Err(StoreError::Backend(
-                    "a resume SQL column ends early".to_owned(),
-                ));
+                return Err("a resume SQL column ends early".to_owned());
             }
             columns.push(Some(at..end));
             at = end;
@@ -214,60 +185,116 @@ fn streamed(statements: &[SqlQuery<'_>], sink: &mut dyn SqlSink) -> Result<(), S
                 .iter()
                 .map(|range| range.clone().map(|range| &reply[range])),
         );
-        sink.row(statement, &row)?;
+        each(statement, &row)?;
     }
     Ok(())
 }
 
-impl Sql for HostSql {
-    fn transaction<'a>(
-        &'a self,
-        _operation: &'static str,
-        _statements: &'a [SqlStatement<'a>],
-    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        Box::pin(async {
-            Err(StoreError::Backend(
-                "the resume SQL host only streams reads".to_owned(),
-            ))
-        })
-    }
+fn col<'a>(columns: &[Option<&'a [u8]>], at: usize) -> Result<&'a [u8], String> {
+    columns
+        .get(at)
+        .copied()
+        .flatten()
+        .ok_or_else(|| "a resume SQL column is missing".to_owned())
+}
 
-    fn call_bound(&self) -> Option<Duration> {
-        None
-    }
+fn col_i64(columns: &[Option<&[u8]>], at: usize) -> Result<i64, String> {
+    let bytes = col(columns, at)?;
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| "a resume SQL integer column is invalid".to_owned())
+}
 
-    fn binary_rows(&self) -> bool {
-        true
-    }
-
-    fn stream<'a>(
-        &'a self,
-        access: SqlAccess,
-        _settle: Settle,
-        _operation: &'static str,
-        statements: &'a [SqlQuery<'a>],
-        sink: &'a mut dyn SqlSink,
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            if access != SqlAccess::Read {
-                return Err(StoreError::Backend(
-                    "the resume SQL host only reads".to_owned(),
-                ));
+fn snapshot_rows_and_tip(
+    session: &Session,
+    assembler: &mut Assembler,
+) -> Result<Option<(u64, u64, Option<u64>)>, String> {
+    let (start, end) = snapshot_rows_range(session);
+    let prefix = start.len();
+    let mut from = start;
+    let mut first = true;
+    let mut tip: Option<(u64, u64, Option<u64>)> = None;
+    let key = i64::from_ne_bytes(session.key().to_ne_bytes());
+    let head_params = [Param::Int(key), Param::Int(SPAN), Param::Int(TAIL)];
+    loop {
+        let mut seen = 0_i64;
+        let mut last_key: Option<Vec<u8>> = None;
+        let page_params = [
+            Param::Bytes(&from),
+            Param::Bytes(&end),
+            Param::Int(SNAPSHOT_PAGE_ROWS),
+        ];
+        let page_query = Query {
+            sql: SQL_RECORDS_PAGE,
+            params: &page_params,
+        };
+        let both = [
+            Query {
+                sql: SQL_RECORDS_PAGE,
+                params: &page_params,
+            },
+            Query {
+                sql: SQL_HEAD,
+                params: &head_params,
+            },
+        ];
+        let queries: &[Query<'_>] = if first { &both } else { std::slice::from_ref(&page_query) };
+        streamed(queries, |statement, columns| match statement {
+            0 => {
+                seen += 1;
+                let digest = col(columns, 0)?;
+                let body = col(columns, 1)?;
+                let suffix = digest
+                    .get(prefix..)
+                    .ok_or_else(|| "a snapshot row's key is shorter than its session's".to_owned())?;
+                last_key = Some(digest.to_vec());
+                assembler.row(suffix, body).map_err(|e| e.to_string())
             }
-            streamed(statements, sink)
-        })
+            1 => {
+                if tip.is_some() {
+                    return Err("mws_tip answered more than one row".to_owned());
+                }
+                let root = u64::from_ne_bytes(col_i64(columns, 0)?.to_ne_bytes());
+                let last = u64::from_ne_bytes(col_i64(columns, 1)?.to_ne_bytes());
+                let row_check = columns.get(2).copied().flatten().and_then(check);
+                let id = col(columns, 3)?;
+                if id != session.id().as_bytes() {
+                    return Err("session shares its key with another session".to_owned());
+                }
+                let _ = col_i64(columns, 4)?;
+                tip = Some((root, last, if last > 0 { row_check } else { None }));
+                Ok(())
+            }
+            _ => Ok(()),
+        })?;
+        first = false;
+        match last_key {
+            Some(mut k) if seen == SNAPSHOT_PAGE_ROWS => {
+                k.push(0);
+                from = k;
+            }
+            _ => return Ok(tip),
+        }
     }
 }
 
-fn ready<T>(future: impl Future<Output = T>) -> Result<T, String> {
-    let mut future = std::pin::pin!(future);
-    match future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
-        Poll::Ready(value) => Ok(value),
-        Poll::Pending => Err("the resume path waited on the host".to_owned()),
-    }
+fn read_template(digest: &Hash) -> Result<Option<Vec<u8>>, String> {
+    let mut stored: Option<Vec<u8>> = None;
+    let params = [Param::Bytes(digest)];
+    streamed(
+        &[Query {
+            sql: SQL_TEMPLATE,
+            params: &params,
+        }],
+        |_, columns| {
+            stored = Some(col(columns, 0)?.to_vec());
+            Ok(())
+        },
+    )?;
+    stored
+        .map(|bytes| open_template(digest, bytes).map_err(|e| e.to_string()))
+        .transpose()
 }
 
 fn prompt_id(turn: &str) -> ClientId {
@@ -831,14 +858,200 @@ fn present(bytes: &[u8], fields: &Fields<'_>, name: &str) -> bool {
     field(fields, name).is_some_and(|value| &bytes[value] != b"null")
 }
 
-fn text(bytes: &[u8], range: Range<usize>) -> Option<String> {
-    (bytes.get(range.start) == Some(&b'"'))
-        .then(|| serde_json::from_slice::<String>(&bytes[range]).ok())
-        .flatten()
+fn hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        val = (val << 4) | u16::from(d);
+    }
+    Some(val)
 }
 
-fn quoted(out: &mut Vec<u8>, text: &str) -> Option<()> {
-    serde_json::to_writer(&mut *out, text).ok()
+fn text(bytes: &[u8], range: Range<usize>) -> Option<String> {
+    let slice = bytes.get(range)?;
+    if slice.len() < 2 || slice[0] != b'"' || slice[slice.len() - 1] != b'"' {
+        return None;
+    }
+    let inner = &slice[1..slice.len() - 1];
+    if memchr::memchr(b'\\', inner).is_none() {
+        if inner.iter().any(|&b| b < 0x20) {
+            return None;
+        }
+        return std::str::from_utf8(inner).ok().map(str::to_owned);
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        match memchr::memchr(b'\\', &inner[i..]) {
+            None => {
+                let chunk = &inner[i..];
+                if chunk.iter().any(|&b| b < 0x20) {
+                    return None;
+                }
+                out.push_str(std::str::from_utf8(chunk).ok()?);
+                break;
+            }
+            Some(off) => {
+                let chunk = &inner[i..i + off];
+                if chunk.iter().any(|&b| b < 0x20) {
+                    return None;
+                }
+                out.push_str(std::str::from_utf8(chunk).ok()?);
+                i += off + 1;
+                let esc = *inner.get(i)?;
+                i += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0C'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hi = hex4(inner.get(i..)?)?;
+                        i += 4;
+                        if (0xD800..=0xDBFF).contains(&hi) {
+                            if inner.get(i..i + 2) != Some(b"\\u") {
+                                return None;
+                            }
+                            i += 2;
+                            let lo = hex4(inner.get(i..)?)?;
+                            i += 4;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return None;
+                            }
+                            let cp = 0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00));
+                            out.push(char::from_u32(cp)?);
+                        } else if (0xDC00..=0xDFFF).contains(&hi) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(u32::from(hi))?);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn quoted(out: &mut Vec<u8>, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    out.push(b'"');
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x09 => b"\\t",
+            0x0A => b"\\n",
+            0x0C => b"\\f",
+            0x0D => b"\\r",
+            0x00..=0x1F => {
+                out.extend_from_slice(&bytes[start..i]);
+                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.extend_from_slice(&bytes[start..i]);
+        out.extend_from_slice(esc);
+        start = i + 1;
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out.push(b'"');
+}
+
+fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    std::str::from_utf8(bytes).ok()?.parse::<u64>().ok()
+}
+
+fn parse_byte_vec(bytes: &[u8], range: Range<usize>) -> Option<Vec<u8>> {
+    let elems = elements(bytes, range)?;
+    let mut out = Vec::with_capacity(elems.len());
+    for elem in elems {
+        out.push(u8::try_from(parse_u64(&bytes[elem])?).ok()?);
+    }
+    Some(out)
+}
+
+fn parse_request(bytes: &[u8]) -> Result<Request, String> {
+    let trimmed = bytes.trim_ascii();
+    let fs = fields(trimmed, 0..trimmed.len()).ok_or_else(|| "invalid resume request".to_owned())?;
+    let prompt = field(&fs, "prompt")
+        .and_then(|r| text(trimmed, r))
+        .ok_or_else(|| "missing prompt".to_owned())?;
+    let request_id = field(&fs, "request_id")
+        .and_then(|r| text(trimmed, r))
+        .ok_or_else(|| "missing request_id".to_owned())?;
+    let session_id = field(&fs, "session_id")
+        .and_then(|r| text(trimmed, r))
+        .ok_or_else(|| "missing session_id".to_owned())?;
+    Ok(Request {
+        prompt,
+        request_id,
+        session_id,
+    })
+}
+
+fn parse_snap_head(bytes: &[u8]) -> Option<SnapHead> {
+    let fs = fields(bytes, 0..bytes.len())?;
+    let last = parse_u64(&bytes[field(&fs, "last")?])?;
+    let root = parse_u64(&bytes[field(&fs, "root")?])?;
+    let check = match field(&fs, "check") {
+        None => None,
+        Some(r) if &bytes[r.clone()] == b"null" => None,
+        Some(r) => Some(parse_u64(&bytes[r])?),
+    };
+    let template = match field(&fs, "template") {
+        None => None,
+        Some(r) if &bytes[r.clone()] == b"null" => None,
+        Some(r) => Some(parse_byte_vec(bytes, r)?.try_into().ok()?),
+    };
+    let route = match field(&fs, "route") {
+        None => None,
+        Some(r) if &bytes[r.clone()] == b"null" => None,
+        Some(r) => Some(parse_byte_vec(bytes, r)?),
+    };
+    let family = text(bytes, field(&fs, "family")?)?;
+    let format = u32::try_from(parse_u64(&bytes[field(&fs, "format")?])?).ok()?;
+    Some(SnapHead {
+        last,
+        root,
+        check,
+        template,
+        route,
+        family,
+        format,
+    })
+}
+
+fn check_spliced_skeleton(bytes: &[u8]) -> bool {
+    let Some(fs) = fields(bytes, 0..bytes.len()) else {
+        return false;
+    };
+    field(&fs, "indexed").is_none_or(|r| &bytes[r] == b"false")
+        && field(&fs, "continuing").is_none_or(|r| &bytes[r] == b"false")
+        && field(&fs, "open").is_none_or(|r| &bytes[r] == b"null")
+        && field(&fs, "inputs").is_none_or(|r| &bytes[r] == b"[]")
+        && field(&fs, "pending").is_none_or(|r| &bytes[r] == b"{}")
+        && field(&fs, "settled").is_none_or(|r| &bytes[r] == b"[]")
+        && field(&fs, "messages").is_some_and(|r| &bytes[r] == b"[]")
+        && field(&fs, "phase").is_some_and(|r| &bytes[r] == br#""ready""#)
 }
 
 fn first_message_compacted(messages: &[u8]) -> bool {
@@ -1038,11 +1251,9 @@ enum Outcome {
 }
 
 fn render(request: Request) -> Result<Outcome, String> {
-    let store = SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?;
     let session = Session::new(request.session_id.clone());
     let mut assembler = Assembler::new(session.key());
-    let Some(tip) = ready(store.snapshot_rows_and_tip(&session, &mut assembler))?
-        .map_err(|error| error.to_string())?
+    let Some((tip_root, tip_last, tip_check)) = snapshot_rows_and_tip(&session, &mut assembler)?
     else {
         return Ok(Outcome::Declined(SHAPE));
     };
@@ -1064,12 +1275,12 @@ fn render(request: Request) -> Result<Outcome, String> {
     let Ok(head_bytes) = reader.read_vec(head_len) else {
         return Ok(Outcome::Declined(SHAPE));
     };
-    let Ok(head) = serde_json::from_slice::<SnapHead>(&head_bytes) else {
+    let Some(head) = parse_snap_head(&head_bytes) else {
         return Ok(Outcome::Declined(SHAPE));
     };
-    if tip.head.last != head.last
-        || tip.head.root != head.root
-        || tip.check != head.check
+    if tip_last != head.last
+        || tip_root != head.root
+        || tip_check != head.check
         || head.family != "claude"
         || head.format != 3
     {
@@ -1111,21 +1322,7 @@ fn render(request: Request) -> Result<Outcome, String> {
     let Some(skel_bytes) = state_bytes.get(8..skel_end) else {
         return Ok(Outcome::Declined(SHAPE));
     };
-    let Ok(skel_str) = std::str::from_utf8(skel_bytes) else {
-        return Ok(Outcome::Declined(SHAPE));
-    };
-    let Ok(skel) = serde_json::from_str::<SplicedSkeleton<'_>>(skel_str) else {
-        return Ok(Outcome::Declined(SHAPE));
-    };
-    if skel.indexed
-        || skel.continuing
-        || skel.open.is_some()
-        || !skel.inputs.is_empty()
-        || !skel.pending.is_empty()
-        || !skel.settled.is_empty()
-        || skel.messages.get() != "[]"
-        || skel.phase.get() != r#""ready""#
-    {
+    if !check_spliced_skeleton(skel_bytes) {
         return Ok(Outcome::Declined(SHAPE));
     }
     let Some(rest) = state_bytes.get(skel_end..) else {
@@ -1138,9 +1335,7 @@ fn render(request: Request) -> Result<Outcome, String> {
     if count == 0 || rest[8] != PACKED_SECTIONED {
         return Ok(Outcome::Declined(SHAPE));
     }
-    let Some(template_bytes) = ready(store.template(&template_hash))?
-        .map_err(|error| error.to_string())?
-    else {
+    let Some(template_bytes) = read_template(&template_hash)? else {
         return Ok(Outcome::Declined(SHAPE));
     };
     let Some(template) = parse_template(&template_bytes) else {
@@ -1189,7 +1384,7 @@ fn render(request: Request) -> Result<Outcome, String> {
         None => out.extend_from_slice(template.head),
         Some(model) => {
             out.extend_from_slice(&template.head[..template.model.start]);
-            quoted(&mut out, model).ok_or("the routed model does not encode")?;
+            quoted(&mut out, model);
             out.extend_from_slice(&template.head[template.model.end..]);
         }
     }
@@ -1200,15 +1395,10 @@ fn render(request: Request) -> Result<Outcome, String> {
     out.extend_from_slice(b",\"messages\":[");
     out.extend_from_slice(&rendered);
     out.extend_from_slice(br#",{"role":"user","content":[{"type":"text","text":"#);
-    quoted(&mut out, &request.prompt).ok_or("the prompt does not encode")?;
+    quoted(&mut out, &request.prompt);
     out.extend_from_slice(b"}]}");
     if total_tokens {
-        out.extend_from_slice(
-            format!(
-                r#",{{"role":"system","content":[{{"type":"text","text":"<total_tokens>{TOKEN_BUDGET} tokens left</total_tokens>"}}]}}"#
-            )
-            .as_bytes(),
-        );
+        out.extend_from_slice(TOTAL_TOKENS_REMINDER);
     }
     out.extend_from_slice(b"],");
     if let Some(tools) = &template.tools {
@@ -1217,7 +1407,7 @@ fn render(request: Request) -> Result<Outcome, String> {
         out.push(b',');
     }
     out.extend_from_slice(b"\"metadata\":{\"user_id\":");
-    quoted(&mut out, &user_id).ok_or("the metadata does not encode")?;
+    quoted(&mut out, &user_id);
     out.extend_from_slice(b"},\"stream\":true}");
     let body = String::from_utf8(out).map_err(|error| error.to_string())?;
     let wire = PreparedWire::spliced(
@@ -1240,13 +1430,24 @@ fn render(request: Request) -> Result<Outcome, String> {
         .entry("anthropic-version")
         .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let pairs: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|(name, value)| Ok((name.as_str(), value.to_str().map_err(|e| e.to_string())?)))
-        .collect::<Result<_, String>>()?;
+    let mut hdr = Vec::with_capacity(256);
+    hdr.push(b'[');
+    for (idx, (name, value)) in headers.iter().enumerate() {
+        if idx > 0 {
+            hdr.push(b',');
+        }
+        let val = value.to_str().map_err(|e| e.to_string())?;
+        hdr.push(b'[');
+        quoted(&mut hdr, name.as_str());
+        hdr.push(b',');
+        quoted(&mut hdr, val);
+        hdr.push(b']');
+    }
+    hdr.push(b']');
+    let headers_json = String::from_utf8(hdr).map_err(|error| error.to_string())?;
     Ok(Outcome::Rendered {
         body,
-        headers: serde_json::to_string(&pairs).map_err(|error| error.to_string())?,
+        headers: headers_json,
     })
 }
 
@@ -1262,9 +1463,7 @@ pub extern "C" fn allocate(length: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn resume(pointer: *mut u8, length: usize) -> usize {
     let bytes = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, length)) };
-    let outcome = serde_json::from_slice::<Request>(&bytes)
-        .map_err(|error| error.to_string())
-        .and_then(render);
+    let outcome = parse_request(&bytes).and_then(render);
     let mut out = Vec::new();
     match outcome {
         Ok(Outcome::Rendered { body, headers }) => {

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fetchCrates, root } from './wasm.mjs'
@@ -22,8 +23,8 @@ const paths = [
 ]
 const workspace = join('crates', 'patches', 'psh')
 
-function run(command, cwd) {
-  const result = spawnSync(command[0], command.slice(1), { cwd, stdio: 'inherit' })
+function run(command, cwd, env = process.env) {
+  const result = spawnSync(command[0], command.slice(1), { cwd, env, stdio: 'inherit' })
   if (result.error) throw result.error
   if (result.status !== 0) process.exit(result.status ?? 1)
 }
@@ -60,6 +61,16 @@ export function build() {
   const target = join(root, 'target', 'psh')
   const directory = join(source(), workspace)
   fetchCrates(directory)
+  const cargoHome = process.env.CARGO_HOME || join(homedir(), '.cargo')
+  const rustflags = [
+    process.env.RUSTFLAGS,
+    '--remap-path-prefix=' + directory + '=/psh',
+    '--remap-path-prefix=' + cargoHome + '=/cargo',
+    '-C target-feature=+simd128',
+    '-C link-arg=--merge-data-segments',
+  ]
+    .filter(Boolean)
+    .join(' ')
   run(
     [
       'cargo',
@@ -76,6 +87,7 @@ export function build() {
       target,
     ],
     directory,
+    { ...process.env, RUSTFLAGS: rustflags },
   )
   return join(target, 'wasm32-unknown-unknown', 'wasm', 'psh_wasm_core.wasm')
 }

@@ -1598,9 +1598,9 @@ async function create(
             request.context,
           )
           if (typeof value === 'string') {
-            const byteLength = utf8Length(value)
-            return encodedReply(byteLength, (target) => {
-              state.encoder.encodeInto(value, target)
+            const encoded = state.encoder.encode(value)
+            return encodedReply(encoded.byteLength, (target) => {
+              target.set(encoded)
             })
           }
           return value ?? null
@@ -3459,20 +3459,6 @@ type Encoded = { [ENCODED]: true; fill(target: Uint8Array): void; length: number
 
 function encodedReply(length: number, fill: (target: Uint8Array) => void): Encoded {
   return { [ENCODED]: true, fill, length }
-}
-
-function utf8Length(text: string): number {
-  let length = 0
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i)
-    if (code < 0x80) length += 1
-    else if (code < 0x800) length += 2
-    else if (code >= 0xd800 && code <= 0xdbff) {
-      length += 4
-      i++
-    } else length += 3
-  }
-  return length
 }
 
 function isEncoded(value: unknown): value is Encoded {

@@ -206,7 +206,8 @@ enum Lean {
 }
 
 fn reader_store() -> Result<Arc<dyn GateStore>, String> {
-    let reader = SqlGates::reader(Arc::new(HostSql)).map_err(|error| error.to_string())?;
+    let reader =
+        SqlGates::reader(Arc::new(HostSql) as Arc<dyn Sql + Send + Sync>).map_err(|error| error.to_string())?;
     Ok(Arc::new(reader))
 }
 
