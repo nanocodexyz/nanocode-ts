@@ -116,17 +116,106 @@ function distDirName(name: string, version: string): string {
   return name.replace(/[-_.]+/g, '_') + '-' + version + '.dist-info'
 }
 
+type PackageSlot =
+  | { readonly kind: 'cold'; readonly pkg: EmbeddedPackage }
+  | { readonly kind: 'indexed' }
+
 type VirtualTree = {
   dirs: Map<string, string[]>
   dists: Map<string, { name: string; summary: string; version: string }>
   encoded: Map<string, Uint8Array>
   files: Map<string, string>
+  materialized: boolean
+  roots: Map<string, PackageSlot[]>
+  slots: PackageSlot[]
 }
 
 let cachedTree: VirtualTree | undefined
 const cachedExtraTrees = new WeakMap<readonly EmbeddedPackage[], VirtualTree>()
 
+const sitePrefix = sitePackages + '/'
+
+function indexSlot(vt: VirtualTree, slot: PackageSlot, index: number): void {
+  if (slot.kind === 'indexed') return
+  const pkg = slot.pkg
+  vt.slots[index] = { kind: 'indexed' }
+  const dirSets = new Map<string, Set<string>>()
+  const registerFile = (fullPath: string, body: string) => {
+    const clean = normalize(fullPath)
+    vt.files.set(clean, body)
+    let cur = clean
+    for (;;) {
+      const parent = parentOf(cur)
+      if (parent === cur) break
+      const name = cur.slice(parent === '/' ? 1 : parent.length + 1)
+      let set = dirSets.get(parent)
+      if (!set) {
+        set = new Set<string>(vt.dirs.get(parent) ?? [])
+        dirSets.set(parent, set)
+      }
+      set.add(name)
+      cur = parent
+    }
+  }
+  const distDir = sitePrefix + distDirName(pkg.name, pkg.version)
+  registerFile(
+    distDir + '/METADATA',
+    'Metadata-Version: 2.1\nName: ' +
+      pkg.name +
+      '\nVersion: ' +
+      pkg.version +
+      '\nSummary: ' +
+      pkg.summary +
+      '\n',
+  )
+  registerFile(distDir + '/INSTALLER', 'nanocode\n')
+  for (const alias of pkg.aliases ?? []) {
+    const aliasDir = sitePrefix + distDirName(alias, pkg.version)
+    registerFile(
+      aliasDir + '/METADATA',
+      'Metadata-Version: 2.1\nName: ' +
+        alias +
+        '\nVersion: ' +
+        pkg.version +
+        '\nSummary: ' +
+        pkg.summary +
+        '\n',
+    )
+    registerFile(aliasDir + '/INSTALLER', 'nanocode\n')
+  }
+  for (const [rel, body] of Object.entries(pkg.files)) registerFile(sitePrefix + rel, body)
+  for (const [dir, entries] of dirSets) vt.dirs.set(dir, [...entries].sort())
+}
+
+function ensurePath(vt: VirtualTree, path: string): void {
+  if (vt.materialized || !path.startsWith(sitePrefix)) return
+  const rest = path.slice(sitePrefix.length)
+  const slash = rest.indexOf('/')
+  const top = slash === -1 ? rest : rest.slice(0, slash)
+  const bucket = vt.roots.get(top)
+  if (!bucket) return
+  for (const slot of bucket) {
+    if (slot.kind === 'cold') {
+      const idx = vt.slots.indexOf(slot)
+      if (idx !== -1) indexSlot(vt, slot, idx)
+    }
+  }
+  vt.roots.delete(top)
+  if (vt.roots.size === 0) vt.materialized = true
+}
+
+function ensureAll(vt: VirtualTree): void {
+  if (vt.materialized) return
+  for (let i = 0; i < vt.slots.length; i++) {
+    const slot = vt.slots[i]!
+    if (slot.kind === 'cold') indexSlot(vt, slot, i)
+  }
+  vt.roots.clear()
+  vt.materialized = true
+}
+
 function readVirtual(vt: VirtualTree, path: string): Uint8Array | undefined {
+  ensurePath(vt, path)
   let data = vt.encoded.get(path)
   if (data !== undefined) return data
   const body = vt.files.get(path)
@@ -139,65 +228,49 @@ function readVirtual(vt: VirtualTree, path: string): Uint8Array | undefined {
 function buildTree(packages: readonly EmbeddedPackage[]): VirtualTree {
   const files = new Map<string, string>()
   const encoded = new Map<string, Uint8Array>()
-  const dirSets = new Map<string, Set<string>>()
+  const dirs = new Map<string, string[]>()
   const dists = new Map<string, { name: string; summary: string; version: string }>()
+  const roots = new Map<string, PackageSlot[]>()
+  const slots: PackageSlot[] = []
+  const siteEntries = new Set<string>()
 
-  const registerFile = (fullPath: string, body: string) => {
-    const clean = normalize(fullPath)
-    files.set(clean, body)
-    let cur = clean
-    for (;;) {
-      const parent = parentOf(cur)
-      if (parent === cur) break
-      const name = cur.slice(parent === '/' ? 1 : parent.length + 1)
-      let set = dirSets.get(parent)
-      if (!set) {
-        set = new Set<string>()
-        dirSets.set(parent, set)
-      }
-      set.add(name)
-      cur = parent
+  const addRoot = (top: string, slot: PackageSlot) => {
+    siteEntries.add(top)
+    let bucket = roots.get(top)
+    if (!bucket) {
+      bucket = []
+      roots.set(top, bucket)
     }
+    if (!bucket.includes(slot)) bucket.push(slot)
   }
 
   for (const pkg of packages) {
     const meta = { name: pkg.name, summary: pkg.summary, version: pkg.version }
     dists.set(normalizeDist(pkg.name), meta)
-    const distDir = sitePackages + '/' + distDirName(pkg.name, pkg.version)
-    registerFile(
-      distDir + '/METADATA',
-      'Metadata-Version: 2.1\nName: ' +
-        pkg.name +
-        '\nVersion: ' +
-        pkg.version +
-        '\nSummary: ' +
-        pkg.summary +
-        '\n',
-    )
-    registerFile(distDir + '/INSTALLER', 'nanocode\n')
+    const slot: PackageSlot = { kind: 'cold', pkg }
+    slots.push(slot)
+    addRoot(distDirName(pkg.name, pkg.version), slot)
     for (const alias of pkg.aliases ?? []) {
       dists.set(normalizeDist(alias), { name: alias, summary: pkg.summary, version: pkg.version })
-      const aliasDir = sitePackages + '/' + distDirName(alias, pkg.version)
-      registerFile(
-        aliasDir + '/METADATA',
-        'Metadata-Version: 2.1\nName: ' +
-          alias +
-          '\nVersion: ' +
-          pkg.version +
-          '\nSummary: ' +
-          pkg.summary +
-          '\n',
-      )
-      registerFile(aliasDir + '/INSTALLER', 'nanocode\n')
+      addRoot(distDirName(alias, pkg.version), slot)
     }
-    for (const [rel, body] of Object.entries(pkg.files)) {
-      registerFile(sitePackages + '/' + rel, body)
+    for (const rel of Object.keys(pkg.files)) {
+      const slash = rel.indexOf('/')
+      addRoot(slash === -1 ? rel : rel.slice(0, slash), slot)
     }
   }
 
-  const dirs = new Map<string, string[]>()
-  for (const [dir, entries] of dirSets) dirs.set(dir, [...entries].sort())
-  return { dirs, dists, encoded, files }
+  let cur = sitePackages
+  dirs.set(cur, [...siteEntries].sort())
+  for (;;) {
+    const parent = parentOf(cur)
+    if (parent === cur) break
+    const name = cur.slice(parent === '/' ? 1 : parent.length + 1)
+    dirs.set(parent, [name])
+    cur = parent
+  }
+
+  return { dirs, dists, encoded, files, materialized: false, roots, slots }
 }
 
 function tree(extra?: readonly EmbeddedPackage[]): VirtualTree {
@@ -240,6 +313,7 @@ export function embeddedDistList(extra?: readonly EmbeddedPackage[]): readonly {
 
 export function embeddedFileMap(): ReadonlyMap<string, Uint8Array> {
   const vt = tree()
+  ensureAll(vt)
   if (vt.encoded.size < vt.files.size) {
     for (const path of vt.files.keys()) readVirtual(vt, path)
   }
@@ -270,6 +344,7 @@ export function embeddedOverlay(
   }
   const vstat = (path: string): FileStat | null => {
     if (isDeleted(path)) return null
+    ensurePath(vt, path)
     const data = readVirtual(vt, path)
     if (data) return { kind: 'file', size: data.length, mtime: 0, mode: 0o644 }
     if (vt.dirs.has(path)) return { kind: 'directory', size: 0, mtime: 0, mode: 0o755 }
@@ -303,6 +378,7 @@ export function embeddedOverlay(
     },
     list(path) {
       const clean = normalize(path)
+      ensurePath(vt, clean)
       let real: string[] | undefined
       try {
         real = base.list(clean)

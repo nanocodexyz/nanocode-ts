@@ -20,8 +20,6 @@ type Instance = {
   initial: number
   lastYield: number
   panic: string | undefined
-  pause: (() => void) | undefined
-  resume: (() => Promise<boolean>) | undefined
   retry: (() => Promise<boolean>) | undefined
   session: object | undefined
   spare: boolean
@@ -425,8 +423,6 @@ async function instantiate(
     initial: 0,
     lastYield: 0,
     panic: undefined,
-    pause: undefined,
-    resume: undefined,
     retry: undefined,
     session: undefined,
     spare: false,
@@ -629,14 +625,12 @@ async function instantiate(
           return reply(out)
         }
         const exited = spawn({ argv, cwd, env, merged, stdin })
-        if (!(exited instanceof Promise)) return answer(exited)
-        state.pause?.()
-        return exited.then(async (result) => {
-          const resumed = state.resume ? await state.resume() : true
-          state.lastYield = performance.now()
-          if (!resumed) return -BigInt(errno['EINTR'] ?? 4)
-          return answer(result)
-        })
+        return exited instanceof Promise
+          ? exited.then((result) => {
+              state.lastYield = performance.now()
+              return answer(result)
+            })
+          : answer(exited)
       },
       host_data(offset: number, ptr: number, len: number) {
         const data = state.data
@@ -1162,6 +1156,7 @@ type RunOptions = {
 
 type Semaphore = {
   active: number
+  sessions: Map<object, number>
   waiters: (() => void)[]
 }
 
@@ -1170,7 +1165,12 @@ const semaphores = new WeakMap<WebAssembly.Module, Semaphore>()
 async function acquire(
   module: WebAssembly.Module,
   maxConcurrency: number | undefined,
-  options: { signal?: AbortSignal | undefined; stopped: () => boolean; timeMs?: number },
+  options: {
+    session?: object | undefined
+    signal?: AbortSignal | undefined
+    stopped: () => boolean
+    timeMs?: number
+  },
 ): Promise<(() => void) | 'cancelled' | undefined> {
   if (maxConcurrency === undefined || maxConcurrency <= 0) return undefined
   const deadline =
@@ -1184,8 +1184,20 @@ async function acquire(
   if (cancelled()) return 'cancelled'
   let state = semaphores.get(module)
   if (!state) {
-    state = { active: 0, waiters: [] }
+    state = { active: 0, sessions: new Map(), waiters: [] }
     semaphores.set(module, state)
+  }
+  const session = options.session
+  if (session !== undefined && (state.sessions.get(session) ?? 0) > 0) {
+    state.sessions.set(session, (state.sessions.get(session) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const nextCount = (state!.sessions.get(session) ?? 1) - 1
+      if (nextCount <= 0) state!.sessions.delete(session)
+      else state!.sessions.set(session, nextCount)
+    }
   }
   while (state.active >= maxConcurrency) {
     if (cancelled()) return 'cancelled'
@@ -1225,11 +1237,17 @@ async function acquire(
     }
   }
   state.active++
+  if (session !== undefined) state.sessions.set(session, (state.sessions.get(session) ?? 0) + 1)
   let released = false
   return () => {
     if (released) return
     released = true
     state.active--
+    if (session !== undefined) {
+      const nextCount = (state.sessions.get(session) ?? 1) - 1
+      if (nextCount <= 0) state.sessions.delete(session)
+      else state.sessions.set(session, nextCount)
+    }
     const next = state.waiters.shift()
     if (next) next()
   }
@@ -1304,18 +1322,9 @@ async function take(
   return taken
 }
 
-function begin(
-  instance: Instance,
-  options: RunOptions & {
-    pause?: (() => void) | undefined
-    resume?: (() => Promise<boolean>) | undefined
-    spawn?: Spawn | Suspended
-  },
-) {
+function begin(instance: Instance, options: RunOptions & { spawn?: Spawn | Suspended }) {
   instance.files = options.files
   instance.lastYield = performance.now()
-  instance.pause = options.pause
-  instance.resume = options.resume
   instance.stopped = options.stopped
   instance.spawn = options.spawn
   instance.tape = options.tape
@@ -1380,8 +1389,6 @@ function failed(instance: Instance, error: unknown): CommandError {
 function release(module: WebAssembly.Module, instance: Instance) {
   busy.get(module)?.delete(instance)
   instance.files = undefined
-  instance.pause = undefined
-  instance.resume = undefined
   instance.retry = undefined
   instance.spawn = undefined
   instance.tape = undefined
@@ -1393,6 +1400,7 @@ export async function run(
   options: RunOptions & { spawn?: Spawn },
 ): Promise<Ran> {
   const done = await acquire(module, options.maxConcurrency, {
+    session: options.session,
     signal: options.signal,
     stopped: options.stopped,
     timeMs: options.request.timeMs,
@@ -1428,13 +1436,13 @@ export async function runAsync(
   module: WebAssembly.Module,
   options: RunOptions & { retry?: () => Promise<boolean>; spawn?: Suspended },
 ): Promise<Ran> {
-  const acquireOptions = {
+  const done = await acquire(module, options.maxConcurrency, {
+    session: options.session,
     signal: options.signal,
     stopped: options.stopped,
     timeMs: options.request.timeMs,
-  }
-  let releasePermit = await acquire(module, options.maxConcurrency, acquireOptions)
-  if (releasePermit === 'cancelled')
+  })
+  if (done === 'cancelled')
     return { kind: 'cancelled', stderr: new Uint8Array(), stdout: new Uint8Array() }
   let instance: Instance | undefined
   try {
@@ -1444,22 +1452,7 @@ export async function runAsync(
       maxRetainBytes: options.maxRetainBytes,
       session: options.session,
     })
-    begin(instance, {
-      ...options,
-      pause: () => {
-        if (typeof releasePermit === 'function') {
-          releasePermit()
-          releasePermit = undefined
-        }
-      },
-      resume: async () => {
-        if (options.maxConcurrency === undefined || options.maxConcurrency <= 0) return true
-        const next = await acquire(module, options.maxConcurrency, acquireOptions)
-        if (next === 'cancelled') return false
-        releasePermit = next
-        return true
-      },
-    })
+    begin(instance, options)
     instance.retry = options.retry
     const len = (await instance.call!()) as number
     return end(module, instance, len, options.request, options.maxRetainBytes)
@@ -1468,7 +1461,7 @@ export async function runAsync(
     throw failed(instance, error)
   } finally {
     if (instance) release(module, instance)
-    if (typeof releasePermit === 'function') releasePermit()
+    done?.()
   }
 }
 

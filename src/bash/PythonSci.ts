@@ -13,16 +13,28 @@ const safeGlobalFetch: typeof fetch = (input, init) => globalThis.fetch(input, i
 export function pack(
   header: object,
   files: readonly (readonly [string, Uint8Array])[],
+  stdin?: Uint8Array,
 ): Uint8Array {
-  const json = new TextEncoder().encode(
-    JSON.stringify({ ...header, files: files.map(([path, bytes]) => [path, bytes.length]) }),
-  )
-  const out = new Uint8Array(
-    4 + json.length + files.reduce((sum, [, bytes]) => sum + bytes.length, 0),
-  )
+  const payloadHeader =
+    stdin === undefined
+      ? { ...header, files: files.map(([path, bytes]) => [path, bytes.length]) }
+      : {
+          ...header,
+          files: files.map(([path, bytes]) => [path, bytes.length]),
+          stdinBytes: stdin.length,
+        }
+  const json = Fs.encode(JSON.stringify(payloadHeader))
+  const stdinLength = stdin?.length ?? 0
+  let total = 4 + json.length + stdinLength
+  for (const [, bytes] of files) total += bytes.length
+  const out = new Uint8Array(total)
   new DataView(out.buffer).setUint32(0, json.length, true)
   out.set(json, 4)
   let at = 4 + json.length
+  if (stdin && stdinLength > 0) {
+    out.set(stdin, at)
+    at += stdinLength
+  }
   for (const [, bytes] of files) {
     out.set(bytes, at)
     at += bytes.length
@@ -31,28 +43,28 @@ export function pack(
 }
 
 export function unpack<Header>(raw: Uint8Array): {
-  header: Header
   files: [string, Uint8Array][]
+  header: Header
+  stdin?: Uint8Array | undefined
 } {
   if (raw.length < 4) throw new Error('python-sci: the body is too short')
   const length = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(0, true)
-  const header = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + length))) as Header & {
+  const header = JSON.parse(Fs.decode(raw.subarray(4, 4 + length))) as Header & {
     files: [string, number][]
+    stdinBytes?: number | undefined
+  }
+  let at = 4 + length
+  let stdin: Uint8Array | undefined
+  if (typeof header.stdinBytes === 'number' && header.stdinBytes >= 0) {
+    stdin = raw.subarray(at, at + header.stdinBytes)
+    at += header.stdinBytes
   }
   const files: [string, Uint8Array][] = []
-  let at = 4 + length
   for (const [path, size] of header.files) {
     files.push([path, raw.subarray(at, at + size)])
     at += size
   }
-  return { header, files }
-}
-
-function base64(bytes: Uint8Array): string {
-  let text = ''
-  for (let i = 0; i < bytes.length; i += 0x8000)
-    text += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-  return btoa(text)
+  return stdin === undefined ? { files, header } : { files, header, stdin }
 }
 
 function unbase64(text: string): Uint8Array {
@@ -65,7 +77,7 @@ export function remote(target: Fetcher, options: { url?: string } = {}): Sci {
       const { files, stdin, ...rest } = request
       const response = await target.fetch(options.url ?? 'https://python-sci/run', {
         method: 'POST',
-        body: pack({ ...rest, stdin: base64(stdin) }, files) as BodyInit,
+        body: pack(rest, files, stdin) as BodyInit,
         headers: { 'content-type': 'application/octet-stream' },
         signal,
       })
@@ -143,8 +155,17 @@ function walk(
 }
 
 function same(a: Uint8Array, b: Uint8Array): boolean {
+  if (a === b) return true
   if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  let i = 0
+  if ((a.byteOffset & 7) === 0 && (b.byteOffset & 7) === 0 && a.length >= 8) {
+    const words = a.length >>> 3
+    const aw = new BigUint64Array(a.buffer, a.byteOffset, words)
+    const bw = new BigUint64Array(b.buffer, b.byteOffset, words)
+    for (let w = 0; w < words; w++) if (aw[w] !== bw[w]) return false
+    i = words << 3
+  }
+  for (; i < a.length; i++) if (a[i] !== b[i]) return false
   return true
 }
 
@@ -350,11 +371,11 @@ export async function serve(
   },
 ): Promise<Response> {
   if (request.method !== 'POST') return new Response('POST a python-sci request', { status: 405 })
-  const { header, files } = unpack<Omit<SciRequest, 'files' | 'stdin'> & { stdin?: string }>(
+  const { files, header, stdin } = unpack<Omit<SciRequest, 'files' | 'stdin'> & { stdin?: string }>(
     new Uint8Array(await request.arrayBuffer()),
   )
   const ran = await run(
-    { ...header, stdin: unbase64(header.stdin ?? ''), files },
+    { ...header, files, stdin: stdin ?? unbase64(header.stdin ?? '') },
     options,
     request.signal,
   )
@@ -368,23 +389,31 @@ export function assets(
   binding: Fetcher,
   names: readonly string[] = ['python.data.0', 'python.data.1'],
 ): () => Promise<Uint8Array> {
-  return async () => {
-    const parts = await Promise.all(
+  let pending: Promise<Uint8Array> | undefined
+  return () =>
+    (pending ??= Promise.all(
       names.map(async (name) => {
         const response = await binding.fetch('https://assets.invalid/' + name)
         if (!response.ok) throw new Error('ASSETS answered ' + response.status + ' for ' + name)
         return new Uint8Array(await response.arrayBuffer())
       }),
     )
-    if (parts.length === 1) return parts[0]!
-    const joined = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0))
-    let at = 0
-    for (const part of parts) {
-      joined.set(part, at)
-      at += part.length
-    }
-    return joined
-  }
+      .then((parts) => {
+        if (parts.length === 1) return parts[0]!
+        let total = 0
+        for (const part of parts) total += part.length
+        const joined = new Uint8Array(total)
+        let at = 0
+        for (const part of parts) {
+          joined.set(part, at)
+          at += part.length
+        }
+        return joined
+      })
+      .catch((error: unknown) => {
+        pending = undefined
+        throw error
+      }))
 }
 
 export function local(paths: { module?: string | URL; data?: string | URL } = {}): {
@@ -406,7 +435,13 @@ export function local(paths: { module?: string | URL; data?: string | URL } = {}
     return fs.promises.readFile(path)
   }
   let module: Promise<WebAssembly.Module> | undefined
+  let data: Promise<Uint8Array> | undefined
   return {
+    data: () =>
+      (data ??= read(paths.data ?? packaged('python.data')).catch((error: unknown) => {
+        data = undefined
+        throw error
+      })),
     module: () =>
       (module ??= read(paths.module ?? packaged('python.wasm'))
         .then((bytes) =>
@@ -418,6 +453,5 @@ export function local(paths: { module?: string | URL; data?: string | URL } = {}
           module = undefined
           throw error
         })),
-    data: () => read(paths.data ?? packaged('python.data')),
   }
 }
