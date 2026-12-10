@@ -4,6 +4,7 @@ import * as InstructionsCache from './internal/InstructionsCache.ts'
 import * as Published from './internal/Published.ts'
 import * as Resume from './internal/Resume.ts'
 import * as Utf8 from './internal/Utf8.ts'
+import * as WasmModule from './internal/WasmModule.ts'
 import * as Timing from './Timing.ts'
 
 type Cold = {
@@ -517,7 +518,7 @@ function moduleSnapshots(module: WebAssembly.Module): Map<bigint, Uint8Array> {
 function engineHostImports(
   bytes: (pointer: number, length: number) => Uint8Array<ArrayBuffer>,
   pusherOf: () => BodyPusher,
-  stored: Map<bigint, Uint8Array>,
+  storedOf: () => Map<bigint, Uint8Array>,
   hostOf: () => Contracts.EngineHost,
 ) {
   return {
@@ -563,12 +564,12 @@ function engineHostImports(
     reply: (id: number, pointer: number, length: number) =>
       hostOf().reply(id, bytes(pointer, length)),
     panicked: (pointer: number, length: number) => hostOf().panicked(bytes(pointer, length)),
-    snapshot_length: (setup: bigint) => stored.get(setup)?.length ?? 0,
+    snapshot_length: (setup: bigint) => storedOf().get(setup)?.length ?? 0,
     snapshot_read: (setup: bigint, pointer: number, length: number) => {
-      bytes(pointer, length).set(stored.get(setup)!)
+      bytes(pointer, length).set(storedOf().get(setup)!)
     },
     snapshot_write: (setup: bigint, pointer: number, length: number) => {
-      stored.set(setup, bytes(pointer, length).slice())
+      storedOf().set(setup, bytes(pointer, length).slice())
     },
   }
 }
@@ -594,7 +595,7 @@ export async function localEngine(
   const imports = engineHostImports(
     bytes,
     () => pusher,
-    stored,
+    () => stored,
     () => host,
   )
   const resume = {
@@ -649,7 +650,7 @@ export async function localEngine(
 const gateLogRetainedTurns = 16
 
 async function create(
-  module: WebAssembly.Module,
+  module: WasmModule.Source,
   sql: Contracts.SqlHost,
   options: Contracts.HostOptions,
 ) {
@@ -2269,6 +2270,7 @@ async function create(
       // The agent's open runs next and holds the isolate until it finishes, so give the event loop a few
       // turns to put this request on the wire first. A cold isolate needs more than one: its connection
       // is not open yet.
+      void WasmModule.resolve(module).catch(() => undefined)
       for (let turn = 0; turn < 4; turn++) await new Promise((resolve) => setTimeout(resolve, 0))
     },
 
@@ -2312,7 +2314,8 @@ async function create(
 
     async instantiate(): Promise<void> {
       const started = performance.now()
-      state.engine = await (hostOptions.engine ?? localEngine)(module, internal.engineHost())
+      const compiled = await WasmModule.resolve(module)
+      state.engine = await (hostOptions.engine ?? localEngine)(compiled, internal.engineHost())
       state.timings.record('wasm.instantiate', performance.now() - started)
     },
 
@@ -3287,7 +3290,7 @@ async function create(
   if (options.resume && options.resume_module && !options.engine && soleWriter(sql)) {
     resumeSqlCache.enable()
     const started = performance.now()
-    state.resumeEngine = await localResumeEngine(options.resume_module)
+    state.resumeEngine = await localResumeEngine(await WasmModule.resolve(options.resume_module))
     state.timings.record('wasm.resume_instantiate', performance.now() - started)
   } else {
     await internal.instantiate()
@@ -3322,7 +3325,7 @@ function configureFields(
 }
 
 export async function instantiate(
-  module: WebAssembly.Module,
+  module: WasmModule.Source,
   sql: Contracts.SqlHost,
   options: Contracts.HostOptions,
 ): Promise<AgentRuntime> {
@@ -3588,7 +3591,7 @@ function mergeProjectInstructions(
   }
 }
 
-export function sharedEngineFactory(module: WebAssembly.Module): Contracts.EngineFactory {
+export function sharedEngineFactory(module: WasmModule.Source): Contracts.EngineFactory {
   type Exports = {
     memory: WebAssembly.Memory
     allocate(length: number): number
@@ -3607,7 +3610,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
   }
 
   let nextId = 0
-  const stored = moduleSnapshots(module)
+  let stored = new Map<bigint, Uint8Array>()
 
   const bytes = (pointer: number, length: number) =>
     new Uint8Array(wasm.memory.buffer, pointer, length)
@@ -3622,7 +3625,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
   const imports = engineHostImports(
     bytes,
     () => active.pusher,
-    stored,
+    () => stored,
     () => active.host,
   )
   const resumeImports = {
@@ -3636,7 +3639,7 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
     },
   }
 
-  let loading: WebAssembly.Instance | Promise<WebAssembly.Instance> | undefined
+  let loading: Promise<WebAssembly.Instance> | WebAssembly.Instance | undefined
   let wasm: Exports
 
   return async (
@@ -3645,14 +3648,28 @@ export function sharedEngineFactory(module: WebAssembly.Module): Contracts.Engin
   ): Promise<Contracts.Engine> => {
     if (!wasm) {
       if (!loading) {
-        const created = instantiateModule(module, { host: imports, resume: resumeImports })
-        loading =
-          created instanceof Promise
-            ? created.catch((error) => {
-                loading = undefined
-                throw error
-              })
-            : created
+        const direct = WasmModule.peek(module)
+        if (direct) {
+          stored = moduleSnapshots(direct)
+          const created = instantiateModule(direct, { host: imports, resume: resumeImports })
+          loading =
+            created instanceof Promise
+              ? created.catch((error) => {
+                  loading = undefined
+                  throw error
+                })
+              : created
+        } else {
+          loading = WasmModule.resolve(module)
+            .then((compiled) => {
+              stored = moduleSnapshots(compiled)
+              return instantiateModule(compiled, { host: imports, resume: resumeImports })
+            })
+            .catch((error) => {
+              loading = undefined
+              throw error
+            })
+        }
       }
       wasm = (await loading).exports as unknown as Exports
     }

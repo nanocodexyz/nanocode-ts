@@ -540,7 +540,19 @@ export function create(options: create.Options) {
       url.searchParams.set('sessionId', run)
       return chat.GET(new Request(url, request))
     }
-    await Wasm.load()
+    const moduleLoader = harness.module ?? (harness.codeMode === false ? Wasm.gates : Wasm.load)
+    await Promise.all([
+      typeof moduleLoader === 'function' ? moduleLoader() : moduleLoader,
+      ...(harness.resumeModule
+        ? [
+            typeof harness.resumeModule === 'function'
+              ? harness.resumeModule()
+              : harness.resumeModule,
+          ]
+        : Wasm.hasResume()
+          ? [Wasm.resume()]
+          : []),
+    ])
     return new Response(null, { status: 204 })
   }
 
@@ -610,7 +622,17 @@ export function create(options: create.Options) {
     if (body.warm === true) {
       const started = await start(request, body)
       if (started instanceof Response) return started
-      void Wasm.load()
+      const moduleLoader = harness.module ?? (harness.codeMode === false ? Wasm.gates : Wasm.load)
+      void Promise.resolve(
+        typeof moduleLoader === 'function' ? moduleLoader() : moduleLoader,
+      ).catch(() => undefined)
+      if (harness.resumeModule)
+        void Promise.resolve(
+          typeof harness.resumeModule === 'function'
+            ? harness.resumeModule()
+            : harness.resumeModule,
+        ).catch(() => undefined)
+      else if (Wasm.hasResume()) void Wasm.resume().catch(() => undefined)
       if (warmDriveMs) {
         warming.set(started.sessionId, AbortSignal.timeout(warmDriveMs))
         waitUntil(

@@ -370,10 +370,21 @@ export async function create(options: create.Options = {}): Promise<Bash> {
       const onAbort = () => controller.abort('execution aborted')
       if (execOptions.signal?.aborted) onAbort()
       execOptions.signal?.addEventListener('abort', onAbort, { once: true })
-      await ensureDirs()
-      const directory =
-        execOptions.cwd === undefined ? cwd : FileSystem.resolvePath(cwd, execOptions.cwd)
-      const engine = options.psh === undefined ? undefined : await WasmModule.resolve(options.psh)
+      const cleanup = () => {
+        clearTimeout(timer)
+        execOptions.signal?.removeEventListener('abort', onAbort)
+      }
+      let directory: string
+      let engine: WebAssembly.Module | undefined
+      try {
+        await ensureDirs()
+        directory =
+          execOptions.cwd === undefined ? cwd : FileSystem.resolvePath(cwd, execOptions.cwd)
+        engine = options.psh === undefined ? undefined : await WasmModule.resolve(options.psh)
+      } catch (error) {
+        cleanup()
+        throw error
+      }
       if (engine) {
         const outcome = await engineRun(engine, {
           controller,
@@ -381,10 +392,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
           execOptions,
           script,
           timeoutMs,
-        }).finally(() => {
-          clearTimeout(timer)
-          execOptions.signal?.removeEventListener('abort', onAbort)
-        })
+        }).finally(cleanup)
         const category = (() => {
           if (outcome.exitCode === 0) return 'none'
           if (outcome.category === 'exception') return 'exception'

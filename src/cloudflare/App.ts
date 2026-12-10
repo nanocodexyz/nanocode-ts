@@ -3810,6 +3810,11 @@ export declare namespace create {
     maxHandDeadlineExtendMs?: number
     maxZeroOutputModelCalls?: number
     modelStreamIdleMs?: number
+    module?: WebAssembly.Module | Promise<WebAssembly.Module> | (() => Promise<WebAssembly.Module>)
+    resumeModule?:
+      | WebAssembly.Module
+      | Promise<WebAssembly.Module>
+      | (() => Promise<WebAssembly.Module>)
     mcp?: {
       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
       servers:
@@ -3856,6 +3861,11 @@ export declare namespace create {
               ) => Record<string, string> | Promise<Record<string, string>>)
           files?: Record<string, string>
           github?: GitHub.Options
+          interpreter?:
+            | WebAssembly.Module
+            | Promise<WebAssembly.Module>
+            | (() => Promise<WebAssembly.Module>)
+            | false
           limits?: Partial<Bash.Limits>
           maxFileBytes?: number
           mounts?(authority: SessionAuthority, env: E): Record<string, FileSystem.FileSystem>
