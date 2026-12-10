@@ -428,6 +428,10 @@ const packagedImage = '../../../python.data'
 
 const imageLoads = new WeakMap<WebAssembly.Module, Promise<string | undefined>>()
 
+const preparedDataLoads = new WeakMap<object, Promise<RustPython.PreparedImage | undefined>>()
+
+const packagedDataKey = {}
+
 type Data = Uint8Array | ArrayBuffer
 
 async function packagedData(): Promise<Data | undefined> {
@@ -446,14 +450,25 @@ async function packagedData(): Promise<Data | undefined> {
   return fs.promises.readFile(url)
 }
 
-// Loads python.data once per module and isolate; a failed load is retried on the next run.
 function startPreparedData(options: PythonOptions): Promise<RustPython.PreparedImage | undefined> {
+  const key = options.data === undefined ? packagedDataKey : (options.data as object)
+  const existing = preparedDataLoads.get(key)
+  if (existing) return existing
   const promise = (async () => {
     const data = await (typeof options.data === 'function'
       ? options.data()
       : (options.data ?? packagedData()))
     return data ? RustPython.prepareImage(data) : undefined
   })()
+  preparedDataLoads.set(key, promise)
+  void promise.then(
+    (prepared) => {
+      if (!prepared && preparedDataLoads.get(key) === promise) preparedDataLoads.delete(key)
+    },
+    () => {
+      if (preparedDataLoads.get(key) === promise) preparedDataLoads.delete(key)
+    },
+  )
   promise.catch(() => {})
   return promise
 }
@@ -769,7 +784,9 @@ async function executeRust(
     fsFileLimit === undefined ? options.maxBytes : Math.min(options.maxBytes, fsFileLimit)
   const cpuMs = Math.min(ctx.limits.timeoutMs, options.cpuMs ?? ctx.limits.timeoutMs)
   const deadline = Date.now() + ctx.limits.timeoutMs
-  const cache = ctx.fs.sync ? undefined : RustPython.layered(ctx.fs, { limits: ctx.limits })
+  const cache = ctx.fs.sync
+    ? undefined
+    : RustPython.layered(ctx.fs, { limits: ctx.limits, maxFileBytes: limit })
   const journal = Journal.create(embeddedOverlay(ctx.fs.sync ?? cache!.files, options.packages), {
     bytes: ctx.limits.maxMemoryBytes,
   })
@@ -956,6 +973,7 @@ async function executeRust(
             : { maxRetainBytes: options.maxRetainBytes }),
           request: request(),
           retry,
+          session: ctx.fs,
           signal: ctx.signal,
           spawn: suspended,
           stopped,
@@ -972,6 +990,7 @@ async function executeRust(
               ? {}
               : { maxRetainBytes: options.maxRetainBytes }),
             request: request(),
+            session: ctx.fs,
             signal: ctx.signal,
             spawn,
             stopped,
@@ -1048,7 +1067,14 @@ async function executeRust(
       const ran = spawn(child)
       return cache?.missed() ? resumed(child, at, mark) : onward(child, at, ran)
     })
-  await cache?.probe([ctx.cwd, sitePackages])
+  await cache?.probe([
+    ctx.cwd,
+    '/usr',
+    '/usr/local',
+    '/usr/local/lib',
+    '/usr/local/lib/python3.14',
+    sitePackages,
+  ])
   const siteCustomizePath = sitePackages + '/sitecustomize.py'
   const cachedSite = cache?.hasFile(siteCustomizePath)
   const hasSitecustomize = ctx.fs.sync

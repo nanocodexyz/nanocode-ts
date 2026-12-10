@@ -398,6 +398,7 @@ fn respond(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn python_input(len: usize) -> *mut u8 {
+    OUTPUT.set(Vec::new());
     INPUT.with_borrow_mut(|input| {
         input.clear();
         input.resize(len, 0);

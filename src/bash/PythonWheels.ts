@@ -1,5 +1,5 @@
 import { decode, encode } from './internal/Fs.ts'
-import { embeddedDistList, sitePackages } from './internal/python/index.ts'
+import { embeddedDistKeys, sitePackages } from './internal/python/index.ts'
 import { contents, readEntries, unsafe } from './internal/commands/zip.ts'
 
 export class FetchError extends Error {
@@ -48,7 +48,7 @@ export const defaultProvidedPackages: ReadonlySet<string> = new Set([
   'ujson',
   'uv',
   'wheel',
-  ...embeddedDistList().map((entry) => entry.key),
+  ...embeddedDistKeys(),
 ])
 
 export function normalizeName(name: string): string {

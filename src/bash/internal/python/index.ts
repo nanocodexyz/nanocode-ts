@@ -219,6 +219,16 @@ export function embeddedDist(
   return tree(extra).dists.get(normalizeDist(key))
 }
 
+export function embeddedDistKeys(extra?: readonly EmbeddedPackage[]): readonly string[] {
+  const packages = extra?.length ? [...embeddedPackages, ...extra] : embeddedPackages
+  const keys: string[] = []
+  for (const pkg of packages) {
+    keys.push(normalizeDist(pkg.name))
+    for (const alias of pkg.aliases ?? []) keys.push(normalizeDist(alias))
+  }
+  return keys
+}
+
 export function embeddedDistList(extra?: readonly EmbeddedPackage[]): readonly {
   key: string
   name: string
@@ -283,6 +293,7 @@ export function embeddedOverlay(
       try {
         return base.read(clean)
       } catch (error) {
+        if (error instanceof FsError && error.code === 'EIO') throw error
         if (!isDeleted(clean)) {
           const data = readVirtual(vt, clean)
           if (data) return data
@@ -296,6 +307,7 @@ export function embeddedOverlay(
       try {
         real = base.list(clean)
       } catch (error) {
+        if (error instanceof FsError && error.code === 'EIO') throw error
         if (!vt.dirs.has(clean) || isDeleted(clean)) throw error
       }
       const virt = isDeleted(clean) ? undefined : vt.dirs.get(clean)
