@@ -1,15 +1,172 @@
-use std::{cell::RefCell, ops::Range};
+use std::{cell::Cell, ops::Range};
 
-use nanocode_backend_claude_client::{
-    ANTHROPIC_VERSION, PreparedWire, SplicedWire, SubscriptionIdentity, messages_headers,
-};
 use nanocode_gatelog::{
-    CHECK_BYTES, ClientId, Hash, ID_BYTES, InputClass, Session, SnapshotSink, check, hash,
+    CHECK_BYTES, ClientId, HASH_BYTES, Hash, ID_BYTES, InputClass, Session, check, hash,
     open_template, put_var,
-    sections::{self, Assembler, Sections},
+    sections::{self, Sections, WholeAssembler},
     shipped, snapshot_rows_range,
 };
-use nanocode_http::types::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+
+#[cfg(all(target_family = "wasm", feature = "resume-only", not(feature = "agents")))]
+mod bump {
+    use std::{
+        alloc::{GlobalAlloc, Layout},
+        cell::UnsafeCell,
+        ptr,
+    };
+
+    const PAGE_BYTES: usize = 65_536;
+    const INITIAL_PAGES: usize = 16;
+
+    struct State {
+        base: usize,
+        pos: usize,
+        end: usize,
+        needs_reset: bool,
+    }
+
+    struct BumpAlloc(UnsafeCell<State>);
+
+    // SAFETY: wasm32-unknown-unknown without atomics is strictly single-threaded.
+    unsafe impl Sync for BumpAlloc {}
+
+    impl BumpAlloc {
+        #[inline]
+        fn ensure(&self, state: &mut State, align: usize, size: usize) -> *mut u8 {
+            let align_mask = align.saturating_sub(1);
+            let Some(aligned) = state.pos.checked_add(align_mask).map(|p| p & !align_mask) else {
+                return ptr::null_mut();
+            };
+            let Some(next) = aligned.checked_add(size) else {
+                return ptr::null_mut();
+            };
+            if next <= state.end {
+                state.pos = next;
+                return aligned as *mut u8;
+            }
+            let deficit = next.saturating_sub(state.end);
+            let needed_pages = deficit.div_ceil(PAGE_BYTES);
+            let pages = if state.base == 0 {
+                needed_pages.max(INITIAL_PAGES)
+            } else {
+                needed_pages.max(4)
+            };
+            let prev_pages = core::arch::wasm32::memory_grow(0, pages);
+            if prev_pages == usize::MAX {
+                return ptr::null_mut();
+            }
+            let grown_start = prev_pages * PAGE_BYTES;
+            let grown_end = grown_start + pages * PAGE_BYTES;
+            if state.base == 0 {
+                state.base = grown_start;
+                state.pos = grown_start;
+                state.end = grown_end;
+            } else if grown_start == state.end {
+                state.end = grown_end;
+            } else {
+                state.pos = grown_start;
+                state.end = grown_end;
+            }
+            let Some(aligned) = state.pos.checked_add(align_mask).map(|p| p & !align_mask) else {
+                return ptr::null_mut();
+            };
+            let Some(next) = aligned.checked_add(size) else {
+                return ptr::null_mut();
+            };
+            if next > state.end {
+                let extra = (next - state.end).div_ceil(PAGE_BYTES);
+                let prev2 = core::arch::wasm32::memory_grow(0, extra);
+                if prev2 == usize::MAX {
+                    return ptr::null_mut();
+                }
+                state.end = prev2 * PAGE_BYTES + extra * PAGE_BYTES;
+                if next > state.end {
+                    return ptr::null_mut();
+                }
+            }
+            state.pos = next;
+            aligned as *mut u8
+        }
+    }
+
+    unsafe impl GlobalAlloc for BumpAlloc {
+        #[inline]
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let state = unsafe { &mut *self.0.get() };
+            self.ensure(state, layout.align(), layout.size())
+        }
+
+        #[inline]
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let p = unsafe { self.alloc(layout) };
+            if !p.is_null() {
+                unsafe { ptr::write_bytes(p, 0, layout.size()) };
+            }
+            p
+        }
+
+        #[inline]
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let state = unsafe { &mut *self.0.get() };
+            if (ptr as usize).wrapping_add(layout.size()) == state.pos {
+                state.pos = ptr as usize;
+            }
+        }
+
+        #[inline]
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let state = unsafe { &mut *self.0.get() };
+            let old_end = (ptr as usize).wrapping_add(layout.size());
+            if new_size <= layout.size() {
+                if old_end == state.pos {
+                    state.pos = (ptr as usize) + new_size;
+                }
+                return ptr;
+            }
+            if old_end == state.pos {
+                if let Some(new_end) = (ptr as usize).checked_add(new_size) {
+                    if new_end <= state.end {
+                        state.pos = new_end;
+                        return ptr;
+                    }
+                    let pages = (new_end - state.end).div_ceil(PAGE_BYTES).max(4);
+                    let prev = core::arch::wasm32::memory_grow(0, pages);
+                    if prev != usize::MAX && prev * PAGE_BYTES == state.end {
+                        state.end += pages * PAGE_BYTES;
+                        state.pos = new_end;
+                        return ptr;
+                    }
+                }
+            }
+            let new_ptr = self.ensure(state, layout.align(), new_size);
+            if !new_ptr.is_null() {
+                unsafe { ptr::copy_nonoverlapping(ptr, new_ptr, layout.size()) };
+            }
+            new_ptr
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: BumpAlloc = BumpAlloc(UnsafeCell::new(State {
+        base: 0,
+        pos: 0,
+        end: 0,
+        needs_reset: false,
+    }));
+
+    pub fn reset_if_needed() {
+        let state = unsafe { &mut *ALLOCATOR.0.get() };
+        if state.needs_reset {
+            state.pos = state.base;
+            state.needs_reset = false;
+        }
+    }
+
+    pub fn mark_reset() {
+        let state = unsafe { &mut *ALLOCATOR.0.get() };
+        state.needs_reset = true;
+    }
+}
 
 #[link(wasm_import_module = "resume")]
 unsafe extern "C" {
@@ -116,21 +273,81 @@ fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn word_u32(bytes: &[u8], at: &mut usize) -> Result<u32, String> {
+fn format_i64(value: i64, buf: &mut [u8; 20]) -> &[u8] {
+    let neg = value < 0;
+    let mut n = value.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
+fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn parse_i64_ascii(bytes: &[u8]) -> Option<i64> {
+    let (neg, digits) = match bytes.first() {
+        Some(&b'-') => (true, &bytes[1..]),
+        Some(&b'+') => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    let mag = parse_u64_ascii(digits)?;
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(mag).ok().map(i64::wrapping_neg)
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
+}
+
+fn word_u32(bytes: &[u8], at: &mut usize) -> Result<u32, &'static str> {
     let read = bytes
         .get(*at..*at + 4)
-        .ok_or_else(|| "a resume SQL reply ends early".to_owned())?;
+        .ok_or("a resume SQL reply ends early")?;
     *at += 4;
     Ok(u32::from_le_bytes([read[0], read[1], read[2], read[3]]))
 }
 
+#[inline]
 fn word<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
-    bytes[at..at + N].try_into().expect("slice word")
+    let slice = &bytes[at..at + N];
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = slice[i];
+        i += 1;
+    }
+    out
 }
 
 fn encoded(statements: &[Query<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(statements.len() as u32).to_le_bytes());
+    let mut num = [0u8; 20];
     for statement in statements {
         put(&mut out, statement.sql.as_bytes());
         out.extend_from_slice(&(statement.params.len() as u32).to_le_bytes());
@@ -138,7 +355,7 @@ fn encoded(statements: &[Query<'_>]) -> Vec<u8> {
             match param {
                 Param::Int(int) => {
                     out.push(0);
-                    put(&mut out, int.to_string().as_bytes());
+                    put(&mut out, format_i64(*int, &mut num));
                 }
                 Param::Bytes(bytes) => {
                     out.push(1);
@@ -152,8 +369,8 @@ fn encoded(statements: &[Query<'_>]) -> Vec<u8> {
 
 fn streamed(
     statements: &[Query<'_>],
-    mut each: impl FnMut(usize, &[Option<&[u8]>]) -> Result<(), String>,
-) -> Result<(), String> {
+    mut each: impl FnMut(usize, &[Option<&[u8]>]) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let request = encoded(statements);
     let length = unsafe { sql(request.as_ptr(), request.len()) };
     let mut reply = vec![0u8; length];
@@ -174,7 +391,7 @@ fn streamed(
             }
             let end = at + length as usize;
             if end > reply.len() {
-                return Err("a resume SQL column ends early".to_owned());
+                return Err("a resume SQL column ends early");
             }
             columns.push(Some(at..end));
             at = end;
@@ -190,26 +407,23 @@ fn streamed(
     Ok(())
 }
 
-fn col<'a>(columns: &[Option<&'a [u8]>], at: usize) -> Result<&'a [u8], String> {
+fn col<'a>(columns: &[Option<&'a [u8]>], at: usize) -> Result<&'a [u8], &'static str> {
     columns
         .get(at)
         .copied()
         .flatten()
-        .ok_or_else(|| "a resume SQL column is missing".to_owned())
+        .ok_or("a resume SQL column is missing")
 }
 
-fn col_i64(columns: &[Option<&[u8]>], at: usize) -> Result<i64, String> {
+fn col_i64(columns: &[Option<&[u8]>], at: usize) -> Result<i64, &'static str> {
     let bytes = col(columns, at)?;
-    std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-        .ok_or_else(|| "a resume SQL integer column is invalid".to_owned())
+    parse_i64_ascii(bytes).ok_or("a resume SQL integer column is invalid")
 }
 
 fn snapshot_rows_and_tip(
     session: &Session,
-    assembler: &mut Assembler,
-) -> Result<Option<(u64, u64, Option<u64>)>, String> {
+    assembler: &mut WholeAssembler,
+) -> Result<Option<(u64, u64, Option<u64>)>, &'static str> {
     let (start, end) = snapshot_rows_range(session);
     let prefix = start.len();
     let mut from = start;
@@ -249,22 +463,23 @@ fn snapshot_rows_and_tip(
                 seen += 1;
                 let digest = col(columns, 0)?;
                 let body = col(columns, 1)?;
-                let suffix = digest.get(prefix..).ok_or_else(|| {
-                    "a snapshot row's key is shorter than its session's".to_owned()
-                })?;
+                let suffix = digest
+                    .get(prefix..)
+                    .ok_or("a snapshot row's key is shorter than its session's")?;
                 last_key = Some(digest.to_vec());
-                assembler.row(suffix, body).map_err(|e| e.to_string())
+                assembler.row(suffix, body);
+                Ok(())
             }
             1 => {
                 if tip.is_some() {
-                    return Err("mws_tip answered more than one row".to_owned());
+                    return Err("mws_tip answered more than one row");
                 }
                 let root = u64::from_ne_bytes(col_i64(columns, 0)?.to_ne_bytes());
                 let last = u64::from_ne_bytes(col_i64(columns, 1)?.to_ne_bytes());
                 let row_check = columns.get(2).copied().flatten().and_then(check);
                 let id = col(columns, 3)?;
                 if id != session.id().as_bytes() {
-                    return Err("session shares its key with another session".to_owned());
+                    return Err("session shares its key with another session");
                 }
                 let _ = col_i64(columns, 4)?;
                 tip = Some((root, last, if last > 0 { row_check } else { None }));
@@ -283,7 +498,7 @@ fn snapshot_rows_and_tip(
     }
 }
 
-fn read_template(digest: &Hash) -> Result<Option<Vec<u8>>, String> {
+fn read_template(digest: &Hash) -> Result<Option<Vec<u8>>, &'static str> {
     let mut stored: Option<Vec<u8>> = None;
     let params = [Param::Bytes(digest)];
     streamed(
@@ -297,7 +512,7 @@ fn read_template(digest: &Hash) -> Result<Option<Vec<u8>>, String> {
         },
     )?;
     stored
-        .map(|bytes| open_template(digest, bytes).map_err(|e| e.to_string()))
+        .map(|bytes| open_template(digest, bytes).map_err(|_| "corrupt template"))
         .transpose()
 }
 
@@ -380,11 +595,10 @@ fn check_wire_chunk_roles(
     let mut start = 0usize;
     for msg in first..first + messages {
         let at = msg * 4;
-        let Some(slice) = lengths.get(at..at + 4) else {
+        let Some(&[b0, b1, b2, b3]) = lengths.get(at..at + 4) else {
             return false;
         };
-        assert_eq!(slice.len(), 4);
-        let len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        let len = u32::from_le_bytes([b0, b1, b2, b3]) as usize;
         let Some(end) = start.checked_add(len) else {
             return false;
         };
@@ -403,9 +617,10 @@ fn wire_body_prefix_len(lengths: &[u8], first: usize, count: usize) -> Option<us
     let mut total = 0usize;
     for i in 0..count {
         let at = (first + i) * 4;
-        let slice = lengths.get(at..at + 4)?;
-        assert_eq!(slice.len(), 4);
-        let len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        let &[b0, b1, b2, b3] = lengths.get(at..at + 4)? else {
+            return None;
+        };
+        let len = u32::from_le_bytes([b0, b1, b2, b3]) as usize;
         if i > 0 {
             total = total.checked_add(1)?;
         }
@@ -993,7 +1208,7 @@ fn quoted(out: &mut Vec<u8>, s: &str) {
 }
 
 fn parse_u64(bytes: &[u8]) -> Option<u64> {
-    std::str::from_utf8(bytes).ok()?.parse::<u64>().ok()
+    parse_u64_ascii(bytes)
 }
 
 fn parse_byte_vec(bytes: &[u8], range: Range<usize>) -> Option<Vec<u8>> {
@@ -1005,19 +1220,18 @@ fn parse_byte_vec(bytes: &[u8], range: Range<usize>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn parse_request(bytes: &[u8]) -> Result<Request, String> {
+fn parse_request(bytes: &[u8]) -> Result<Request, &'static str> {
     let trimmed = bytes.trim_ascii();
-    let fs =
-        fields(trimmed, 0..trimmed.len()).ok_or_else(|| "invalid resume request".to_owned())?;
+    let fs = fields(trimmed, 0..trimmed.len()).ok_or("invalid resume request")?;
     let prompt = field(&fs, "prompt")
         .and_then(|r| text(trimmed, r))
-        .ok_or_else(|| "missing prompt".to_owned())?;
+        .ok_or("missing prompt")?;
     let request_id = field(&fs, "request_id")
         .and_then(|r| text(trimmed, r))
-        .ok_or_else(|| "missing request_id".to_owned())?;
+        .ok_or("missing request_id")?;
     let session_id = field(&fs, "session_id")
         .and_then(|r| text(trimmed, r))
-        .ok_or_else(|| "missing session_id".to_owned())?;
+        .ok_or("missing session_id")?;
     Ok(Request {
         prompt,
         request_id,
@@ -1037,7 +1251,15 @@ fn parse_snap_head(bytes: &[u8]) -> Option<SnapHead> {
     let template = match field(&fs, "template") {
         None => None,
         Some(r) if &bytes[r.clone()] == b"null" => None,
-        Some(r) => Some(parse_byte_vec(bytes, r)?.try_into().ok()?),
+        Some(r) => {
+            let v = parse_byte_vec(bytes, r)?;
+            if v.len() != HASH_BYTES {
+                return None;
+            }
+            let mut h = [0u8; HASH_BYTES];
+            h.copy_from_slice(&v);
+            Some(h)
+        }
     };
     let route = match field(&fs, "route") {
         None => None,
@@ -1090,7 +1312,6 @@ fn total_tokens_reminder_model(model: &str) -> bool {
 }
 
 struct Template<'a> {
-    agent: bool,
     context_management: bool,
     effort_updates: bool,
     head: &'a [u8],
@@ -1234,7 +1455,6 @@ fn parse_template(body: &[u8]) -> Option<Template<'_>> {
         }
     };
     Some(Template {
-        agent: !tool_names.is_empty() || thinking.is_some(),
         context_management: present(body, &request, "context_management"),
         effort_updates,
         head,
@@ -1262,14 +1482,219 @@ fn parse_template(body: &[u8]) -> Option<Template<'_>> {
     })
 }
 
-enum Outcome {
-    Declined(&'static str),
-    Rendered { body: String, headers: String },
+fn sha256_hex(parts: &[&[u8]]) -> [u8; 64] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 16];
+        let mut i = 0;
+        while i < 16 {
+            let off = i * 4;
+            w[i] = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+            i += 1;
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for index in 0..64 {
+            let word = if index < 16 {
+                w[index]
+            } else {
+                let early = w[(index + 1) & 15];
+                let late = w[(index + 14) & 15];
+                let s0 = early.rotate_right(7) ^ early.rotate_right(18) ^ (early >> 3);
+                let s1 = late.rotate_right(17) ^ late.rotate_right(19) ^ (late >> 10);
+                let slot = index & 15;
+                w[slot] = w[slot]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[(index + 9) & 15])
+                    .wrapping_add(s1);
+                w[slot]
+            };
+            let t1 = h
+                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(K[index])
+                .wrapping_add(word);
+            let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
+                .wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        let delta = [a, b, c, d, e, f, g, h];
+        for i in 0..8 {
+            state[i] = state[i].wrapping_add(delta[i]);
+        }
+    }
+
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut block = [0u8; 64];
+    let mut filled = 0usize;
+    let mut total_bytes = 0u64;
+    for &part in parts {
+        total_bytes += part.len() as u64;
+        for &byte in part {
+            block[filled] = byte;
+            filled += 1;
+            if filled == 64 {
+                compress(&mut state, &block);
+                filled = 0;
+            }
+        }
+    }
+    block[filled] = 0x80;
+    filled += 1;
+    if filled > 56 {
+        for b in &mut block[filled..] {
+            *b = 0;
+        }
+        compress(&mut state, &block);
+        filled = 0;
+    }
+    for b in &mut block[filled..56] {
+        *b = 0;
+    }
+    let bits = (total_bytes * 8).to_be_bytes();
+    block[56..64].copy_from_slice(&bits);
+    compress(&mut state, &block);
+
+    let mut out = [0u8; 64];
+    for (i, word) in state.iter().enumerate() {
+        for (j, byte) in word.to_be_bytes().iter().enumerate() {
+            let at = (i * 4 + j) * 2;
+            out[at] = HEX[usize::from(byte >> 4)];
+            out[at + 1] = HEX[usize::from(byte & 0xf)];
+        }
+    }
+    out
 }
 
-fn render(request: Request) -> Result<Outcome, String> {
+fn format_api_user_id(install_id: Option<&str>, account_uuid: Option<&str>, session: &str) -> Vec<u8> {
+    let install = install_id.unwrap_or(session);
+    let device_hex = match account_uuid {
+        Some(account) => sha256_hex(&[
+            b"omp-claude-device-id-v2\0",
+            install.as_bytes(),
+            b"\0",
+            account.as_bytes(),
+        ]),
+        None => sha256_hex(&[b"omp-claude-device-id-v1:", install.as_bytes()]),
+    };
+    let account = account_uuid.unwrap_or("");
+    let mut out = Vec::with_capacity(128 + account.len() + session.len());
+    out.extend_from_slice(br#"{"device_id":""#);
+    out.extend_from_slice(&device_hex);
+    out.extend_from_slice(br#"","account_uuid":"#);
+    quoted(&mut out, account);
+    out.extend_from_slice(br#","session_id":"#);
+    quoted(&mut out, session);
+    out.push(b'}');
+    out
+}
+
+struct HeaderFlags {
+    compaction: bool,
+    context_management: bool,
+    effort_updates: bool,
+    mid_conversation_system: bool,
+    structured_outputs: bool,
+    thinking: bool,
+    thinking_binding: bool,
+    thinking_updates: bool,
+}
+
+fn render_headers(flags: HeaderFlags, session_id: &str) -> Result<Vec<u8>, &'static str> {
+    if session_id
+        .bytes()
+        .any(|b| b != b'\t' && !(0x20..=0x7e).contains(&b))
+    {
+        return Err("invalid Claude Code session header");
+    }
+    let mut betas = [""; 10];
+    let mut count = 0usize;
+    if flags.thinking {
+        betas[count] = "interleaved-thinking-2025-05-14";
+        count += 1;
+        betas[count] = "thinking-token-count-2026-05-13";
+        count += 1;
+        betas[count] = "effort-2025-11-24";
+        count += 1;
+    }
+    if flags.context_management {
+        betas[count] = "context-management-2025-06-27";
+        count += 1;
+    }
+    if flags.thinking_updates {
+        betas[count] = "thinking-display-updates-2026-08-18";
+        count += 1;
+    }
+    if flags.thinking_binding {
+        betas[count] = "thinking-binding-controls-2026-08-01";
+        count += 1;
+    }
+    if flags.effort_updates {
+        betas[count] = "per-turn-control-2026-07-01";
+        count += 1;
+    }
+    if flags.compaction {
+        betas[count] = "compact-2026-09-04";
+        count += 1;
+    }
+    if flags.mid_conversation_system {
+        betas[count] = "mid-conversation-system-2026-04-07";
+        count += 1;
+    }
+    if flags.structured_outputs {
+        betas[count] = "structured-outputs-2025-12-15";
+        count += 1;
+    }
+    let mut hdr = Vec::with_capacity(256 + session_id.len());
+    hdr.push(b'[');
+    if count > 0 {
+        hdr.extend_from_slice(br#"["anthropic-beta",""#);
+        for (i, beta) in betas[..count].iter().enumerate() {
+            if i > 0 {
+                hdr.push(b',');
+            }
+            hdr.extend_from_slice(beta.as_bytes());
+        }
+        hdr.extend_from_slice(br#""],"#);
+    }
+    hdr.extend_from_slice(br#"["x-claude-code-session-id","#);
+    quoted(&mut hdr, session_id);
+    hdr.extend_from_slice(
+        br#"],["anthropic-version","2023-06-01"],["content-type","application/json"]]"#,
+    );
+    Ok(hdr)
+}
+
+enum Outcome {
+    Declined(&'static str),
+    Rendered { body: Vec<u8>, headers: Vec<u8> },
+}
+
+fn render(request: Request) -> Result<Outcome, &'static str> {
     let session = Session::new(request.session_id.clone());
-    let mut assembler = Assembler::new(session.key());
+    let mut assembler = WholeAssembler::new(session.key());
     let Some((tip_root, tip_last, tip_check)) = snapshot_rows_and_tip(&session, &mut assembler)?
     else {
         return Ok(Outcome::Declined(SHAPE));
@@ -1277,7 +1702,7 @@ fn render(request: Request) -> Result<Outcome, String> {
     let Some(assembled) = assembler.finish() else {
         return Ok(Outcome::Declined(SHAPE));
     };
-    if !assembled.pages.is_empty() || !sections::sectioned(&assembled.body) {
+    if !sections::sectioned(&assembled.body) {
         return Ok(Outcome::Declined(SHAPE));
     }
     let Ok(opened) = Sections::open(session.key(), &assembled.body, false) else {
@@ -1331,8 +1756,9 @@ fn render(request: Request) -> Result<Outcome, String> {
     if state_bytes.len() < 8 {
         return Ok(Outcome::Declined(SHAPE));
     }
-    let skel_len =
-        usize::try_from(u64::from_le_bytes(word(&state_bytes, 0))).map_err(|_| SHAPE.to_owned())?;
+    let Ok(skel_len) = usize::try_from(u64::from_le_bytes(word(&state_bytes, 0))) else {
+        return Err(SHAPE);
+    };
     let Some(skel_end) = 8usize.checked_add(skel_len) else {
         return Ok(Outcome::Declined(SHAPE));
     };
@@ -1381,14 +1807,12 @@ fn render(request: Request) -> Result<Outcome, String> {
         .and_then(|bytes| std::str::from_utf8(bytes).ok());
     let total_tokens =
         template.total_tokens_reminder && route.is_none_or(total_tokens_reminder_model);
-    let identity = SubscriptionIdentity {
-        install_id: template.install,
-        account_uuid: template.account,
-        ..SubscriptionIdentity::default()
-    };
-    let user_id = identity
-        .api_user_id(&template.profile_session)
-        .map_err(|error| error.to_string())?;
+    let user_id_bytes = format_api_user_id(
+        template.install.as_deref(),
+        template.account.as_deref(),
+        &template.profile_session,
+    );
+    let user_id = std::str::from_utf8(&user_id_bytes).map_err(|_| "invalid utf-8")?;
     let size = template.head.len()
         + template.system.map_or(0, <[u8]>::len)
         + template.tools.as_ref().map_or(0, Vec::len)
@@ -1424,13 +1848,13 @@ fn render(request: Request) -> Result<Outcome, String> {
         out.push(b',');
     }
     out.extend_from_slice(b"\"metadata\":{\"user_id\":");
-    quoted(&mut out, &user_id);
+    quoted(&mut out, user_id);
     out.extend_from_slice(b"},\"stream\":true}");
-    let body = String::from_utf8(out).map_err(|error| error.to_string())?;
-    let wire = PreparedWire::spliced(
-        String::new(),
-        SplicedWire {
-            agent: template.agent,
+    if std::str::from_utf8(&out).is_err() {
+        return Err("invalid utf-8");
+    }
+    let headers = render_headers(
+        HeaderFlags {
             compaction: first_message_compacted(&rendered),
             context_management: template.context_management,
             effort_updates: template.effort_updates,
@@ -1440,54 +1864,41 @@ fn render(request: Request) -> Result<Outcome, String> {
             thinking_binding: template.thinking_binding,
             thinking_updates: template.thinking_updates,
         },
-    );
-    let mut headers = messages_headers(HeaderMap::new(), &wire, None, &request.session_id, false)
-        .map_err(|error| error.to_string())?;
-    headers
-        .entry("anthropic-version")
-        .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
-    headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let mut hdr = Vec::with_capacity(256);
-    hdr.push(b'[');
-    for (idx, (name, value)) in headers.iter().enumerate() {
-        if idx > 0 {
-            hdr.push(b',');
-        }
-        let val = value.to_str().map_err(|e| e.to_string())?;
-        hdr.push(b'[');
-        quoted(&mut hdr, name.as_str());
-        hdr.push(b',');
-        quoted(&mut hdr, val);
-        hdr.push(b']');
-    }
-    hdr.push(b']');
-    let headers_json = String::from_utf8(hdr).map_err(|error| error.to_string())?;
-    Ok(Outcome::Rendered {
-        body,
-        headers: headers_json,
-    })
+        &request.session_id,
+    )?;
+    Ok(Outcome::Rendered { body: out, headers })
 }
 
 thread_local! {
-    static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static OUTPUT_LEN: Cell<usize> = const { Cell::new(0) };
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn allocate(length: usize) -> *mut u8 {
+    #[cfg(all(target_family = "wasm", feature = "resume-only", not(feature = "agents")))]
+    bump::reset_if_needed();
     Box::into_raw(vec![0u8; length].into_boxed_slice()) as *mut u8
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn resume(pointer: *mut u8, length: usize) -> usize {
-    let bytes = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, length)) };
-    let outcome = parse_request(&bytes).and_then(render);
+    #[cfg(all(target_family = "wasm", feature = "resume-only", not(feature = "agents")))]
+    if length == 0 {
+        bump::reset_if_needed();
+    }
+    let bytes = if length == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(pointer, length) }
+    };
+    let outcome = parse_request(bytes).and_then(render);
     let mut out = Vec::new();
     match outcome {
         Ok(Outcome::Rendered { body, headers }) => {
             out.reserve(1 + 4 + headers.len() + body.len());
             out.push(RENDERED);
-            put(&mut out, headers.as_bytes());
-            out.extend_from_slice(body.as_bytes());
+            put(&mut out, &headers);
+            out.extend_from_slice(&body);
             drop(body);
         }
         Ok(Outcome::Declined(reason)) => {
@@ -1499,11 +1910,16 @@ pub unsafe extern "C" fn resume(pointer: *mut u8, length: usize) -> usize {
             out.extend_from_slice(error.as_bytes());
         }
     }
-    OUTPUT.with_borrow_mut(|output| *output = out);
-    OUTPUT.with_borrow(|output| output.as_ptr() as usize)
+    let ptr = out.as_ptr() as usize;
+    let len = out.len();
+    std::mem::forget(out);
+    OUTPUT_LEN.set(len);
+    #[cfg(all(target_family = "wasm", feature = "resume-only", not(feature = "agents")))]
+    bump::mark_reset();
+    ptr
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn output_length() -> usize {
-    OUTPUT.with_borrow(Vec::len)
+    OUTPUT_LEN.get()
 }

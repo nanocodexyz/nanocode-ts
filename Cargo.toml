@@ -17,10 +17,10 @@ bench = false
 
 [features]
 default = ["full"]
-board = ["dep:nanocode-board"]
+board = ["dep:nanocode-board", "dep:nanocode-turnlog"]
 code-mode = ["dep:nanocode-code-mode"]
-agents = ["dep:blake3", "dep:nanocode", "dep:nanocode-http", "dep:nanocode-sync", "dep:nanocode-tool-host"]
-resume-only = ["dep:memchr", "dep:nanocode-backend-claude-client", "dep:nanocode-gatelog", "dep:nanocode-http", "dep:nanocode-zstd"]
+agents = ["dep:nanocode", "dep:nanocode-http", "dep:nanocode-sync", "dep:nanocode-tool-host", "dep:nanocode-turnlog"]
+resume-only = ["dep:memchr", "dep:nanocode-gatelog", "dep:nanocode-zstd"]
 full = ["agents", "board", "code-mode", "nanocode/local-cells", "nanocode/subagents"]
 heap-count = ["agents"]
 
@@ -35,7 +35,7 @@ nanocode-partitions = { path = "../nanocodex/crates/core/partitions" }
 nanocode-platform = { path = "../nanocodex/crates/core/platform" }
 nanocode-sync = { path = "../nanocodex/crates/core/sync", optional = true }
 nanocode-http = { path = "../nanocodex/crates/core/http", optional = true }
-nanocode-turnlog = { path = "../nanocodex/crates/core/turnlog" }
+nanocode-turnlog = { path = "../nanocodex/crates/core/turnlog", optional = true }
 nanocode-tool-host = { path = "../nanocodex/crates/runtime/tool-host", optional = true }
 memchr = { version = "2", optional = true }
 nanocode-backend-claude-client = { path = "../nanocodex/crates/backends/claude/client", optional = true }
@@ -77,7 +77,7 @@ opt-level = 3
 opt-level = "z"
 
 [profile.resume.package.nanocode-zstd]
-opt-level = 3
+opt-level = "z"
 
 [profile.gates]
 inherits = "wasm"
@@ -88,11 +88,17 @@ opt-level = 3
 [profile.gates.package.memchr]
 opt-level = 3
 
+[profile.gates.package.nanocode-digest]
+opt-level = 3
+
 [profile.gates.package.nanocode-gatelog]
 opt-level = 3
 
 [profile.gates.package.nanocode-gates]
 opt-level = "s"
+
+[profile.gates.package.nanocode-sys]
+opt-level = 3
 
 [profile.gates.package.nanocode-zstd]
 opt-level = 3
@@ -120,6 +126,9 @@ opt-level = 3
 
 [profile.wasm.package.nanocode-gates]
 opt-level = "s"
+
+[profile.wasm.package.nanocode-sys]
+opt-level = 3
 
 [profile.wasm.package.nanocode-zstd]
 opt-level = 3

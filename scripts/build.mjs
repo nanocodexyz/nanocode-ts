@@ -16,7 +16,8 @@ const sysroot = spawnSync("rustc", ["--print", "sysroot"], { encoding: "utf8" })
 const remap = [[resolve("."), "/nanocode-ts"], [resolve("../nanocodex"), "/nanocodex"], [process.env.CARGO_HOME || join(homedir(), ".cargo"), "/cargo"], [sysroot, "/rust"]]
   .filter(([from]) => from)
   .map(([from, to]) => "--remap-path-prefix=" + from + "=" + to);
-const rustflags = (...flags) => [process.env.RUSTFLAGS, ...remap, "-C target-feature=+simd128", "-C link-arg=--merge-data-segments", ...flags].filter(Boolean).join(" ");
+const targetFeatures = "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals,+multivalue,+reference-types,+extended-const,+relaxed-simd";
+const rustflags = (...flags) => [process.env.RUSTFLAGS, ...remap, "-C target-feature=" + targetFeatures, "-C link-arg=--merge-data-segments", ...flags].filter(Boolean).join(" ");
 const rust = fields("src/wasm.rs", "struct Configuration {", /^\s+(\w+):/gm);
 const typescript = fields("src/Contracts.ts", "export type AgentConfiguration = {", /^\s+(\w+)\??:/gm);
 for (const field of ["runtime_id", "started_ms", "code_mode"]) typescript.add(field);
@@ -85,7 +86,7 @@ if (!binaryen) {
     if (unpacked.status !== 0) process.exit(unpacked.status ?? 1);
   }
 }
-const wasmFeatures = ["--enable-bulk-memory", "--enable-bulk-memory-opt", "--enable-exception-handling", "--enable-multivalue", "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-reference-types", "--enable-sign-ext", "--enable-simd"];
+const wasmFeatures = ["--enable-bulk-memory", "--enable-bulk-memory-opt", "--enable-exception-handling", "--enable-extended-const", "--enable-multivalue", "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-reference-types", "--enable-relaxed-simd", "--enable-sign-ext", "--enable-simd", "--enable-tail-call"];
 const oneCallerInlineMaxSize = 100;
 const gatesStackBytes = 524288;
 function optimize(input, output, flags = ["-Oz", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory"]) {

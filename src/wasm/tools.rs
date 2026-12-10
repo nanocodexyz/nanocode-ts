@@ -6,10 +6,10 @@ use nanocode::{
     tool_contract::{Tool, ToolContext},
 };
 use nanocode_turnlog::EffectClass;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::bridge::{Reply, request, settle};
+use super::bridge::{Reply, request_with, settle};
 
 #[derive(Deserialize)]
 pub struct HostTool {
@@ -34,19 +34,39 @@ impl FunctionHandler for Bridge {
         context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            let context = json!({
-                "session_id": context.session_id(),
-                "call_id": context.call_id(),
-                "turn_id": context.turn_id(),
-                "model": context.model(),
-                "instruction_revision": context.instruction_revision(),
-                "origin": context.host_context(),
-                "subagent": super::subagent(context.session_id()).await,
-            });
-            match request(
-                json!({"op": "tool_call", "name": name, "input": input, "context": context}),
-            )
-            .await
+            #[derive(Serialize)]
+            struct ToolCallContext<'a> {
+                session_id: &'a str,
+                call_id: &'a str,
+                turn_id: Option<&'a str>,
+                model: &'a str,
+                instruction_revision: Option<u64>,
+                origin: Option<&'a str>,
+                subagent: Option<Value>,
+            }
+            #[derive(Serialize)]
+            struct ToolCall<'a> {
+                op: &'static str,
+                name: &'a str,
+                input: &'a Value,
+                context: ToolCallContext<'a>,
+            }
+            let subagent = super::subagent(context.session_id()).await;
+            let call = ToolCall {
+                op: "tool_call",
+                name,
+                input: &input,
+                context: ToolCallContext {
+                    session_id: context.session_id(),
+                    call_id: context.call_id(),
+                    turn_id: context.turn_id(),
+                    model: context.model(),
+                    instruction_revision: context.instruction_revision(),
+                    origin: context.host_context(),
+                    subagent,
+                },
+            };
+            match request_with(&call).await
             {
                 Reply::Bytes(bytes) => String::from_utf8(bytes)
                     .map(Value::String)

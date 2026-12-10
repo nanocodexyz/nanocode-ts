@@ -14,12 +14,14 @@ use super::remote;
 thread_local! {
     static LIVE: Cell<bool> = const { Cell::new(true) };
     static PUBLISHED: Cell<bool> = const { Cell::new(true) };
+    static FINISHING: Cell<bool> = const { Cell::new(true) };
     static READS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
 pub(crate) struct Saved {
     live: bool,
     published: bool,
+    finishing: bool,
     reads: Option<Vec<String>>,
 }
 
@@ -27,22 +29,26 @@ pub(crate) fn save() -> Saved {
     let saved = Saved {
         live: LIVE.get(),
         published: PUBLISHED.get(),
+        finishing: FINISHING.get(),
         reads: READS.take(),
     };
     LIVE.set(true);
     PUBLISHED.set(true);
+    FINISHING.set(true);
     saved
 }
 
 pub(crate) fn restore(saved: Saved) {
     LIVE.set(saved.live);
     PUBLISHED.set(saved.published);
+    FINISHING.set(saved.finishing);
     READS.set(saved.reads);
 }
 
-pub fn configure(live: bool, published: bool, reads: Option<Vec<String>>) {
+pub fn configure(live: bool, published: bool, finishing: bool, reads: Option<Vec<String>>) {
     LIVE.set(live);
     PUBLISHED.set(published);
+    FINISHING.set(finishing);
     READS.set(reads);
 }
 
@@ -187,9 +193,22 @@ impl InboxHost for WorkerInbox {
     }
 
     fn finishing(&self, request_id: &str) -> HostFuture<'_, Map<String, Value>> {
-        let request = json!({"op": "turn_finished", "request_id": request_id});
+        if !FINISHING.get() {
+            return Box::pin(std::future::ready(Map::new()));
+        }
+        #[derive(Serialize)]
+        struct TurnFinished<'a> {
+            op: &'static str,
+            request_id: &'a str,
+        }
+        let request_id = request_id.to_owned();
         Box::pin(async move {
-            match call_with(&request).await {
+            match call_with(&TurnFinished {
+                op: "turn_finished",
+                request_id: &request_id,
+            })
+            .await
+            {
                 Ok(Value::Object(fields)) => fields,
                 _ => Map::new(),
             }

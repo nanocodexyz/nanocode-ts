@@ -7,11 +7,12 @@ use nanocode_durability_core::{
     BlobKey, BlobStore, Migrated, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlRow,
     SqlSink, SqlStatement, StoreError, StoreFuture,
 };
+#[cfg(any(feature = "board", feature = "full"))]
 use nanocode_turnlog::SqlLog;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::bridge::{call_bytes_with, call_optional_bytes, call_with_body};
+use super::bridge::{call_bytes_with, call_optional_bytes_with, call_with_body_ref};
 
 const NULL_CELL: u32 = u32::MAX;
 
@@ -67,6 +68,7 @@ pub fn value_limit() -> Option<usize> {
     VALUE_LIMIT.get()
 }
 
+#[cfg(any(feature = "board", feature = "full"))]
 pub async fn log_migrated() -> Result<Migrated, StoreError> {
     if let Some(migrated) = MIGRATED.with_borrow(Clone::clone) {
         return Ok(migrated);
@@ -101,8 +103,8 @@ impl<'a> Interned<'a> {
                 .map(|statement| {
                     let next = u32::try_from(sent.len()).unwrap_or(u32::MAX);
                     match sent.entry(statement.sql.as_ptr() as usize) {
-                        std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
+                        std::collections::btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
                             Err(*entry.insert(next))
                         }
                     }
@@ -261,8 +263,28 @@ impl GateWorker {
 
 enum Param<'a> {
     Blob([usize; 2]),
-    Number(String),
+    Number(i64),
     Text(&'a str),
+}
+
+fn format_i64(value: i64, buf: &mut [u8; 20]) -> &str {
+    let neg = value < 0;
+    let mut n = value.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // SAFETY: buf[pos..] contains only ASCII digits and optional leading '-'.
+    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }
 }
 
 impl Serialize for Param<'_> {
@@ -274,7 +296,10 @@ impl Serialize for Param<'_> {
                 map.serialize_entry("b", range)?;
                 map.end()
             }
-            Self::Number(text) => serializer.serialize_str(text),
+            Self::Number(value) => {
+                let mut buf = [0u8; 20];
+                serializer.serialize_str(format_i64(*value, &mut buf))
+            }
             Self::Text(text) => serializer.serialize_str(text),
         }
     }
@@ -313,8 +338,8 @@ fn intern(sql: &'static str) -> Result<u32, u32> {
     SENT.with_borrow_mut(|sent| {
         let next = u32::try_from(sent.len()).unwrap_or(u32::MAX);
         match sent.entry(sql.as_ptr() as usize) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
-            std::collections::hash_map::Entry::Vacant(entry) => Err(*entry.insert(next)),
+            std::collections::btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
+            std::collections::btree_map::Entry::Vacant(entry) => Err(*entry.insert(next)),
         }
     })
 }
@@ -329,7 +354,7 @@ fn bind<'a>(
         for param in &statement.params {
             params.push(match param {
                 SqlParam::Text(text) => Param::Text(text),
-                SqlParam::Int(value) => Param::Number(value.to_string()),
+                SqlParam::Int(value) => Param::Number(*value),
                 SqlParam::Bytes(bytes) => {
                     let at = body.len();
                     body.extend_from_slice(bytes);
@@ -445,7 +470,7 @@ impl Sql for GateWorker {
                     for param in &statement.params {
                         params.push(match param {
                             SqlParam::Text(text) => Param::Text(text),
-                            SqlParam::Int(value) => Param::Number(value.to_string()),
+                            SqlParam::Int(value) => Param::Number(*value),
                             SqlParam::Bytes(bytes) => Param::Blob([0, bytes.len()]),
                             SqlParam::BytesArray(_) => {
                                 return Err(StoreError::Backend(
@@ -491,6 +516,12 @@ fn backend(error: Value) -> StoreError {
     StoreError::Backend(error.to_string())
 }
 
+#[derive(Serialize)]
+struct BlobOp<'a> {
+    op: &'static str,
+    key: &'a str,
+}
+
 impl BlobStore for WorkerBlobs {
     fn put<'a>(
         &'a self,
@@ -498,18 +529,27 @@ impl BlobStore for WorkerBlobs {
         bytes: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            call_with_body(json!({"op": "blob_put", "key": key.as_str()}), bytes)
-                .await
-                .map(drop)
-                .map_err(backend)
+            call_with_body_ref(
+                &BlobOp {
+                    op: "blob_put",
+                    key: key.as_str(),
+                },
+                bytes,
+            )
+            .await
+            .map(drop)
+            .map_err(backend)
         })
     }
 
     fn get<'a>(&'a self, key: &'a BlobKey) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
-            call_optional_bytes(json!({"op": "blob_get", "key": key.as_str()}))
-                .await
-                .map_err(backend)
+            call_optional_bytes_with(&BlobOp {
+                op: "blob_get",
+                key: key.as_str(),
+            })
+            .await
+            .map_err(backend)
         })
     }
 }

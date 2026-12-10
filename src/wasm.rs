@@ -4032,6 +4032,8 @@ struct ConfigureArgs {
     #[serde(default)]
     blob_threshold: Option<usize>,
     #[serde(default)]
+    finishing: Option<bool>,
+    #[serde(default)]
     gate_shard: bool,
     #[serde(default)]
     live: Option<bool>,
@@ -4071,6 +4073,7 @@ fn apply_configure(args: ConfigureArgs) {
     events::configure(
         args.live.unwrap_or(true),
         args.published.unwrap_or(true),
+        args.finishing.unwrap_or(true),
         args.reads,
     );
     MEMORY_BUDGET.set(args.memory_budget.map(nanocode_sync::Budget::bounded));
