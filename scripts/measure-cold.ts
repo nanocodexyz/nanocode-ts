@@ -134,7 +134,10 @@ function database(path) {
         const rows = statements.map(([query, ...values]) => {
           const statement = db.prepare(query)
           statement.setReturnArrays(true)
-          const result = statement.all(...values)
+          const bound = values.map((value) =>
+            value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+          )
+          const result = statement.all(...bound)
           for (const row of result)
             for (const cell of row) bytes += typeof cell === 'string' ? cell.length : 0
           return result

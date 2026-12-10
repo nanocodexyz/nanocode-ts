@@ -214,11 +214,14 @@ function storage(file) {
       statement.setReadBigInts(false)
       const columns = statement.columns().map((column) => column.name)
       statement.setReturnArrays(true)
-      const arrays = columns.length ? statement.all(...bindings) : []
+      const bound = bindings.map((value) =>
+        value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+      )
+      const arrays = columns.length ? statement.all(...bound) : []
       const rows = arrays.map((row) =>
         Object.fromEntries(columns.map((column, index) => [column, row[index]])),
       )
-      const written = columns.length ? 0 : Number(statement.run(...bindings).changes)
+      const written = columns.length ? 0 : Number(statement.run(...bound).changes)
       if (/\b(insert|update|replace|delete)\b/i.test(query)) {
         io.writeStatements++
         io.writeBytes += sum(bindings)
