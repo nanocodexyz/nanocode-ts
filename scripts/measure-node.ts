@@ -181,7 +181,10 @@ function database(path) {
         const rows = statements.map(([query, ...values]) => {
           const statement = db.prepare(query)
           statement.setReturnArrays(true)
-          return statement.all(...values)
+          const bound = values.map((value) =>
+            value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+          )
+          return statement.all(...bound)
         })
         db.exec('COMMIT')
         return rows
