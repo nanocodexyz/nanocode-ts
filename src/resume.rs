@@ -199,6 +199,7 @@ enum Outcome {
     Rendered { body: String, headers: String },
 }
 
+#[allow(dead_code)]
 enum Lean {
     Declined,
     Done(Resumed),
@@ -222,7 +223,7 @@ fn lean(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Lean, Stri
     let names = request.tools.iter().map(|tool| tool.name.clone()).collect();
     let (result, gates) = ready(spliced_resumable(gates, names, &request.request_id, prompt))??;
     if !matches!(result, Resumed::Rendered { .. }) {
-        return Ok(Lean::Declined);
+        return recovered_turn(gates, request, prompt).map(Lean::Done);
     }
     RESUMED.with_borrow_mut(|cached| {
         *cached = Some((gates.into_resumable(), false));
@@ -261,6 +262,7 @@ fn recovered_turn(
 }
 
 #[inline(never)]
+#[allow(dead_code)]
 fn full(request: &Request, policy: Policy, prompt: &Prompt) -> Result<Resumed, String> {
     let store = reader_store()?;
     let names = request.tools.iter().map(|tool| tool.name.clone()).collect();

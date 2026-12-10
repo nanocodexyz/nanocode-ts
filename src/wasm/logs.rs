@@ -9,7 +9,7 @@ use nanocode::{
 };
 #[cfg(feature = "full")]
 use nanocode_code_mode::code_mode::CellJournals;
-use nanocode_code_mode::embedded::HostFuture;
+use super::bridge::HostFuture;
 use nanocode_tool_host::effects::EffectGate;
 use nanocode_turnlog::EffectClass;
 use serde_json::{Map, Value, value::RawValue};

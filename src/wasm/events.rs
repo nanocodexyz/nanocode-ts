@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 
 use nanocode::session_host::{InboxHost, LoggedEvent};
-use nanocode_code_mode::embedded::HostFuture;
+use super::bridge::HostFuture;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_code_mode::remote::CodeModeExecutors;
 use serde::Serialize;

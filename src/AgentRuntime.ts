@@ -441,6 +441,59 @@ function instantiateModule(
   }
 }
 
+async function localResumeEngine(module: WebAssembly.Module): Promise<Contracts.Engine> {
+  type ResumeExports = {
+    memory: WebAssembly.Memory
+    allocate(length: number): number
+    output_length(): number
+    resume(pointer: number, length: number): number
+  }
+  let exports: ResumeExports | undefined
+  let sql: ((statements: Uint8Array) => Uint8Array) | undefined
+  let reply: Uint8Array = new Uint8Array(0)
+  const bytes = (pointer: number, length: number) =>
+    new Uint8Array(exports!.memory.buffer, pointer, length)
+  const resume = {
+    sql: (pointer: number, length: number) => {
+      if (!sql) throw new Error('the resume path reads SQL only while it renders')
+      reply = sql(bytes(pointer, length).slice())
+      return reply.byteLength
+    },
+    sql_read: (pointer: number) => {
+      bytes(pointer, reply.byteLength).set(reply)
+    },
+  }
+  const instance = await instantiateModule(module, { resume })
+  const wasm = instance.exports as unknown as ResumeExports
+  exports = wasm
+  return {
+    close() {
+      exports = undefined
+      sql = undefined
+      reply = new Uint8Array(0)
+    },
+    get memoryBytes() {
+      return wasm.memory.buffer.byteLength
+    },
+    enter() {
+      throw new Error('the resume module only renders speculative resumes')
+    },
+    resume(input, read) {
+      sql = read
+      try {
+        const pointer = wasm.allocate(input.byteLength)
+        new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)
+        const at = wasm.resume(pointer, input.byteLength)
+        const length = wasm.output_length()
+        return new Uint8Array(wasm.memory.buffer, at, length).slice()
+      } finally {
+        sql = undefined
+        reply = new Uint8Array(0)
+      }
+    },
+  }
+}
+
 export async function localEngine(
   module: WebAssembly.Module,
   host: Contracts.EngineHost,
@@ -566,6 +619,88 @@ async function create(
   sql: Contracts.SqlHost,
   options: Contracts.HostOptions,
 ) {
+  const resumeSqlCache = (() => {
+    type TxResult = Awaited<ReturnType<Contracts.SqlHost['transaction']>>
+    type StmtRows = TxResult[number]
+    let entries: Map<string, StmtRows> | undefined
+    const stmtKey = (s: Contracts.Statement) =>
+      s
+        .map((part) => {
+          if (part instanceof ArrayBuffer || ArrayBuffer.isView(part)) {
+            const view =
+              part instanceof ArrayBuffer
+                ? new Uint8Array(part)
+                : new Uint8Array(part.buffer, part.byteOffset, part.byteLength)
+            let hex = 'b:'
+            for (let i = 0; i < view.byteLength; i++)
+              hex += view[i]!.toString(16).padStart(2, '0')
+            return hex
+          }
+          return 's:' + String(part)
+        })
+        .join('')
+    return {
+      enable() {
+        entries = new Map()
+      },
+      clear() {
+        entries = undefined
+      },
+      wrap(inner: Contracts.SqlHost): Contracts.SqlHost {
+        return {
+          dialect: inner.dialect,
+          sole_writer: inner.sole_writer,
+          sync_reads: inner.sync_reads,
+          value_limit: inner.value_limit,
+          transaction(domain, operation, statements, access) {
+            if (access === 'write') {
+              entries = undefined
+              return inner.transaction(domain, operation, statements, access)
+            }
+            if (access !== 'read' || entries === undefined)
+              return inner.transaction(domain, operation, statements, access)
+            const keys = statements.map(stmtKey)
+            const cached: (StmtRows | undefined)[] = keys.map((k) => entries!.get(k))
+            const missIdx: number[] = []
+            const missStmts: Contracts.Statement[] = []
+            for (let i = 0; i < statements.length; i++) {
+              if (cached[i] === undefined) {
+                missIdx.push(i)
+                missStmts.push(statements[i]!)
+              }
+            }
+            if (missStmts.length === 0) return cached as TxResult
+            const res = inner.transaction(domain, operation, missStmts, access)
+            const merge = (got: TxResult) => {
+              for (let j = 0; j < missIdx.length; j++) {
+                const idx = missIdx[j]!
+                const rows = got[j]!
+                cached[idx] = rows
+                entries?.set(keys[idx]!, rows)
+                const sqlText = missStmts[j]![0]
+                if (
+                  entries &&
+                  sqlText.startsWith('SELECT digest, body FROM mws_template WHERE ')
+                ) {
+                  for (const row of rows) {
+                    if (row.length === 2 && row[0] !== null) {
+                      entries.set(
+                        stmtKey(['SELECT body FROM mws_template WHERE digest = ?1', row[0]]),
+                        [[row[1]!]],
+                      )
+                    }
+                  }
+                }
+              }
+              return cached as TxResult
+            }
+            return res instanceof Promise ? res.then(merge) : merge(res)
+          },
+        }
+      },
+    }
+  })()
+
   const state: {
     runtimeId: string
     startedAt: number
@@ -579,6 +714,7 @@ async function create(
     modelCursor: number
     modelCount: number
     engine: Contracts.Engine
+    resumeEngine: Contracts.Engine | undefined
     encoder: TextEncoder
     decoder: TextDecoder
     inflight: Map<number, () => void>
@@ -650,6 +786,7 @@ async function create(
     modelCursor: 0,
     modelCount: 0,
     engine: undefined as unknown as Contracts.Engine,
+    resumeEngine: undefined as Contracts.Engine | undefined,
     encoder: new TextEncoder(),
     decoder: new TextDecoder(),
     inflight: new Map<number, () => void>(),
@@ -731,7 +868,10 @@ async function create(
     recycleFloor: 0,
     opNames: new Map<string, { queue: string; host: string }>(),
   }
-  state.sql = sql
+  state.sql =
+    options.resume && options.resume_module && !options.engine && soleWriter(sql)
+      ? resumeSqlCache.wrap(sql)
+      : sql
   state.options = options
   const hostOptions =
     options.log_retained_turns === undefined
@@ -2012,7 +2152,7 @@ async function create(
     },
 
     async command(op: string, fields: object): Promise<unknown> {
-      if (state.cold) await internal.warm()
+      if (state.cold || !state.engine) await internal.warm()
       return internal.send(op, fields)
     },
 
@@ -2027,7 +2167,7 @@ async function create(
     ): Promise<void> {
       cold.used = true
       const dispatch = state.options.dispatch
-      const engine = state.engine
+      const engine = state.resumeEngine ?? state.engine
       const resend = hostOptions.log_retained_turns
       if (!dispatch || !engine.resume || resend === undefined || input.images?.length) return
       if (input.instruction_revision !== undefined) return
@@ -2146,6 +2286,7 @@ async function create(
         state.stopped ||
         !state.opened ||
         state.lastInit === undefined ||
+        !state.engine ||
         state.engine.memoryBytes <= limit ||
         state.sockets.size > 0 ||
         state.commands.size > 0 ||
@@ -2215,9 +2356,13 @@ async function create(
       state.warming ??= (async () => {
         const cold = state.cold
         try {
+          if (!state.engine) await internal.instantiate()
           await internal.send('configure', configureFields(sql, hostOptions, state.reads))
           if (cold) await internal.init(cold.config)
           state.cold = undefined
+          state.resumeEngine?.close?.()
+          state.resumeEngine = undefined
+          resumeSqlCache.clear()
         } catch (error) {
           state.speculative?.controller.abort()
           state.speculative = undefined
@@ -2270,6 +2415,9 @@ async function create(
       if (state.stopped) return
       state.stopped = true
       state.engine?.close?.()
+      state.resumeEngine?.close?.()
+      state.resumeEngine = undefined
+      resumeSqlCache.clear()
       state.speculative?.controller.abort()
       state.speculative = undefined
       const cancellations = [...state.inflight.values()]
@@ -2556,6 +2704,7 @@ async function create(
         return
       }
       if (state.warming === undefined) {
+        if (!state.engine) await internal.instantiate()
         state.warming = Promise.resolve()
         await internal.init(init, configureFields(sql, hostOptions, state.reads))
         return
@@ -2574,7 +2723,7 @@ async function create(
     get metrics(): Readonly<Metrics> {
       return {
         ...state.counters,
-        wasm_memory_bytes: state.engine?.memoryBytes ?? 0,
+        wasm_memory_bytes: state.engine?.memoryBytes ?? state.resumeEngine?.memoryBytes ?? 0,
         timing: {
           runtime_id: state.runtimeId,
           started_at: state.startedAt,
@@ -2599,7 +2748,7 @@ async function create(
     },
 
     get memoryBytes(): number {
-      return state.engine?.memoryBytes ?? 0
+      return state.engine?.memoryBytes ?? state.resumeEngine?.memoryBytes ?? 0
     },
 
     get connected(): boolean {
@@ -3049,8 +3198,15 @@ async function create(
   if (shards !== undefined && (!Number.isSafeInteger(shards) || shards <= 0))
     throw new Error('gate_shard.shards must be a positive integer')
 
-  await internal.instantiate()
-  if (!options.resume && !soleWriter(sql)) await internal.warm()
+  if (options.resume && options.resume_module && !options.engine && soleWriter(sql)) {
+    resumeSqlCache.enable()
+    const started = performance.now()
+    state.resumeEngine = await localResumeEngine(options.resume_module)
+    state.timings.record('wasm.resume_instantiate', performance.now() - started)
+  } else {
+    await internal.instantiate()
+    if (!options.resume && !soleWriter(sql)) await internal.warm()
+  }
 
   return self
 }

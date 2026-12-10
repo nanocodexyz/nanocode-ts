@@ -644,6 +644,7 @@ export type HostOptions = {
   published?(events: LoggedEvent[], bytes: number[]): void
   reads?: readonly string[] | 'all'
   resume?: boolean
+  resume_module?: WebAssembly.Module
   wake?(): void
 }
 
