@@ -428,6 +428,12 @@ const packagedImage = '../../../python.data'
 
 const imageLoads = new WeakMap<WebAssembly.Module, Promise<string | undefined>>()
 
+const preparedDataLoads = new WeakMap<object, Promise<RustPython.PreparedImage | undefined>>()
+
+const sessionRoots = new WeakMap<FileSystem, object>()
+
+const packagedDataKey = {}
+
 type Data = Uint8Array | ArrayBuffer
 
 async function packagedData(): Promise<Data | undefined> {
@@ -446,14 +452,25 @@ async function packagedData(): Promise<Data | undefined> {
   return fs.promises.readFile(url)
 }
 
-// Loads python.data once per module and isolate; a failed load is retried on the next run.
 function startPreparedData(options: PythonOptions): Promise<RustPython.PreparedImage | undefined> {
+  const key = options.data === undefined ? packagedDataKey : (options.data as object)
+  const existing = preparedDataLoads.get(key)
+  if (existing) return existing
   const promise = (async () => {
     const data = await (typeof options.data === 'function'
       ? options.data()
       : (options.data ?? packagedData()))
     return data ? RustPython.prepareImage(data) : undefined
   })()
+  preparedDataLoads.set(key, promise)
+  void promise.then(
+    (prepared) => {
+      if (!prepared && preparedDataLoads.get(key) === promise) preparedDataLoads.delete(key)
+    },
+    () => {
+      if (preparedDataLoads.get(key) === promise) preparedDataLoads.delete(key)
+    },
+  )
   promise.catch(() => {})
   return promise
 }
@@ -764,12 +781,15 @@ async function executeRust(
     stepsPerMs: number | undefined
   },
 ): Promise<number | 'sci'> {
+  const sessionRoot = sessionRoots.get(ctx.fs) ?? ctx.fs
   const fsFileLimit = fsMaxFileBytes(ctx.fs)
   const limit =
     fsFileLimit === undefined ? options.maxBytes : Math.min(options.maxBytes, fsFileLimit)
   const cpuMs = Math.min(ctx.limits.timeoutMs, options.cpuMs ?? ctx.limits.timeoutMs)
   const deadline = Date.now() + ctx.limits.timeoutMs
-  const cache = ctx.fs.sync ? undefined : RustPython.layered(ctx.fs, { limits: ctx.limits })
+  const cache = ctx.fs.sync
+    ? undefined
+    : RustPython.layered(ctx.fs, { limits: ctx.limits, maxFileBytes: limit })
   const journal = Journal.create(embeddedOverlay(ctx.fs.sync ?? cache!.files, options.packages), {
     bytes: ctx.limits.maxMemoryBytes,
   })
@@ -956,6 +976,7 @@ async function executeRust(
             : { maxRetainBytes: options.maxRetainBytes }),
           request: request(),
           retry,
+          session: sessionRoot,
           signal: ctx.signal,
           spawn: suspended,
           stopped,
@@ -972,6 +993,7 @@ async function executeRust(
               ? {}
               : { maxRetainBytes: options.maxRetainBytes }),
             request: request(),
+            session: sessionRoot,
             signal: ctx.signal,
             spawn,
             stopped,
@@ -989,10 +1011,12 @@ async function executeRust(
   const hosted = async (at: number, child: RustPython.Child, key: string) => {
     const started = journal.mark()
     const script = shellScript(child.argv) ?? words(child.argv)
+    const view = Journal.view(files, { retry })
+    sessionRoots.set(view, sessionRoot)
     const exited = await host!.run({
       cwd: child.cwd,
       env: child.env,
-      fs: Journal.view(files, { retry }),
+      fs: view,
       script: child.merged ? '{ ' + script + '\n} 2>&1' : script,
       signal: ctx.signal,
       stdin: child.stdin,
@@ -1048,7 +1072,14 @@ async function executeRust(
       const ran = spawn(child)
       return cache?.missed() ? resumed(child, at, mark) : onward(child, at, ran)
     })
-  await cache?.probe([ctx.cwd, sitePackages])
+  await cache?.probe([
+    ctx.cwd,
+    '/usr',
+    '/usr/local',
+    '/usr/local/lib',
+    '/usr/local/lib/python3.14',
+    sitePackages,
+  ])
   const siteCustomizePath = sitePackages + '/sitecustomize.py'
   const cachedSite = cache?.hasFile(siteCustomizePath)
   const hasSitecustomize = ctx.fs.sync
@@ -1270,11 +1301,10 @@ async function gather(
     if (stat.kind === 'directory') {
       if (path !== '/') dirs.add(path)
       const names = await ctx.fs.list(path).catch(() => [] as string[])
-      for (const name of names.sort()) {
-        if (skipped.has(name)) continue
-        if (path === '/' && skippedRoot.has(name)) continue
-        await visit(join(path, name))
-      }
+      const children = names
+        .sort()
+        .filter((name) => !skipped.has(name) && !(path === '/' && skippedRoot.has(name)))
+      await Promise.all(children.map((name) => visit(join(path, name))))
       return
     }
     if (stat.kind !== 'file') return
@@ -1296,8 +1326,10 @@ async function gather(
       const stat = await ctx.fs.stat(path).catch(() => null)
       if (!stat) continue
       await visit(path)
-      if (stat.kind === 'file' && path.endsWith('.py'))
-        sources.push((await readText(ctx.fs, path)) ?? '')
+      if (stat.kind === 'file' && path.endsWith('.py')) {
+        const cached = files.get(path)
+        sources.push(cached ? decode(cached) : ((await readText(ctx.fs, path)) ?? ''))
+      }
     }
   for (const source of sources)
     for (const match of source.matchAll(/["'](\/[^"'\n*?]+)["']/g))
@@ -1385,14 +1417,35 @@ async function write(fs: FileSystem, result: Written): Promise<void> {
     await erase(fs, path).catch((error) => {
       if (!(error instanceof FsError)) throw error
     })
-  for (const dir of result.dirs ?? []) {
-    await mkdirs(fs, dir)
+  const allDirs = new Set<string>()
+  const addDirTree = (dir: string) => {
+    let cur = dir
+    while (cur && cur !== '/' && !allDirs.has(cur)) {
+      allDirs.add(cur)
+      cur = parentOf(cur)
+    }
   }
-  for (const [path, data] of result.files) {
-    await breathe()
-    await mkdirs(fs, parentOf(path))
-    if ((await fs.lstat?.(path))?.kind === 'symlink') await fs.remove(path)
-    await fs.write(path, data)
+  for (const dir of result.dirs ?? []) addDirTree(dir)
+  for (const [path] of result.files) addDirTree(parentOf(path))
+  if (fs.writeMany && (result.files.length > 1 || allDirs.size > 1)) {
+    const now = Date.now()
+    const newFiles = result.files.map(([path, data]) => ({
+      data,
+      mode: (result.modes?.[path] ?? 0o644) & 0o777,
+      mtime: now,
+      path,
+    }))
+    await fs.writeMany([...allDirs].sort(), newFiles)
+  } else {
+    for (const dir of result.dirs ?? []) {
+      await mkdirs(fs, dir)
+    }
+    for (const [path, data] of result.files) {
+      await breathe()
+      await mkdirs(fs, parentOf(path))
+      if ((await fs.lstat?.(path))?.kind === 'symlink') await fs.remove(path)
+      await fs.write(path, data)
+    }
   }
   for (const [path, target] of result.links ?? []) {
     await mkdirs(fs, parentOf(path))

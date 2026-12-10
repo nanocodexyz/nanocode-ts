@@ -13,12 +13,15 @@ type Exports = {
 
 type Instance = {
   call: (() => Promise<unknown>) | undefined
+  data: Uint8Array
   exports: Exports
   files: SyncFileSystem | undefined
-  initial: number
   held: number
+  initial: number
+  lastYield: number
   panic: string | undefined
   retry: (() => Promise<boolean>) | undefined
+  session: object | undefined
   spare: boolean
   spawn: Spawn | Suspended | undefined
   stopped: () => boolean
@@ -118,21 +121,32 @@ const errno: Record<string, number> = {
 
 const instances = new WeakMap<WebAssembly.Module, Instance>()
 
-// python.wasm's warmed memory ships beside it as python.data rather than as data segments, so that hosts
-// with a cap on code size (Cloudflare Workers) can fetch it as a static asset. python.data also carries
-// the read-only data blob: each frozen module's compressed code and each compressed site data file, which
-// the interpreter reads entry by entry through the host_data import when it imports a module or opens a
-// file, so the blob stays here, compressed, once per isolate and outside every instance's memory. The
-// module's custom section names the python.data it needs: its SHA-256 and layout (scripts/python.mjs).
-// A module baked without an image keeps the blob in its own data custom section instead.
-export type Image = {
-  base: number
-  bytes: Uint8Array
-  data: Uint8Array
-  length: number
-  memory?: Uint8Array | undefined
-  memoryTimer?: ReturnType<typeof setTimeout> | undefined
+const trackedModules = new Set<WeakRef<WebAssembly.Module>>()
+
+const moduleRefs = new WeakMap<WebAssembly.Module, WeakRef<WebAssembly.Module>>()
+
+function trackModule(module: WebAssembly.Module): void {
+  if (moduleRefs.has(module)) return
+  const ref = new WeakRef(module)
+  moduleRefs.set(module, ref)
+  trackedModules.add(ref)
 }
+
+type ImageBase = {
+  readonly base: number
+  readonly bytes: Uint8Array
+  readonly data: Uint8Array
+  readonly length: number
+}
+
+export type Image =
+  | (ImageBase & { readonly kind: 'idle' })
+  | (ImageBase & { readonly kind: 'inflating'; readonly promise: Promise<Uint8Array> })
+  | (ImageBase & {
+      readonly expiresAt: number
+      readonly kind: 'ready'
+      readonly memory: Uint8Array
+    })
 
 export type PreparedImage = {
   readonly base: number
@@ -144,6 +158,10 @@ export type PreparedImage = {
 }
 
 const memoryRetainMs = 15_000
+
+const yieldIntervalMs = 16
+
+const defaultMaxRetainGrowthBytes = 64 * 1024 * 1024
 
 const imageSection = 'nanocode.python.image'
 
@@ -211,15 +229,102 @@ async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer())
 }
 
-function retainMemory(image: Image, memory: Uint8Array): void {
-  image.memory = memory
-  if (image.memoryTimer !== undefined) clearTimeout(image.memoryTimer)
-  const timer = setTimeout(() => {
-    image.memory = undefined
-    image.memoryTimer = undefined
-  }, memoryRetainMs)
-  ;(timer as { unref?: () => void }).unref?.()
-  image.memoryTimer = timer
+function liveImageMemory(module: WebAssembly.Module, image: Image): Uint8Array | undefined {
+  if (image.kind !== 'ready') return undefined
+  if (Date.now() < image.expiresAt) return image.memory
+  images.set(module, {
+    base: image.base,
+    bytes: image.bytes,
+    data: image.data,
+    kind: 'idle',
+    length: image.length,
+  })
+  return undefined
+}
+
+function retainImageMemory(module: WebAssembly.Module, image: Image, memory: Uint8Array): Image {
+  const ready: Image = {
+    base: image.base,
+    bytes: image.bytes,
+    data: image.data,
+    expiresAt: Date.now() + memoryRetainMs,
+    kind: 'ready',
+    length: image.length,
+    memory,
+  }
+  images.set(module, ready)
+  return ready
+}
+
+function releaseImageMemory(module: WebAssembly.Module): void {
+  const current = images.get(module)
+  if (!current || current.kind !== 'ready') return
+  images.set(module, {
+    base: current.base,
+    bytes: current.bytes,
+    data: current.data,
+    kind: 'idle',
+    length: current.length,
+  })
+}
+
+async function inflateImage(module: WebAssembly.Module, image: Image): Promise<Uint8Array> {
+  const cached = liveImageMemory(module, image)
+  if (cached) {
+    retainImageMemory(module, image, cached)
+    return cached
+  }
+  const current = images.get(module) ?? image
+  if (current.kind === 'inflating') return current.promise
+  const promise = gunzip(current.bytes).then(
+    (bytes) => {
+      if (bytes.length !== current.length) throw new Error('its memory image is corrupt')
+      retainImageMemory(module, current, bytes)
+      return bytes
+    },
+    (error: unknown) => {
+      const latest = images.get(module)
+      if (latest?.kind === 'inflating' && latest.promise === promise)
+        images.set(module, {
+          base: current.base,
+          bytes: current.bytes,
+          data: current.data,
+          kind: 'idle',
+          length: current.length,
+        })
+      throw error
+    },
+  )
+  images.set(module, {
+    base: current.base,
+    bytes: current.bytes,
+    data: current.data,
+    kind: 'inflating',
+    length: current.length,
+    promise,
+  })
+  return promise
+}
+
+export function retainedBytes(): number {
+  let total = 0
+  for (const ref of trackedModules) {
+    const module = ref.deref()
+    if (!module) {
+      trackedModules.delete(ref)
+      continue
+    }
+    const image = images.get(module)
+    if (image) {
+      total += image.bytes.byteLength + image.data.byteLength
+      const mem = liveImageMemory(module, image)
+      if (mem) total += mem.byteLength
+    }
+    const idle = instances.get(module)
+    if (idle) total += idle.exports.memory.buffer.byteLength
+    for (const active of busy.get(module) ?? []) total += active.exports.memory.buffer.byteLength
+  }
+  return total
 }
 
 function isPrepared(value: Uint8Array | ArrayBuffer | PreparedImage): value is PreparedImage {
@@ -270,15 +375,19 @@ export async function provide(
     throw new Error('it belongs to another build of python.wasm')
   const memory = await prepared.memory
   if (memory.length !== prepared.length) throw new Error('its memory image is corrupt')
-  const image: Image = {
-    base: prepared.base,
-    bytes: prepared.bytes,
-    data: prepared.blob,
-    length: prepared.length,
-  }
-  retainMemory(image, memory)
+  trackModule(module)
+  const image = retainImageMemory(
+    module,
+    {
+      base: prepared.base,
+      bytes: prepared.bytes,
+      data: prepared.blob,
+      kind: 'idle',
+      length: prepared.length,
+    },
+    memory,
+  )
   const instance = await instantiate(module, { image, memory })
-  images.set(module, image)
   instances.set(module, instance)
 }
 
@@ -298,18 +407,28 @@ async function instantiate(
   module: WebAssembly.Module,
   options: InstantiateOptions = {},
 ): Promise<Instance> {
+  const image = options.image ?? images.get(module)
+  if (!image && descriptor(module))
+    throw new Error('python.wasm runs only with its python.data image')
+  trackModule(module)
+  const dataBlob = image ? image.data : blob(module)
+  const linksBuf = new Uint8Array(16)
+  const linksView = new DataView(linksBuf.buffer)
   const state: Instance = {
     call: undefined,
+    data: dataBlob,
     exports: undefined as unknown as Exports,
     files: undefined,
-    initial: 0,
     held: 0,
+    initial: 0,
+    lastYield: 0,
     panic: undefined,
     retry: undefined,
+    session: undefined,
     spare: false,
     spawn: undefined,
-    tape: undefined,
     stopped: () => false,
+    tape: undefined,
   }
   const view = (ptr: number, len: number) =>
     new Uint8Array(state.exports.memory.buffer, ptr >>> 0, len >>> 0)
@@ -411,10 +530,9 @@ async function instantiate(
     (files, path, _data, follow) => {
       const links = files.links?.(path, follow !== 0n)
       if (!links) return reply(new Uint8Array(0))
-      const out = new DataView(new ArrayBuffer(16))
-      out.setBigUint64(0, BigInt(links[0]), true)
-      out.setBigUint64(8, BigInt(links[1]), true)
-      return reply(new Uint8Array(out.buffer))
+      linksView.setBigUint64(0, BigInt(links[0]), true)
+      linksView.setBigUint64(8, BigInt(links[1]), true)
+      return reply(linksBuf)
     },
   ]
   const imports = {
@@ -507,10 +625,15 @@ async function instantiate(
           return reply(out)
         }
         const exited = spawn({ argv, cwd, env, merged, stdin })
-        return exited instanceof Promise ? exited.then(answer) : answer(exited)
+        return exited instanceof Promise
+          ? exited.then((result) => {
+              state.lastYield = performance.now()
+              return answer(result)
+            })
+          : answer(exited)
       },
       host_data(offset: number, ptr: number, len: number) {
-        const data = blob(module)
+        const data = state.data
         offset >>>= 0
         len >>>= 0
         if (offset + len > data.length) return 1
@@ -519,7 +642,19 @@ async function instantiate(
         )
         return 0
       },
-      host_stopped: () => (state.stopped() ? 1 : 0),
+      host_stopped() {
+        if (state.stopped()) return 1
+        if (!suspends) return 0
+        const now = performance.now()
+        if (now - state.lastYield < yieldIntervalMs) return 0
+        state.lastYield = now
+        return new Promise<number>((resolve) => {
+          setTimeout(() => {
+            state.lastYield = performance.now()
+            resolve(state.stopped() ? 1 : 0)
+          }, 0)
+        })
+      },
       host_time() {
         const tape = state.tape
         if (!tape) return Date.now()
@@ -535,13 +670,11 @@ async function instantiate(
       },
     },
   }
-  const image = options.image ?? images.get(module)
-  if (!image && descriptor(module))
-    throw new Error('python.wasm runs only with its python.data image')
   if (suspends) {
     const python = imports.python as Record<string, unknown>
     python['host_fs'] = new jspi.Suspending!(imports.python.host_fs)
     python['host_spawn'] = new jspi.Suspending!(imports.python.host_spawn)
+    python['host_stopped'] = new jspi.Suspending!(imports.python.host_stopped)
   }
   state.exports = new WebAssembly.Instance(module, imports).exports as unknown as Exports
   if (suspends) state.call = jspi.promising!(state.exports.python_run) as () => Promise<unknown>
@@ -550,14 +683,7 @@ async function instantiate(
   options.running?.add(state)
   try {
     if (image) {
-      let bytes = options.memory ?? image.memory
-      if (bytes) {
-        retainMemory(image, bytes)
-      } else {
-        bytes = await gunzip(image.bytes)
-        if (bytes.length !== image.length) throw new Error('its memory image is corrupt')
-        retainMemory(image, bytes)
-      }
+      const bytes = options.memory ?? (await inflateImage(module, image))
       if (bytes.length !== image.length) throw new Error('its memory image is corrupt')
       new Uint8Array(state.exports.memory.buffer, image.base, bytes.length).set(bytes)
     }
@@ -571,7 +697,7 @@ async function instantiate(
 
 export function layered(
   fs: FileSystem,
-  options: { limits: Limits },
+  options: { limits: Limits; maxFileBytes?: number | undefined },
 ): {
   changes(): Changes
   fetch(): Promise<void>
@@ -620,13 +746,26 @@ export function layered(
     return stats.get(path)?.kind
   }
   const listing = async (dirs: readonly string[]) => {
-    const unique = [...new Set(dirs)]
-    const needStat = unique.filter((dir) => !stats.has(dir))
-    if (needStat.length) {
+    const unique = [...new Set(dirs)].sort((a, b) => a.length - b.length)
+    const levels = new Map<number, string[]>()
+    for (const dir of unique) {
+      const depth = dir === '/' ? 0 : dir.split('/').length - 1
+      let bucket = levels.get(depth)
+      if (!bucket) {
+        bucket = []
+        levels.set(depth, bucket)
+      }
+      bucket.push(dir)
+    }
+    for (const depth of [...levels.keys()].sort((a, b) => a - b)) {
+      const needStat = levels.get(depth)!.filter((dir) => !stats.has(dir) && !absent(dir))
+      if (!needStat.length) continue
       const found = await Promise.all(needStat.map((dir) => fs.stat(dir)))
       for (let i = 0; i < needStat.length; i++) keepStat(needStat[i]!, found[i]!)
     }
-    const needList = unique.filter((dir) => !names.has(dir) && stats.get(dir)?.kind === 'directory')
+    const needList = unique.filter(
+      (dir) => !names.has(dir) && !absent(dir) && stats.get(dir)?.kind === 'directory',
+    )
     if (needList.length) {
       const lists = await Promise.all(needList.map((dir) => fs.list(dir)))
       for (let i = 0; i < needList.length; i++) {
@@ -682,7 +821,10 @@ export function layered(
     if (kind(path) === 'directory') throw new FsError('EISDIR', path)
     parent(path)
     const before = append && kind(path) === 'file' ? read(path) : undefined
-    const joined = before ? new Uint8Array(before.length + data.length) : data
+    const total = (before ? before.length : 0) + data.length
+    if (options.maxFileBytes !== undefined && total > options.maxFileBytes)
+      throw new FsError('EFBIG', path)
+    const joined = before ? new Uint8Array(total) : data
     if (before) {
       joined.set(before)
       joined.set(data, before.length)
@@ -915,46 +1057,49 @@ function within(path: string, dir: string): boolean {
 }
 
 function encodeRequest(request: Request, spawns: boolean): Uint8Array {
-  const parts: Uint8Array[] = []
-  const u32 = (value: number) => {
-    const bytes = new Uint8Array(4)
-    new DataView(bytes.buffer).setUint32(0, value, true)
-    parts.push(bytes)
-  }
-  const u64 = (value: bigint) => {
-    const bytes = new Uint8Array(8)
-    new DataView(bytes.buffer).setBigUint64(0, value, true)
-    parts.push(bytes)
-  }
-  const field = (value: string | Uint8Array) => {
-    const bytes = typeof value === 'string' ? encode(value) : value
-    u32(bytes.length)
-    parts.push(bytes)
-  }
-  u32(request.argv.length)
-  for (const arg of request.argv) field(arg)
-  field(request.cwd)
-  const env = Object.entries(request.env)
-  u32(env.length)
-  for (const [name, value] of env) {
-    field(name)
-    field(value)
-  }
-  field(request.stdin)
-  u64(BigInt(request.output))
-  u64(BigInt(request.file))
-  u64(BigInt(request.steps))
-  u64(BigInt(Math.max(0, Math.ceil(request.timeMs))))
-  u64(BigInt(request.depth))
-  u64(BigInt(request.memory))
-  u32(spawns ? 1 : 0)
-  const joined = new Uint8Array(parts.reduce((total, part) => total + part.length, 0))
+  const encodedArgv = request.argv.map(encode)
+  const encodedCwd = encode(request.cwd)
+  const envEntries = Object.entries(request.env)
+  const encodedEnv: [Uint8Array, Uint8Array][] = envEntries.map(([name, value]) => [
+    encode(name),
+    encode(value),
+  ])
+  let size = 4 + 4 + encodedCwd.length + 4 + 4 + request.stdin.length + 48 + 4
+  for (const arg of encodedArgv) size += 4 + arg.length
+  for (const [name, value] of encodedEnv) size += 8 + name.length + value.length
+  const out = new Uint8Array(size)
+  const view = new DataView(out.buffer)
   let at = 0
-  for (const part of parts) {
-    joined.set(part, at)
-    at += part.length
+  const writeU32 = (value: number) => {
+    view.setUint32(at, value, true)
+    at += 4
   }
-  return joined
+  const writeU64 = (value: bigint) => {
+    view.setBigUint64(at, value, true)
+    at += 8
+  }
+  const writeBytes = (bytes: Uint8Array) => {
+    writeU32(bytes.length)
+    out.set(bytes, at)
+    at += bytes.length
+  }
+  writeU32(encodedArgv.length)
+  for (const arg of encodedArgv) writeBytes(arg)
+  writeBytes(encodedCwd)
+  writeU32(encodedEnv.length)
+  for (const [name, value] of encodedEnv) {
+    writeBytes(name)
+    writeBytes(value)
+  }
+  writeBytes(request.stdin)
+  writeU64(BigInt(request.output))
+  writeU64(BigInt(request.file))
+  writeU64(BigInt(request.steps))
+  writeU64(BigInt(Math.max(0, Math.ceil(request.timeMs))))
+  writeU64(BigInt(request.depth))
+  writeU64(BigInt(request.memory))
+  writeU32(spawns ? 1 : 0)
+  return out
 }
 
 function decodeRan(bytes: Uint8Array): Ran {
@@ -1003,6 +1148,7 @@ type RunOptions = {
   maxConcurrency?: number | undefined
   maxRetainBytes?: number | undefined
   request: Request
+  session?: object | undefined
   signal?: AbortSignal | undefined
   stopped: () => boolean
   tape?: Tape
@@ -1010,6 +1156,7 @@ type RunOptions = {
 
 type Semaphore = {
   active: number
+  sessions: Map<object, number>
   waiters: (() => void)[]
 }
 
@@ -1018,7 +1165,12 @@ const semaphores = new WeakMap<WebAssembly.Module, Semaphore>()
 async function acquire(
   module: WebAssembly.Module,
   maxConcurrency: number | undefined,
-  options: { signal?: AbortSignal | undefined; stopped: () => boolean; timeMs?: number },
+  options: {
+    session?: object | undefined
+    signal?: AbortSignal | undefined
+    stopped: () => boolean
+    timeMs?: number
+  },
 ): Promise<(() => void) | 'cancelled' | undefined> {
   if (maxConcurrency === undefined || maxConcurrency <= 0) return undefined
   const deadline =
@@ -1032,8 +1184,20 @@ async function acquire(
   if (cancelled()) return 'cancelled'
   let state = semaphores.get(module)
   if (!state) {
-    state = { active: 0, waiters: [] }
+    state = { active: 0, sessions: new Map(), waiters: [] }
     semaphores.set(module, state)
+  }
+  const session = options.session
+  if (session !== undefined && (state.sessions.get(session) ?? 0) > 0) {
+    state.sessions.set(session, (state.sessions.get(session) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const nextCount = (state!.sessions.get(session) ?? 1) - 1
+      if (nextCount <= 0) state!.sessions.delete(session)
+      else state!.sessions.set(session, nextCount)
+    }
   }
   while (state.active >= maxConcurrency) {
     if (cancelled()) return 'cancelled'
@@ -1073,11 +1237,17 @@ async function acquire(
     }
   }
   state.active++
+  if (session !== undefined) state.sessions.set(session, (state.sessions.get(session) ?? 0) + 1)
   let released = false
   return () => {
     if (released) return
     released = true
     state.active--
+    if (session !== undefined) {
+      const nextCount = (state.sessions.get(session) ?? 1) - 1
+      if (nextCount <= 0) state.sessions.delete(session)
+      else state.sessions.set(session, nextCount)
+    }
     const next = state.waiters.shift()
     if (next) next()
   }
@@ -1105,18 +1275,56 @@ export function fits(
   return instances.has(module) || used + image <= memory
 }
 
-async function take(module: WebAssembly.Module, fresh: boolean | undefined): Promise<Instance> {
+async function resetSnapshot(module: WebAssembly.Module, instance: Instance): Promise<boolean> {
+  const image = images.get(module)
+  if (!image) return false
+  const bytes = await inflateImage(module, image)
+  const full = new Uint8Array(instance.exports.memory.buffer)
+  full.fill(0, 0, image.base)
+  full.set(bytes, image.base)
+  full.fill(0, image.base + bytes.length)
+  instance.held = instance.exports.python_held?.() ?? 0
+  instance.session = undefined
+  return true
+}
+
+async function take(
+  module: WebAssembly.Module,
+  options: {
+    fresh?: boolean | undefined
+    maxConcurrency?: number | undefined
+    maxRetainBytes?: number | undefined
+    session?: object | undefined
+  },
+): Promise<Instance> {
   const idle = instances.get(module)
-  if (!fresh) instances.delete(module)
+  instances.delete(module)
   const running = busy.get(module) ?? new Set<Instance>()
   busy.set(module, running)
-  const taken = idle && !fresh ? idle : await instantiate(module, { running })
+  let taken: Instance
+  if (!idle || options.fresh) {
+    taken = await instantiate(module, { running })
+  } else if (
+    idle.session === undefined ||
+    options.session === undefined ||
+    idle.session === options.session
+  ) {
+    taken = idle
+  } else {
+    const resetCeiling = options.maxRetainBytes ?? idle.initial * 2
+    const canReset =
+      idle.exports.memory.buffer.byteLength <= resetCeiling && (await resetSnapshot(module, idle))
+    taken = canReset ? idle : await instantiate(module, { running })
+  }
+  taken.session = options.session
   running.add(taken)
+  if (options.maxConcurrency === 1 && running.size === 1) releaseImageMemory(module)
   return taken
 }
 
 function begin(instance: Instance, options: RunOptions & { spawn?: Spawn | Suspended }) {
   instance.files = options.files
+  instance.lastYield = performance.now()
   instance.stopped = options.stopped
   instance.spawn = options.spawn
   instance.tape = options.tape
@@ -1138,9 +1346,11 @@ function keeps(
   const bytes = instance.exports.memory.buffer.byteLength
   if (maxRetainBytes !== undefined && bytes > maxRetainBytes) return false
   const grown = bytes - instance.initial
+  const retainGrowth = Math.min(memory, defaultMaxRetainGrowthBytes)
+  if (grown > retainGrowth) return false
   const held = instance.exports.python_held?.()
-  if (held === undefined) return grown <= memory / 2
-  return held - instance.held <= memory && grown <= memory + memory / 2
+  if (held === undefined) return grown <= retainGrowth / 2
+  return held - instance.held <= memory
 }
 
 function end(
@@ -1150,19 +1360,22 @@ function end(
   request: Request,
   maxRetainBytes?: number | undefined,
 ): Ran {
-  if (
-    !instance.spare &&
-    keeps(instance, request.memory, maxRetainBytes) &&
-    warmer(instance, instances.get(module))
-  )
-    instances.set(module, instance)
-  return decodeRan(
+  const ran = decodeRan(
     new Uint8Array(
       instance.exports.memory.buffer,
       instance.exports.python_output() >>> 0,
       len >>> 0,
     ).slice(),
   )
+  if (
+    !instance.spare &&
+    ran.kind !== 'refused' &&
+    ran.kind !== 'cancelled' &&
+    keeps(instance, request.memory, maxRetainBytes) &&
+    warmer(instance, instances.get(module))
+  )
+    instances.set(module, instance)
+  return ran
 }
 
 function failed(instance: Instance, error: unknown): CommandError {
@@ -1187,6 +1400,7 @@ export async function run(
   options: RunOptions & { spawn?: Spawn },
 ): Promise<Ran> {
   const done = await acquire(module, options.maxConcurrency, {
+    session: options.session,
     signal: options.signal,
     stopped: options.stopped,
     timeMs: options.request.timeMs,
@@ -1195,7 +1409,12 @@ export async function run(
     return { kind: 'cancelled', stderr: new Uint8Array(), stdout: new Uint8Array() }
   let instance: Instance | undefined
   try {
-    instance = await take(module, options.fresh)
+    instance = await take(module, {
+      fresh: options.fresh,
+      maxConcurrency: options.maxConcurrency,
+      maxRetainBytes: options.maxRetainBytes,
+      session: options.session,
+    })
     begin(instance, options)
     return end(
       module,
@@ -1218,6 +1437,7 @@ export async function runAsync(
   options: RunOptions & { retry?: () => Promise<boolean>; spawn?: Suspended },
 ): Promise<Ran> {
   const done = await acquire(module, options.maxConcurrency, {
+    session: options.session,
     signal: options.signal,
     stopped: options.stopped,
     timeMs: options.request.timeMs,
@@ -1226,7 +1446,12 @@ export async function runAsync(
     return { kind: 'cancelled', stderr: new Uint8Array(), stdout: new Uint8Array() }
   let instance: Instance | undefined
   try {
-    instance = await take(module, options.fresh)
+    instance = await take(module, {
+      fresh: options.fresh,
+      maxConcurrency: options.maxConcurrency,
+      maxRetainBytes: options.maxRetainBytes,
+      session: options.session,
+    })
     begin(instance, options)
     instance.retry = options.retry
     const len = (await instance.call!()) as number

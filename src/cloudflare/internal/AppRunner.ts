@@ -1544,12 +1544,24 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         ? {
             cpuMs: workspace?.pythonCpuMs ?? pythonCpuMs,
             data: workspace?.pythonData ? () => workspace.pythonData!(env) : () => assetData(env),
+            maxConcurrency: 1,
+            maxRetainBytes: Math.floor(workspaceMemoryBytes * 0.75),
             module: pythonModule,
             ...sciOption(sci),
             stepsPerMs: pythonStepsPerMs,
             unavailable: workspace?.pythonUnavailable,
           }
         : undefined
+    if (pythonModule) {
+      void import('../../bash/internal/commands/rustpython.ts').then((mod) => {
+        IsolateMemory.registerOverhead('python', mod.retainedBytes)
+      })
+    }
+    if (workspace?.psh) {
+      void import('../../bash/internal/Psh.ts').then((mod) => {
+        IsolateMemory.registerOverhead('psh', mod.retainedBytes)
+      })
+    }
     return Bash.create({
       ...(commands ? { commands } : {}),
       cwd,

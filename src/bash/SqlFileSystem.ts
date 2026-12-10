@@ -42,8 +42,18 @@ const breathOperations = 64
 
 const listedMs = 1000
 
+type SchemaState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'ready' }
+  | { readonly kind: 'running'; readonly promise: Promise<void> }
+
+type LinkState =
+  | { readonly kind: 'loading'; readonly promise: Promise<Map<string, string>> }
+  | { readonly kind: 'ready'; readonly links: Map<string, string> }
+  | { readonly kind: 'unknown' }
+
 const scopeAnchors = new WeakMap<Contracts.SqlHost, Map<string, object>>()
-const schemaReady = new WeakMap<Contracts.SqlHost, Promise<void>>()
+const schemaStates = new WeakMap<Contracts.SqlHost, SchemaState>()
 
 function anchorFor(sql: Contracts.SqlHost, scope: string): object {
   let map = scopeAnchors.get(sql)
@@ -128,13 +138,12 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
   const scope = options.scope ?? ''
   const anchor = anchorFor(sql, scope)
   const maxFileBytes = options.maxFileBytes ?? defaultMaxFileBytes
-  const chunkBytes = Math.min(
-    defaultChunkBytes,
-    Math.max(4096, Math.floor((sql.value_limit ?? defaultChunkBytes) / 2)),
-  )
+  const chunkBytes =
+    sql.value_limit === undefined
+      ? defaultChunkBytes
+      : Math.min(defaultChunkBytes, Math.max(4096, Math.floor(sql.value_limit / 2)))
   let knownEmpty = options.empty === true
-  let ready: Promise<void> | undefined
-  let linked: Promise<boolean> | undefined = knownEmpty ? Promise.resolve(false) : undefined
+  let linkState: LinkState = knownEmpty ? { kind: 'ready', links: new Map() } : { kind: 'unknown' }
   const listed = new Map<string, Meta>()
   let listedAt = 0
   let version = 0
@@ -156,34 +165,42 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
   }
 
+  async function ensureSchema(): Promise<void> {
+    const current = schemaStates.get(sql) ?? { kind: 'idle' as const }
+    if (current.kind === 'ready') return
+    if (current.kind === 'running') {
+      await current.promise
+      return
+    }
+    const promise = Promise.resolve(
+      sql.transaction(
+        'store',
+        'files.schema',
+        [[filesSchema], [parentIndex], [linksIndex], [chunksSchema], [sourcesSchema]],
+        'schema',
+      ),
+    ).then(
+      () => {
+        schemaStates.set(sql, { kind: 'ready' })
+      },
+      (error: unknown) => {
+        const latest = schemaStates.get(sql)
+        if (latest?.kind === 'running' && latest.promise === promise)
+          schemaStates.set(sql, { kind: 'idle' })
+        throw error
+      },
+    )
+    schemaStates.set(sql, { kind: 'running', promise })
+    await promise
+  }
+
   async function run(
     operation: string,
     statements: Contracts.Statement[],
   ): Promise<Contracts.SqlValue[][][]> {
     const read = reads.has(operation)
     if (!read) knownEmpty = false
-    ready ??= (() => {
-      let pending = schemaReady.get(sql)
-      if (!pending) {
-        pending = Promise.resolve(
-          sql.transaction(
-            'store',
-            'files.schema',
-            [[filesSchema], [parentIndex], [linksIndex], [chunksSchema], [sourcesSchema]],
-            'schema',
-          ),
-        )
-          .then(() => undefined)
-          .catch((error: unknown) => {
-            if (schemaReady.get(sql) === pending) schemaReady.delete(sql)
-            ready = undefined
-            throw error
-          })
-        schemaReady.set(sql, pending)
-      }
-      return pending
-    })()
-    await ready
+    await ensureSchema()
     if (!read) {
       version++
       listed.clear()
@@ -280,39 +297,51 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     }
   }
 
+  async function loadLinks(): Promise<Map<string, string>> {
+    if (linkState.kind === 'ready') return linkState.links
+    if (linkState.kind === 'loading') return linkState.promise
+    const promise = run('links', [
+      [`SELECT path, data FROM ${filesTable} WHERE scope = ? AND kind = 'link'`, scope],
+    ]).then(
+      ([rows]) => {
+        const links = new Map<string, string>()
+        for (const row of rows ?? []) links.set(String(row[0]), decode(bytes(row[1] ?? null)))
+        linkState = { kind: 'ready', links }
+        return links
+      },
+      (error: unknown) => {
+        if (linkState.kind === 'loading' && linkState.promise === promise)
+          linkState = { kind: 'unknown' }
+        throw error
+      },
+    )
+    linkState = { kind: 'loading', promise }
+    return promise
+  }
+
   async function real(path: string, follow = true): Promise<string> {
     const normal = normalize(path)
-    linked ??= run('links', [
-      [`SELECT 1 FROM ${filesTable} WHERE scope = ? AND kind = 'link' LIMIT 1`, scope],
-    ])
-      .then(([rows]) => Boolean(rows?.length))
-      .catch((error: unknown) => {
-        linked = undefined
-        throw error
-      })
-    if (!(await linked)) return normal
+    const links = await loadLinks()
+    if (!links.size) return normal
     let parts = normal.split('/').filter(Boolean)
     for (let hops = 0; ; hops++) {
-      const prefixes: string[] = []
-      for (let i = 1; i <= parts.length - (follow ? 0 : 1); i++)
-        prefixes.push('/' + parts.slice(0, i).join('/'))
-      if (!prefixes.length) break
-      const [rows] = await run('resolve', [
-        [
-          `SELECT path, data FROM ${filesTable} WHERE scope = ? AND kind = 'link' AND path IN (${prefixes.map(() => '?').join(', ')})`,
-          scope,
-          ...prefixes,
-        ],
-      ])
-      if (!rows?.length) break
+      const limit = parts.length - (follow ? 0 : 1)
+      let matchIndex = -1
+      let matchTarget: string | undefined
+      let prefix = ''
+      for (let i = 0; i < limit; i++) {
+        prefix += '/' + parts[i]!
+        const target = links.get(prefix)
+        if (target !== undefined) {
+          matchIndex = i
+          matchTarget = target
+          break
+        }
+      }
+      if (matchTarget === undefined) break
       if (hops >= 40) throw new FsError('ELOOP', path)
-      const links = new Map(rows.map((row) => [String(row[0]), decode(bytes(row[1] ?? null))]))
-      const index = prefixes.findIndex((prefix) => links.has(prefix))
-      const target = resolvePath(
-        '/' + parts.slice(0, index).join('/'),
-        links.get(prefixes[index]!)!,
-      )
-      parts = [...target.split('/').filter(Boolean), ...parts.slice(index + 1)]
+      const resolvedTarget = resolvePath('/' + parts.slice(0, matchIndex).join('/'), matchTarget)
+      parts = [...resolvedTarget.split('/').filter(Boolean), ...parts.slice(matchIndex + 1)]
     }
     return '/' + parts.join('/')
   }
@@ -494,15 +523,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     },
 
     async writeMany(dirs: string[], files: NewFile[]): Promise<string[]> {
-      linked ??= run('links', [
-        [`SELECT 1 FROM ${filesTable} WHERE scope = ? AND kind = 'link' LIMIT 1`, scope],
-      ])
-        .then(([rows]) => Boolean(rows?.length))
-        .catch((error: unknown) => {
-          linked = undefined
-          throw error
-        })
-      if (await linked) return writeEach(fs, dirs, files)
+      if ((await loadLinks()).size) return writeEach(fs, dirs, files)
       const refused: string[] = []
       let batch: Contracts.Statement[] = dirs
         .filter((dir) => dir !== '/')
@@ -569,16 +590,37 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
 
     async list(path: string): Promise<string[]> {
       const target = await real(path)
-      await directory(target)
-      if (knownEmpty) return []
+      if (knownEmpty) {
+        if (target !== '/') throw new FsError('ENOENT', path)
+        return []
+      }
       const generation = version
-      const [rows] = await run('list', [
-        [
-          `SELECT path, kind, ${sized}, data IS NULL, mtime, mode FROM ${filesTable} f WHERE scope = ? AND parent = ?`,
-          scope,
-          target,
-        ],
-      ])
+      const listQuery: Contracts.Statement = [
+        `SELECT path, kind, ${sized}, data IS NULL, mtime, mode FROM ${filesTable} f WHERE scope = ? AND parent = ?`,
+        scope,
+        target,
+      ]
+      let rows: Contracts.SqlValue[][] | undefined
+      if (target === '/') {
+        const [children] = await run('list', [listQuery])
+        rows = children
+      } else {
+        const cached = Date.now() - listedAt <= listedMs ? listed.get(target) : undefined
+        if (cached) {
+          if (cached.kind !== 'directory') throw new FsError('ENOTDIR', path)
+          const [children] = await run('list', [listQuery])
+          rows = children
+        } else {
+          const [metaRows, children] = await run('list', [
+            [`SELECT kind FROM ${filesTable} WHERE scope = ? AND path = ?`, scope, target],
+            listQuery,
+          ])
+          const row = metaRows?.[0]
+          if (!row) throw new FsError('ENOENT', path)
+          if (kindOf(row[0] ?? null) !== 'directory') throw new FsError('ENOTDIR', path)
+          rows = children
+        }
+      }
       if (Date.now() - listedAt > listedMs) listed.clear()
       listedAt = Date.now()
       if (generation === version)
@@ -620,6 +662,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         [`DELETE FROM ${filesTable} WHERE scope = ? AND path = ?`, scope, target],
         ...drop(target),
       ])
+      if (row.kind === 'link' && linkState.kind === 'ready') linkState.links.delete(target)
       if (row.kind === 'directory' || InstructionsCache.isInstructionFile(target))
         InstructionsCache.invalidate(anchor, target)
     },
@@ -658,7 +701,8 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       await directory(parentOf(link))
       if (await metaOf(link)) throw new FsError('EEXIST', path)
       await run('symlink', [insert(link, 'link', encode(target), 0o777)])
-      linked = Promise.resolve(true)
+      if (linkState.kind === 'ready') linkState.links.set(link, target)
+      else linkState = { kind: 'unknown' }
     },
 
     async readlink(path: string): Promise<string | null> {
@@ -732,6 +776,8 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
           ...subtree,
         ],
       ])
+      if (node.kind === 'link' || node.kind === 'directory' || existing?.kind === 'link')
+        linkState = { kind: 'unknown' }
       if (
         node.kind === 'directory' ||
         InstructionsCache.isInstructionFile(source) ||

@@ -848,8 +848,10 @@ async function download(ctx: CommandContext, url: string): Promise<Uint8Array> {
   if (!response.ok)
     throw new CommandError('could not download ' + url + ': HTTP ' + response.status, 1)
   const data = new Uint8Array(await response.arrayBuffer())
-  if (data.length <= 16 * 1024 * 1024) {
-    while (downloadBytes + data.length > 64 * 1024 * 1024 && downloads.size) {
+  const maxCacheBytes = Math.min(64 * 1024 * 1024, Math.floor(ctx.limits.maxMemoryBytes / 4))
+  const maxEntryBytes = Math.min(16 * 1024 * 1024, Math.floor(maxCacheBytes / 2))
+  if (maxCacheBytes > 0 && data.length <= maxEntryBytes) {
+    while (downloadBytes + data.length > maxCacheBytes && downloads.size) {
       const [first, bytes] = downloads.entries().next().value!
       downloads.delete(first)
       downloadBytes -= bytes.length
