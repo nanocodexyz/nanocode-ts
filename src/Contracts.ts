@@ -521,6 +521,9 @@ export type EngineHost = {
   reply(id: number, bytes: Uint8Array): void
   panicked(bytes: Uint8Array): void
   rowRead?(key: Uint8Array, length: number): Uint8Array | null
+  sqlSync?(request: Uint8Array, body: Uint8Array): Uint8Array | null
+  wakeSync?(): void
+  httpCloseSync?(bodyId: number): void
 }
 
 export type EngineCall = 'command' | 'complete' | 'complete_bytes'

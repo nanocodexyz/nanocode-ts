@@ -12,7 +12,9 @@ use nanocode_turnlog::SqlLog;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::bridge::{call_bytes_with, call_optional_bytes_with, call_with_body_ref};
+use super::bridge::{
+    call_bytes_with, call_optional_bytes_with, call_with_body_ref, sql_sync_call,
+};
 
 const NULL_CELL: u32 = u32::MAX;
 
@@ -88,6 +90,65 @@ struct Transaction<'a> {
 
 thread_local! {
     static SENT: std::cell::RefCell<std::collections::BTreeMap<usize, u32>> = std::cell::RefCell::default();
+    static SQL_REQ: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(512));
+    static SQL_BODY: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
+    static SQL_REPLY: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
+}
+
+fn domain_byte(op: &'static str) -> u8 {
+    if op == "log" { 0 } else { 1 }
+}
+
+fn access_byte(access: SqlAccess) -> u8 {
+    match access {
+        SqlAccess::Read => 0,
+        SqlAccess::Write => 1,
+        SqlAccess::Schema | SqlAccess::Autocommit => 2,
+    }
+}
+
+fn encode_sql_header(req: &mut Vec<u8>, op: &'static str, access: SqlAccess, operation: &'static str, count: usize) {
+    req.clear();
+    req.push(domain_byte(op));
+    req.push(access_byte(access));
+    let op_bytes = operation.as_bytes();
+    req.extend_from_slice(&(op_bytes.len() as u16).to_le_bytes());
+    req.extend_from_slice(op_bytes);
+    req.extend_from_slice(&(count as u16).to_le_bytes());
+}
+
+fn encode_interned(
+    req: &mut Vec<u8>,
+    sql: &'static str,
+    sent: &std::collections::BTreeMap<usize, u32>,
+    pending: &mut Vec<(usize, u32)>,
+) {
+    let key = sql.as_ptr() as usize;
+    if let Some(&id) = sent.get(&key) {
+        req.push(0);
+        req.extend_from_slice(&id.to_le_bytes());
+    } else if let Some(&(_, id)) = pending.iter().find(|(k, _)| *k == key) {
+        req.push(0);
+        req.extend_from_slice(&id.to_le_bytes());
+    } else {
+        let id = u32::try_from(sent.len() + pending.len()).unwrap_or(u32::MAX);
+        pending.push((key, id));
+        req.push(1);
+        req.extend_from_slice(&id.to_le_bytes());
+        let bytes = sql.as_bytes();
+        req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        req.extend_from_slice(bytes);
+    }
+}
+
+fn commit_pending(pending: &[(usize, u32)]) {
+    if !pending.is_empty() {
+        SENT.with_borrow_mut(|sent| {
+            for &(k, id) in pending {
+                sent.insert(k, id);
+            }
+        });
+    }
 }
 
 struct Interned<'a> {
@@ -227,6 +288,51 @@ impl Sql for WorkerStore {
         operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        let sync_result = SQL_REQ.with_borrow_mut(|req| {
+            SQL_REPLY.with_borrow_mut(|reply| {
+                let mut pending = Vec::new();
+                encode_sql_header(req, self.0, access, operation, statements.len());
+                SENT.with_borrow(|sent| {
+                    for statement in statements {
+                        encode_interned(req, statement.sql, sent, &mut pending);
+                        req.extend_from_slice(&(statement.params.len() as u16).to_le_bytes());
+                        for param in &statement.params {
+                            req.push(0);
+                            let bytes = param.as_bytes();
+                            req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                            req.extend_from_slice(bytes);
+                        }
+                    }
+                });
+                let handled = sql_sync_call(req, &[], reply);
+                if req.capacity() > 64 * 1024 {
+                    *req = Vec::with_capacity(512);
+                }
+                match handled {
+                    Ok(true) => {
+                        commit_pending(&pending);
+                        let res = Rows {
+                            bytes: reply,
+                            offset: 0,
+                        }
+                        .decode()
+                        .map_err(StoreError::Backend);
+                        if reply.capacity() > 256 * 1024 {
+                            *reply = Vec::with_capacity(4096);
+                        }
+                        Some(res)
+                    }
+                    Err(msg) => {
+                        commit_pending(&pending);
+                        Some(Err(StoreError::Backend(msg)))
+                    }
+                    Ok(false) => None,
+                }
+            })
+        });
+        if let Some(res) = sync_result {
+            return Box::pin(std::future::ready(res));
+        }
         Box::pin(async move {
             let reply = call_bytes_with(
                 &Transaction {
@@ -451,6 +557,96 @@ impl Sql for GateWorker {
         statements: &'a [SqlQuery<'a>],
         sink: &'a mut dyn SqlSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
+        let mut single: Option<&'a [u8]> = None;
+        let mut blob_count = 0usize;
+        for statement in statements {
+            for param in &statement.params {
+                match param {
+                    SqlParam::Bytes(bytes) => {
+                        blob_count += 1;
+                        single = Some(bytes);
+                    }
+                    SqlParam::BytesArray(_) => {
+                        return Box::pin(std::future::ready(Err(StoreError::Backend(
+                            "the worker SQL host binds no byte arrays".to_owned(),
+                        ))));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let sync_result = SQL_REQ.with_borrow_mut(|req| {
+            SQL_BODY.with_borrow_mut(|body| {
+                SQL_REPLY.with_borrow_mut(|reply| {
+                    let mut pending = Vec::new();
+                    body.clear();
+                    encode_sql_header(req, self.0.0, access, operation, statements.len());
+                    SENT.with_borrow(|sent| {
+                        for statement in statements {
+                            encode_interned(req, statement.sql, sent, &mut pending);
+                            req.extend_from_slice(&(statement.params.len() as u16).to_le_bytes());
+                            for param in &statement.params {
+                                match param {
+                                    SqlParam::Text(text) => {
+                                        req.push(0);
+                                        let bytes = text.as_bytes();
+                                        req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                                        req.extend_from_slice(bytes);
+                                    }
+                                    SqlParam::Int(value) => {
+                                        req.push(1);
+                                        req.extend_from_slice(&value.to_le_bytes());
+                                    }
+                                    SqlParam::Bytes(bytes) => {
+                                        req.push(2);
+                                        let at = if blob_count <= 1 {
+                                            0u32
+                                        } else {
+                                            let pos = body.len() as u32;
+                                            body.extend_from_slice(bytes);
+                                            pos
+                                        };
+                                        req.extend_from_slice(&at.to_le_bytes());
+                                        req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                                    }
+                                    SqlParam::BytesArray(_) => unreachable!(),
+                                }
+                            }
+                        }
+                    });
+                    let payload: &[u8] = if blob_count <= 1 {
+                        single.unwrap_or(&[])
+                    } else {
+                        body.as_slice()
+                    };
+                    let handled = sql_sync_call(req, payload, reply);
+                    if req.capacity() > 64 * 1024 {
+                        *req = Vec::with_capacity(512);
+                    }
+                    if body.capacity() > 256 * 1024 {
+                        *body = Vec::with_capacity(4096);
+                    }
+                    match handled {
+                        Ok(true) => {
+                            commit_pending(&pending);
+                            let res = streamed(reply, sink).map_err(StoreError::Backend);
+                            if reply.capacity() > 256 * 1024 {
+                                *reply = Vec::with_capacity(4096);
+                            }
+                            Some(res)
+                        }
+                        Err(msg) => {
+                            commit_pending(&pending);
+                            Some(Err(StoreError::Backend(msg)))
+                        }
+                        Ok(false) => None,
+                    }
+                })
+            })
+        });
+        if let Some(res) = sync_result {
+            return Box::pin(std::future::ready(res));
+        }
         Box::pin(async move {
             let mut single: Option<&'a [u8]> = None;
             let mut blob_count = 0usize;

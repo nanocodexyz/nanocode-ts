@@ -26,6 +26,15 @@ unsafe extern "C" {
     fn chunk_read(id_lo: u32, id_hi: u32, at: usize, pointer: *mut u8, length: usize) -> u32;
     fn chunk_drop(id_lo: u32, id_hi: u32);
     fn row_read(key: *const u8, key_length: usize, pointer: *mut u8, length: usize) -> u32;
+    fn sql_sync(
+        pointer: *const u8,
+        length: usize,
+        body: *const u8,
+        body_length: usize,
+    ) -> i32;
+    fn sql_read(pointer: *mut u8);
+    fn wake_sync();
+    fn http_close_sync(body_id: u32);
     fn dispatch_body(
         id: u32,
         pointer: *const u8,
@@ -305,17 +314,42 @@ pub enum Reply {
     Bytes(Vec<u8>),
 }
 
+pub fn sql_sync_call(req: &[u8], body: &[u8], out: &mut Vec<u8>) -> Result<bool, String> {
+    let ret = unsafe { sql_sync(req.as_ptr(), req.len(), body.as_ptr(), body.len()) };
+    if ret == -1 {
+        return Ok(false);
+    }
+    if ret >= 0 {
+        let len = ret as usize;
+        out.clear();
+        out.resize(len, 0);
+        if len > 0 {
+            unsafe { sql_read(out.as_mut_ptr()) };
+        }
+        return Ok(true);
+    }
+    let len = (-(ret as i64) - 2) as usize;
+    let mut err = vec![0u8; len];
+    if len > 0 {
+        unsafe { sql_read(err.as_mut_ptr()) };
+    }
+    Err(String::from_utf8_lossy(&err).into_owned())
+}
+
+pub fn wake_sync_call() {
+    unsafe { wake_sync() };
+}
+
+pub fn http_close_sync_call(body_id: u32) {
+    unsafe { http_close_sync(body_id) };
+}
+
 #[repr(u16)]
 #[derive(Clone, Copy)]
 pub enum OpTag {
-    Wake = 0,
     HttpRead = 1,
-    HttpClose = 2,
+    ToolCall = 3,
     Sleep = 10,
-}
-
-pub fn encode_tag(tag: OpTag) -> [u8; 2] {
-    (tag as u16).to_le_bytes()
 }
 
 pub fn encode_tag_u32(tag: OpTag, value: u32) -> [u8; 6] {
@@ -344,9 +378,41 @@ pub async fn request_binary(bytes: &[u8]) -> Reply {
     send_slice(bytes, None::<&[u8]>).await
 }
 
-pub async fn call_binary(bytes: &[u8]) -> Result<Value, Value> {
-    settle(request_binary(bytes).await)
+pub struct BinaryRequest {
+    guard: Pending,
+    receiver: oneshot::Receiver<Reply>,
 }
+
+impl BinaryRequest {
+    pub async fn wait(self) -> Reply {
+        let response = self.receiver.await.expect("host request sender dropped");
+        drop(self.guard);
+        response
+    }
+}
+
+pub fn start_binary_with(fill: impl FnOnce(&mut Vec<u8>)) -> BinaryRequest {
+    let id = NEXT.with_borrow_mut(|next| {
+        *next = next
+            .checked_add(1)
+            .expect("host request identifier overflow");
+        *next
+    });
+    let (sender, receiver) = oneshot::channel();
+    PENDING.with_borrow_mut(|pending| pending.insert(id, sender));
+    let guard = Pending(id);
+    ENCODE_BUF.with_borrow_mut(|bytes| {
+        bytes.clear();
+        fill(bytes);
+        unsafe { dispatch(id, bytes.as_ptr(), bytes.len()) };
+        if bytes.capacity() > 64 * 1024 {
+            *bytes = Vec::with_capacity(1024);
+        }
+    });
+    BinaryRequest { guard, receiver }
+}
+
+
 
 pub async fn bytes_binary(bytes: &[u8]) -> Result<Option<Vec<u8>>, Value> {
     optional(request_binary(bytes).await)
@@ -484,7 +550,7 @@ impl PushedBody {
         unsafe { body_push_cached(self.slot, lo, hi) as usize }
     }
 
-    pub async fn dispatch(mut self, request: &impl serde::Serialize) -> Result<Value, Value> {
+    pub async fn dispatch_reply(mut self, request: &impl serde::Serialize) -> Reply {
         let id = NEXT.with_borrow_mut(|next| {
             *next = next
                 .checked_add(1)
@@ -505,7 +571,7 @@ impl PushedBody {
         });
         let response = receiver.await.expect("host request sender dropped");
         drop(guard);
-        settle(response)
+        response
     }
 }
 
@@ -519,6 +585,13 @@ impl Drop for PushedBody {
 
 pub async fn call_with_body(request: Value, body: impl AsRef<[u8]>) -> Result<Value, Value> {
     settle(send_encoded(&request, Some(body)).await)
+}
+
+pub async fn request_with_body_ref(
+    request: &impl serde::Serialize,
+    body: impl AsRef<[u8]>,
+) -> Reply {
+    send_encoded(request, Some(body)).await
 }
 
 pub async fn call_with_body_ref(

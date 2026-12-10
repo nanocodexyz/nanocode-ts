@@ -325,11 +325,7 @@ impl RemoteLink for WorkerLink {
     }
 
     fn changed(&self) {
-        spawn(async {
-            let _ =
-                super::bridge::call_binary(&super::bridge::encode_tag(super::bridge::OpTag::Wake))
-                    .await;
-        });
+        super::bridge::wake_sync_call();
     }
 
     fn max_frame_bytes(&self) -> Option<usize> {

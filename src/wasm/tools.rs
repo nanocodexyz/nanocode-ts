@@ -9,7 +9,7 @@ use nanocode_turnlog::EffectClass;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::bridge::{Reply, request_with, settle};
+use super::bridge::{OpTag, Reply, settle, start_binary_with};
 
 #[derive(Deserialize)]
 pub struct HostTool {
@@ -44,29 +44,35 @@ impl FunctionHandler for Bridge {
                 origin: Option<&'a str>,
                 subagent: Option<Value>,
             }
-            #[derive(Serialize)]
-            struct ToolCall<'a> {
-                op: &'static str,
-                name: &'a str,
-                input: &'a Value,
-                context: ToolCallContext<'a>,
-            }
             let subagent = super::subagent(context.session_id()).await;
-            let call = ToolCall {
-                op: "tool_call",
-                name,
-                input: &input,
-                context: ToolCallContext {
-                    session_id: context.session_id(),
-                    call_id: context.call_id(),
-                    turn_id: context.turn_id(),
-                    model: context.model(),
-                    instruction_revision: context.instruction_revision(),
-                    origin: context.host_context(),
-                    subagent,
-                },
+            let tool_context = ToolCallContext {
+                session_id: context.session_id(),
+                call_id: context.call_id(),
+                turn_id: context.turn_id(),
+                model: context.model(),
+                instruction_revision: context.instruction_revision(),
+                origin: context.host_context(),
+                subagent,
             };
-            match request_with(&call).await
+            let req = start_binary_with(|buf| {
+                buf.extend_from_slice(&(OpTag::ToolCall as u16).to_le_bytes());
+                let name_bytes = name.as_bytes();
+                buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                buf.extend_from_slice(name_bytes);
+                let input_at = buf.len();
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                serde_json::to_writer(&mut *buf, &input).expect("encode tool input");
+                let input_len = (buf.len() - input_at - 4) as u32;
+                buf[input_at..input_at + 4].copy_from_slice(&input_len.to_le_bytes());
+                let ctx_at = buf.len();
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                serde_json::to_writer(&mut *buf, &tool_context).expect("encode tool context");
+                let ctx_len = (buf.len() - ctx_at - 4) as u32;
+                buf[ctx_at..ctx_at + 4].copy_from_slice(&ctx_len.to_le_bytes());
+            });
+            drop(tool_context);
+            drop(input);
+            match req.wait().await
             {
                 Reply::Bytes(bytes) => String::from_utf8(bytes)
                     .map(Value::String)
