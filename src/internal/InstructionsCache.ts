@@ -89,6 +89,20 @@ function ttlFor(ttlMs: number | undefined): number {
   return ttlMs > 0 ? ttlMs : 0
 }
 
+export function seed(
+  target: object,
+  root: string,
+  value: string | undefined,
+  ttlMs?: number,
+): void {
+  const ttl = ttlFor(ttlMs)
+  if (ttl === 0) return
+  const anchor = resolveAnchor(target, root)
+  const bucket = bucketFor(anchor.owner)
+  const key = normalizeRoot(anchor.path)
+  bucket.entries.set(key, { expiresAt: Date.now() + ttl, value })
+}
+
 export function peek(
   workspace: Contracts.WorkspaceHost,
   root: string,

@@ -132,8 +132,9 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     defaultChunkBytes,
     Math.max(4096, Math.floor((sql.value_limit ?? defaultChunkBytes) / 2)),
   )
+  let knownEmpty = options.empty === true
   let ready: Promise<void> | undefined
-  let linked: Promise<boolean> | undefined
+  let linked: Promise<boolean> | undefined = knownEmpty ? Promise.resolve(false) : undefined
   const listed = new Map<string, Meta>()
   let listedAt = 0
   let version = 0
@@ -159,6 +160,8 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     operation: string,
     statements: Contracts.Statement[],
   ): Promise<Contracts.SqlValue[][][]> {
+    const read = reads.has(operation)
+    if (!read) knownEmpty = false
     ready ??= (() => {
       let pending = schemaReady.get(sql)
       if (!pending) {
@@ -181,7 +184,6 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       return pending
     })()
     await ready
-    const read = reads.has(operation)
     if (!read) {
       version++
       listed.clear()
@@ -199,6 +201,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
   async function metaOf(path: string, inline = false): Promise<Meta | undefined> {
     if (path === '/')
       return { kind: 'directory', size: 4096, chunked: false, mtime: 0, mode: 0o755 }
+    if (knownEmpty) return undefined
     if (!inline && listed.size) {
       if (Date.now() - listedAt > listedMs) listed.clear()
       const cached = listed.get(path)
@@ -237,6 +240,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         mtime: 0,
         mode: 0o755,
       }
+    if (knownEmpty) return undefined
     const [rows, chunks, remote] = await run('get', [
       [
         `SELECT kind, data, mtime, mode FROM ${filesTable} WHERE scope = ? AND path = ?`,
@@ -566,6 +570,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     async list(path: string): Promise<string[]> {
       const target = await real(path)
       await directory(target)
+      if (knownEmpty) return []
       const generation = version
       const [rows] = await run('list', [
         [
@@ -744,8 +749,9 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
 
 export declare namespace create {
   type Options = {
-    scope?: string | undefined
+    empty?: boolean | undefined
     maxFileBytes?: number | undefined
+    scope?: string | undefined
     sources?: Sources.Sources | undefined
   }
 }

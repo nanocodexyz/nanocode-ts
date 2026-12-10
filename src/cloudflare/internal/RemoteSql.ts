@@ -13,6 +13,7 @@ export type CommitOptions = {
 export type Host = Contracts.SqlHost & {
   commitNext(commit: CommitOptions): void
   readonly epoch: number
+  flush(): Promise<void>
   readonly sole_writer: true
   readonly value_limit: number
   transaction(
@@ -90,7 +91,79 @@ export function create(
   for (const read of options.readAhead ?? []) ahead.set(readKey(read.kind, read.statements), read)
   const opened = new Map<string, Lease.OpenRead>()
   let opening = options.readAhead !== undefined
+  let freshGates = options.freshGates === true
+  let freshFormatCreated = false
+  let freshRootAdded = false
   let missed = false
+  let deferredWrites: Contracts.Statement[] = []
+  let deferredOpenReads: Lease.OpenRead[] | undefined
+
+  const emptyGateReads = new Set(['mws_open_live', 'mws_records', 'mws_template'])
+
+  async function sendTransaction(
+    kind: Contracts.SqlKind,
+    operation: string,
+    statements: Contracts.Statement[],
+    access: Contracts.SqlAccess | undefined,
+    openReads: Lease.OpenRead[] | undefined,
+  ): Promise<Contracts.SqlValue[][][]> {
+    const writesGate =
+      access !== 'read' &&
+      statements.some(
+        (statement) =>
+          typeof statement[0] === 'string' &&
+          (statement[0].includes('INTO mws_gate') || statement[0].includes('INTO nanocode_log')),
+      )
+    const attached = access !== 'read' ? pendingCommit : undefined
+    const clearPending = writesGate ? attached?.clear_pending_turn : undefined
+    const alarmMs =
+      attached?.alarm_ms === null ? (writesGate ? null : undefined) : attached?.alarm_ms
+    const result = Lease.alive(
+      await current().sqlTransaction({
+        ...(access === undefined ? {} : { access }),
+        ...(alarmMs === undefined ? {} : { alarm_ms: alarmMs }),
+        ...(attached?.bind === undefined ? {} : { bind: attached.bind }),
+        ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
+        epoch: options.epoch,
+        kind,
+        ...(openReads === undefined ? {} : { open_reads: openReads }),
+        operation,
+        ...(attached?.session_id === undefined ? {} : { session_id: attached.session_id }),
+        ...(attached?.set_metadata === undefined ? {} : { set_metadata: attached.set_metadata }),
+        statements,
+      }),
+    )
+    if (result.kind === 'stale')
+      throw new StaleLeaseError({
+        current: result.epoch,
+        deleted: result.deleted,
+        epoch: options.epoch,
+      })
+    if (result.kind === 'error') rethrowSqlError(result)
+    if (attached !== undefined) {
+      if (writesGate || (attached.clear_pending_turn === undefined && attached.alarm_ms !== null))
+        pendingCommit = undefined
+      else {
+        pendingCommit = {
+          ...(attached.alarm_ms === null ? { alarm_ms: null } : {}),
+          ...(attached.clear_pending_turn === undefined
+            ? {}
+            : { clear_pending_turn: attached.clear_pending_turn }),
+        }
+      }
+    }
+    if (result.sideband !== undefined) await options.onSideband?.(result.sideband)
+    return result.rows
+  }
+
+  async function flushDeferred(): Promise<void> {
+    if (deferredWrites.length === 0) return
+    const batch = deferredWrites
+    const openReads = deferredOpenReads
+    deferredWrites = []
+    deferredOpenReads = undefined
+    await sendTransaction('log', 'mws_put_record', batch, 'write', openReads)
+  }
 
   return {
     commitNext(commit: CommitOptions) {
@@ -116,67 +189,91 @@ export function create(
       }
     },
     epoch: options.epoch,
+    flush: flushDeferred,
     sole_writer: true,
     async transaction(kind, operation, statements, access) {
       let openReads: Lease.OpenRead[] | undefined
-      if (opening && access === 'read') {
-        const key = readKey(kind, statements)
-        opened.set(key, { kind, statements })
-        const read = ahead.get(key)
-        if (read !== undefined) return read.rows
-        missed = true
-      } else if (opening) {
-        opening = false
-        ahead.clear()
-        if (missed) openReads = [...opened.values()]
-      }
-      const writesGate =
-        access !== 'read' &&
-        statements.some(
-          (statement) =>
-            typeof statement[0] === 'string' &&
-            (statement[0].includes('INTO mws_gate') || statement[0].includes('INTO nanocode_log')),
-        )
-      const attached = access !== 'read' ? pendingCommit : undefined
-      const clearPending = writesGate ? attached?.clear_pending_turn : undefined
-      const alarmMs =
-        attached?.alarm_ms === null ? (writesGate ? null : undefined) : attached?.alarm_ms
-      const result = Lease.alive(
-        await current().sqlTransaction({
-          ...(access === undefined ? {} : { access }),
-          ...(alarmMs === undefined ? {} : { alarm_ms: alarmMs }),
-          ...(attached?.bind === undefined ? {} : { bind: attached.bind }),
-          ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
-          epoch: options.epoch,
-          kind,
-          ...(openReads === undefined ? {} : { open_reads: openReads }),
-          operation,
-          ...(attached?.session_id === undefined ? {} : { session_id: attached.session_id }),
-          ...(attached?.set_metadata === undefined ? {} : { set_metadata: attached.set_metadata }),
-          statements,
-        }),
-      )
-      if (result.kind === 'stale')
-        throw new StaleLeaseError({
-          current: result.epoch,
-          deleted: result.deleted,
-          epoch: options.epoch,
-        })
-      if (result.kind === 'error') rethrowSqlError(result)
-      if (attached !== undefined) {
-        if (writesGate || (attached.clear_pending_turn === undefined && attached.alarm_ms !== null))
-          pendingCommit = undefined
-        else {
-          pendingCommit = {
-            ...(attached.alarm_ms === null ? { alarm_ms: null } : {}),
-            ...(attached.clear_pending_turn === undefined
-              ? {}
-              : { clear_pending_turn: attached.clear_pending_turn }),
+      if (kind === 'log') {
+        if (freshGates) {
+          if (access === 'read' && operation === 'format' && !freshFormatCreated) {
+            throw new Error('no such table: nanocode_formats')
+          }
+          if (
+            access === 'schema' &&
+            operation === 'format' &&
+            !freshFormatCreated &&
+            statements.length > 0
+          ) {
+            freshFormatCreated = true
+            deferredWrites.push(...statements)
+            return statements.map((statement) =>
+              typeof statement[0] === 'string' && statement[0].startsWith('SELECT json(')
+                ? [['null']]
+                : [],
+            )
+          }
+          if (access === 'read' && operation === 'mws_root_column' && freshFormatCreated) {
+            return [[[freshRootAdded ? '1' : '0']]]
+          }
+          if (
+            access === 'schema' &&
+            operation === 'mws_root_column' &&
+            freshFormatCreated &&
+            !freshRootAdded &&
+            statements.length === 1 &&
+            typeof statements[0]?.[0] === 'string' &&
+            statements[0][0].includes('ALTER TABLE mws_gate ADD COLUMN root INTEGER')
+          ) {
+            freshRootAdded = true
+            deferredWrites.push(...statements)
+            return [[]]
+          }
+          if (access === 'read' && emptyGateReads.has(operation)) {
+            return statements.map(() => [])
+          }
+          if (
+            access === 'write' &&
+            operation === 'mws_put_record' &&
+            statements.length > 0 &&
+            statements.every((s) => typeof s[0] === 'string' && /^INSERT\b/i.test(s[0]))
+          ) {
+            freshGates = false
+            deferredWrites.push(...statements)
+            return statements.map(() => [])
+          }
+          freshGates = false
+        }
+        if (opening && access === 'read') {
+          const key = readKey(kind, statements)
+          opened.set(key, { kind, statements })
+          const read = ahead.get(key)
+          if (read !== undefined) return read.rows
+          missed = true
+        } else if (opening) {
+          opening = false
+          ahead.clear()
+          if (missed) openReads = [...opened.values()]
+        }
+        if (deferredWrites.length > 0) {
+          if (access === 'read') {
+            await flushDeferred()
+          } else {
+            const prefix = deferredWrites
+            const mergedOpenReads = openReads ?? deferredOpenReads
+            deferredWrites = []
+            deferredOpenReads = undefined
+            const rows = await sendTransaction(
+              kind,
+              operation,
+              [...prefix, ...statements],
+              access,
+              mergedOpenReads,
+            )
+            return rows.slice(prefix.length)
           }
         }
       }
-      if (result.sideband !== undefined) await options.onSideband?.(result.sideband)
-      return result.rows
+      return sendTransaction(kind, operation, statements, access, openReads)
     },
     value_limit: options.valueLimit,
   }
@@ -185,6 +282,7 @@ export function create(
 export declare namespace create {
   type Options = {
     epoch: number
+    freshGates?: boolean | undefined
     onSideband?: ((sideband: Lease.Sideband) => void | Promise<void>) | undefined
     readAhead?: Lease.ReadAhead[] | undefined
     valueLimit: number

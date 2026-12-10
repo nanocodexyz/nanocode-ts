@@ -24,6 +24,7 @@ export type Begun =
       child_notices?: ChildNotice[] | undefined
       crash_loop?: true | undefined
       epoch: number
+      fresh_gates?: boolean | undefined
       has_gates?: boolean | undefined
       has_subagent_events?: boolean | undefined
       kind: 'leased'
@@ -35,6 +36,8 @@ export type Begun =
       session_id: string
       sideband?: Sideband | undefined
       value_limit: number
+      workspace_empty?: boolean | undefined
+      workspace_instructions?: string | null | undefined
     }
   | { kind: 'busy' }
   | { kind: 'deleted' }
@@ -289,6 +292,67 @@ const gateSql = {
   templatesBytes:
     'SELECT COALESCE(SUM(length(body)), 0) FROM (SELECT body FROM mws_template WHERE length(digest) = 32 ORDER BY digest LIMIT ?1)',
 } as const
+
+const textDecoder = new TextDecoder()
+
+export function workspaceInstructions(
+  store: transaction.Store,
+  options: { cwd: string; scope: string; tables: ReadonlySet<string> },
+): { empty: boolean; instructions?: string | null | undefined } {
+  if (!options.tables.has('nanocode_files')) return { empty: true, instructions: null }
+  try {
+    const [anyRows, linkRows] = store.transaction(
+      'store',
+      'files.begin',
+      [
+        ['SELECT 1 FROM nanocode_files WHERE scope = ? LIMIT 1', options.scope],
+        ["SELECT 1 FROM nanocode_files WHERE scope = ? AND kind = 'link' LIMIT 1", options.scope],
+      ],
+      'read',
+    )
+    if (!anyRows?.length) return { empty: true, instructions: null }
+    if (linkRows?.length) return { empty: false }
+    const base = options.cwd.replace(/\/+$/, '')
+    const overridePath = base + '/AGENTS.override.md'
+    const agentsPath = base + '/AGENTS.md'
+    const [rows] = store.transaction(
+      'store',
+      'files.begin',
+      [
+        [
+          'SELECT path, kind, data FROM nanocode_files WHERE scope = ? AND path IN (?, ?)',
+          options.scope,
+          overridePath,
+          agentsPath,
+        ],
+      ],
+      'read',
+    )
+    if (!rows?.length) return { empty: false, instructions: null }
+    const byPath = new Map<string, { data: Contracts.SqlValue; kind: string }>()
+    for (const row of rows)
+      byPath.set(String(row[0]), { data: row[2] ?? null, kind: String(row[1] ?? '') })
+    for (const candidate of [overridePath, agentsPath]) {
+      const entry = byPath.get(candidate)
+      if (!entry || entry.kind !== 'file') continue
+      if (entry.data === null) return { empty: false }
+      const raw =
+        entry.data instanceof ArrayBuffer
+          ? textDecoder.decode(new Uint8Array(entry.data))
+          : ArrayBuffer.isView(entry.data)
+            ? textDecoder.decode(
+                new Uint8Array(entry.data.buffer, entry.data.byteOffset, entry.data.byteLength),
+              )
+            : typeof entry.data === 'string'
+              ? entry.data
+              : ''
+      if (raw.trim()) return { empty: false, instructions: raw }
+    }
+    return { empty: false, instructions: null }
+  } catch {
+    return { empty: false }
+  }
+}
 
 const gateSpan = '4294967296'
 
