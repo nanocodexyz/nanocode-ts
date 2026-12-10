@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use nanocode::{
     durability::{SessionStore, StoreError},
     gates::{
-        Decided, Extract, Extracted, GateConfig, GateEffects, GateFactLog, GateFacts, GateLog,
+        Decided, Extract, Extracted, GateConfig, GateFactLog, GateFacts, GateLog,
         GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
         log::{
             AtRisk, Block, Codec, Dictionary, Key, LEVEL_MAX, Level, SqlGates, Status,
@@ -299,7 +299,7 @@ impl Gates {
     }
 
     pub fn gate(&self) -> Arc<dyn EffectGate> {
-        Arc::new(GateEffects::new(Arc::clone(&self.log)))
+        Arc::clone(&self.facts) as Arc<dyn EffectGate>
     }
 
     pub fn session_store(&self) -> Result<SessionStore, String> {
