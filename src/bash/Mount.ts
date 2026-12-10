@@ -1,3 +1,4 @@
+import * as InstructionsCache from '../internal/InstructionsCache.ts'
 import { FsError, normalize, type FileStat, type FileSystem, type NewFile } from './FileSystem.ts'
 import { writeMany } from './internal/Fs.ts'
 import { inside } from './internal/Prune.ts'
@@ -80,12 +81,18 @@ export function create(base: FileSystem, options: create.Options): FileSystem {
             }),
         }
       : {}) as Partial<FileSystem>
-  return {
+  const mounted: FileSystem = {
     stat: async (path) =>
       (await call(path, (fs, inner) => fs.stat(inner))) ??
       (table.some((mount) => inside(mount.point, path === '/' ? '' : path)) ? directory : null),
     read: (path) => call(path, (fs, inner) => fs.read(inner)),
-    write: (path, data, append) => change(path, (fs, inner) => fs.write(inner, data, append)),
+    write: async (path, data, append) => {
+      await change(path, (fs, inner) => fs.write(inner, data, append))
+      if (InstructionsCache.isInstructionFile(path)) {
+        const target = route(path)
+        InstructionsCache.invalidate(target.fs, target.path)
+      }
+    },
     list: async (path) => {
       const own = await call(path, (fs, inner) => fs.list(inner)).catch((error) => {
         if (error instanceof FsError && error.code === 'ENOENT' && points(path).length) return []
@@ -129,14 +136,18 @@ export function create(base: FileSystem, options: create.Options): FileSystem {
     },
     remove: async (path) => {
       if (table.some((mount) => mount.point === path)) throw new FsError('EBUSY', path)
-      return call(path, (fs, inner) => fs.remove(inner))
+      await call(path, (fs, inner) => fs.remove(inner))
+      const target = route(path)
+      InstructionsCache.invalidate(target.fs, target.path)
     },
     rename: async (from, to) => {
       const source = route(from)
       const target = route(to)
       if (source.fs !== target.fs) throw new FsError('EXDEV', to)
       await parents(to)
-      return call(from, (fs, inner) => fs.rename(inner, target.path))
+      await call(from, (fs, inner) => fs.rename(inner, target.path))
+      InstructionsCache.invalidate(source.fs, source.path)
+      InstructionsCache.invalidate(target.fs, target.path)
     },
     search: async (dir, literals, every) => {
       const target = route(dir)
@@ -173,6 +184,11 @@ export function create(base: FileSystem, options: create.Options): FileSystem {
         }
       : {}),
   }
+  InstructionsCache.attachAnchor(mounted, (path) => {
+    const target = route(path)
+    return InstructionsCache.resolveAnchor(target.fs, target.path)
+  })
+  return mounted
 }
 
 export declare namespace create {

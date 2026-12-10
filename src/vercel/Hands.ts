@@ -18,7 +18,7 @@ export const defaultHoldMs = 240_000
 
 export type Socket = {
   readonly readyState: number
-  send(data: string): void
+  send(data: Uint8Array | ArrayBuffer | string): void
   close(code?: number, reason?: string): void
   on(event: 'message', listener: (data: Uint8Array | string, isBinary: boolean) => void): unknown
   on(event: 'close', listener: () => void): unknown
@@ -27,7 +27,7 @@ export type Socket = {
 
 export type UpgradeWebSocket = (
   handler: (socket: Socket) => void | Promise<void>,
-  options?: { maxPayload?: number },
+  options?: { headers?: Record<string, string>; maxPayload?: number },
 ) => Promise<Response>
 
 type Brain = {
@@ -37,7 +37,13 @@ type Brain = {
   rebind(hand: LocalHand): void
 }
 
-type LocalHand = { connection: string; catalog: string; socket: Socket; brain?: Brain }
+type LocalHand = {
+  connection: string
+  catalog: string
+  socket: Socket
+  send(frame: string): void
+  brain?: Brain
+}
 
 const OPEN = 1
 
@@ -194,6 +200,9 @@ function dialLocal(
   const emit = (type: 'close' | 'error' | 'message', event: unknown) => {
     for (const listener of listeners[type]) listener(event)
   }
+  const inboundEncoder = new Remote.WireEncoder()
+  const outboundDecoder = new Remote.WireDecoder(4 * 1024 * 1024)
+  const emitFrame = (frame: string) => emit('message', { data: inboundEncoder.encodeOne(frame) })
   let closed = false
   let current: LocalHand | undefined = first
   let catalog = first.catalog
@@ -203,7 +212,7 @@ function dialLocal(
   const brain: Brain = {
     receive(frame) {
       if (held) held.push(frame)
-      else emit('message', { data: frame })
+      else emitFrame(frame)
     },
     shut(code, reason) {
       if (closed) return
@@ -233,10 +242,10 @@ function dialLocal(
       current = hand
       hand.brain = brain
       if (held) catalog = hand.catalog
-      else emit('message', { data: hand.catalog })
+      else emitFrame(hand.catalog)
       const frames = queued
       queued = []
-      for (const frame of frames) hand.socket.send(frame)
+      for (const frame of frames) hand.send(frame)
     },
   }
   parked.get(runId)?.shut(1011, 'the hand moved to a newer brain')
@@ -246,15 +255,23 @@ function dialLocal(
     const frames = held ?? []
     held = undefined
     if (closed) return
-    emit('message', { data: catalog })
-    for (const frame of frames) emit('message', { data: frame })
+    emitFrame(catalog)
+    for (const frame of frames) emitFrame(frame)
   }, 0)
   return {
-    send(message: string) {
+    send(message: string | Uint8Array | ArrayBuffer) {
       if (closed) throw new Error('the hand disconnected')
-      if (current?.socket.readyState === OPEN) current.socket.send(message)
-      else if (resumes) queued.push(message)
-      else throw new Error('the hand disconnected')
+      const frames =
+        typeof message === 'string'
+          ? [message]
+          : outboundDecoder.decode(Remote.toBytes(message))
+      if (current?.socket.readyState === OPEN) {
+        for (const frame of frames) current.send(frame)
+      } else if (resumes) {
+        queued.push(...frames)
+      } else {
+        throw new Error('the hand disconnected')
+      }
     },
     close(code?: number, reason?: string) {
       brain.shut(code ?? 1000, reason ?? '')
@@ -393,6 +410,9 @@ export async function dial(world: World, options: dial.Options): Promise<Contrac
   const emit = (type: 'close' | 'error' | 'message', event: unknown) => {
     for (const listener of listeners[type]) listener(event)
   }
+  const inboundEncoder = new Remote.WireEncoder()
+  const outboundDecoder = new Remote.WireDecoder(4 * 1024 * 1024)
+  const emitFrame = (frame: string) => emit('message', { data: inboundEncoder.encodeOne(frame) })
   let closed = false
   let lost = false
   let queued: string[] = []
@@ -414,12 +434,12 @@ export async function dial(world: World, options: dial.Options): Promise<Contrac
     for await (const [, line] of tail(world, { name, runId, signal: stop, start })) {
       if (closed) return
       if (line.brain !== brain) continue
-      for (const frame of line.frames ?? []) emit('message', { data: frame })
+      for (const frame of line.frames ?? []) emitFrame(frame)
     }
   }
   setTimeout(() => {
     if (closed) return
-    emit('message', { data: catalog })
+    emitFrame(catalog)
     void follow(named.up, up.tailIndex + 1, following.signal)
     void (async () => {
       for (;;) {
@@ -445,7 +465,7 @@ export async function dial(world: World, options: dial.Options): Promise<Contrac
         connection = line.connection
         write = writer(connection)
         lost = false
-        emit('message', { data: line.catalog })
+        emitFrame(line.catalog)
         void follow(streams(runId, { connection }).up, 0, following.signal)
         const frames = queued
         queued = []
@@ -454,10 +474,14 @@ export async function dial(world: World, options: dial.Options): Promise<Contrac
     })()
   }, 0)
   return {
-    send(message: string) {
+    send(message: string | Uint8Array | ArrayBuffer) {
       if (closed) throw new Error('the hand disconnected')
-      if (lost) queued.push(message)
-      else write(brain, message)
+      const frames =
+        typeof message === 'string'
+          ? [message]
+          : outboundDecoder.decode(Remote.toBytes(message))
+      if (lost) queued.push(...frames)
+      else for (const frame of frames) write(brain, frame)
     },
     close(code?: number, reason?: string) {
       close(code ?? 1000, reason ?? '')
@@ -476,8 +500,18 @@ export declare namespace dial {
   }
 }
 
-function serveSocket(world: World, sessionId: string, socket: Socket): void {
-  socket.send(Remote.handAccepted)
+function serveSocket(
+  world: World,
+  sessionId: string,
+  socket: Socket,
+  maxFrameBytes: number,
+): void {
+  const wireEncoder = new Remote.WireEncoder()
+  const wireDecoder = new Remote.WireDecoder(maxFrameBytes)
+  const sendWire = (frame: string) => {
+    if (socket.readyState === OPEN) socket.send(wireEncoder.encodeOne(frame))
+  }
+  sendWire(Remote.handAccepted)
   const connection = id()
   const names = streams(sessionId, { connection })
   const attach = append(world, { name: names.attach, runId: sessionId })
@@ -488,31 +522,46 @@ function serveSocket(world: World, sessionId: string, socket: Socket): void {
   let hand: LocalHand | undefined
   let brain: string | undefined
   socket.on('message', (data, binary) => {
-    if (binary) return socket.close(1003, 'remote code mode requires JSON text frames')
-    const frame = typeof data === 'string' ? data : decoder.decode(data)
-    if (!hand) {
-      hand = { connection, catalog: frame, socket }
-      const waiting = parked.get(sessionId) ?? local.get(sessionId)?.brain
-      local.set(sessionId, hand)
-      waiting?.rebind(hand)
-      void attach({ catalog: frame, connection }).catch(() =>
-        socket.close(1011, 'the hand stream refused the catalog'),
-      )
-      void (async () => {
-        for await (const [, line] of tail(world, {
-          name: names.down,
-          runId: sessionId,
-          signal: stop.signal,
-          start: 0,
-        })) {
-          if (typeof line.brain === 'string') brain = line.brain
-          for (const sent of line.frames ?? []) if (socket.readyState === OPEN) socket.send(sent)
-        }
-      })()
-      return
+    if (!binary || typeof data === 'string') {
+      return socket.close(1003, 'hand wire requires zstd-stream binary frames')
     }
-    if (hand.brain) return hand.brain.receive(frame)
-    if (brain) up(brain, frame)
+    let decoded: string[]
+    try {
+      decoded = wireDecoder.decode(Remote.toBytes(data))
+    } catch (error) {
+      return socket.close(
+        1003,
+        (error instanceof Error ? error.message : String(error)).slice(0, 120),
+      )
+    }
+    for (const frame of decoded) {
+      if (!hand) {
+        hand = { connection, catalog: frame, send: sendWire, socket }
+        const waiting = parked.get(sessionId) ?? local.get(sessionId)?.brain
+        local.set(sessionId, hand)
+        waiting?.rebind(hand)
+        void attach({ catalog: frame, connection }).catch(() =>
+          socket.close(1011, 'the hand stream refused the catalog'),
+        )
+        void (async () => {
+          for await (const [, line] of tail(world, {
+            name: names.down,
+            runId: sessionId,
+            signal: stop.signal,
+            start: 0,
+          })) {
+            if (typeof line.brain === 'string') brain = line.brain
+            const frames = line.frames ?? []
+            if (frames.length > 0 && socket.readyState === OPEN) {
+              socket.send(wireEncoder.encodeBatch(frames))
+            }
+          }
+        })()
+        continue
+      }
+      if (hand.brain) hand.brain.receive(frame)
+      else if (brain) up(brain, frame)
+    }
   })
   const closed = () => {
     if (stop.signal.aborted) return
@@ -657,9 +706,14 @@ export function route(options: route.Options): route.ReturnType {
     )
       return upgrade((socket) => socket.close(1008, 'this hand token is not valid for the session'))
     if (admitted instanceof Response) return new Response(admitted.body, { status: 403 })
+    if (Remote.negotiateWireRequest(request) !== Remote.wireProtocol) {
+      return new Response('hand requires nanocode-wire: zstd-stream', { status: 426 })
+    }
     const world = await options.world()
-    return upgrade((socket) => serveSocket(world, admitted.sessionId, socket), {
-      maxPayload: options.maxFrameBytes ?? 1_048_576,
+    const maxFrameBytes = options.maxFrameBytes ?? 1_048_576
+    return upgrade((socket) => serveSocket(world, admitted.sessionId, socket, maxFrameBytes), {
+      headers: Remote.wireAccepted(request),
+      maxPayload: maxFrameBytes,
     })
   }
 

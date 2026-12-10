@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use nanocode::{
-    durability::{SessionStore, StoreError},
+    durability::{SessionStore, Sql, StoreError},
     gates::{
         Decided, Extract, Extracted, GateConfig, GateEffects, GateFactLog, GateFacts, GateLog,
         GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
@@ -211,7 +211,7 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     let opened: SharedGates = if SHARDED.get() {
         Arc::new(HostShards)
     } else if SOLE.get() {
-        Arc::new(SqlGates::sole(Arc::new(GateWorker::log())).await?)
+        Arc::new(SqlGates::sole(Arc::new(GateWorker::log()) as Arc<dyn Sql + Send + Sync>).await?)
     } else {
         log_store().await?
     };
@@ -224,7 +224,7 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
 // full module opens one. The gates module opens sole-writer and sharded hosts.
 #[cfg(feature = "full")]
 async fn log_store() -> Result<SharedGates, StoreError> {
-    Ok(Arc::new(SqlGates::log(Arc::new(GateWorker::log())).await?))
+    Ok(Arc::new(SqlGates::log(Arc::new(GateWorker::log()) as Arc<dyn Sql + Send + Sync>).await?))
 }
 
 #[cfg(not(feature = "full"))]

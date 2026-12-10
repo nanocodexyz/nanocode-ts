@@ -1548,7 +1548,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       limits: { maxMemoryBytes: workspaceMemoryBytes, ...workspace?.limits },
       ...(workspace?.psh ? { psh: workspace.psh } : {}),
       ...(python ? { python } : {}),
-      wasm: { interpreter },
+      ...(workspace?.interpreter === false
+        ? {}
+        : { wasm: { interpreter: workspace?.interpreter ?? interpreter } }),
     })
   }
 
@@ -1965,7 +1967,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     const memoryBudget = runtimeMemoryBudgetBytes
-    const runtime = await AgentRuntime.instantiate(wasm, sql, {
+    const runtime = await AgentRuntime.instantiate(app.module ?? wasm, sql, {
+      ...(app.resumeModule ? { resume_module: app.resumeModule } : {}),
       ...(openOptions.readOnly
         ? {}
         : { blobs: RemoteSql.blobs(() => ref.stub, { epoch: openOptions.epoch }) }),

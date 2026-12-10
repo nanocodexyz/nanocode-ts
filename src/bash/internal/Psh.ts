@@ -15,6 +15,7 @@ export type Instance = {
   current: Host | undefined
   exports: Exports
   failure: string | undefined
+  initialBytes: number
   module: WebAssembly.Module
   nextRequest: number
   procs: Map<number, Proc>
@@ -191,8 +192,19 @@ const text = new TextDecoder()
 
 const instances = new WeakMap<WebAssembly.Module, Promise<Instance>>()
 
+const ready = new WeakMap<WebAssembly.Module, Instance>()
+
+const releaseGrowthBytes = 16 * 1024 * 1024
+
+const maxRetainedScratch = 64 * 1024
+
 export class EngineError extends Error {
   override readonly name = 'Psh.EngineError'
+}
+
+export function peek(module: WebAssembly.Module): Instance | undefined {
+  const instance = ready.get(module)
+  return instance && instance.failure === undefined ? instance : undefined
 }
 
 export function load(module: WebAssembly.Module): Promise<Instance> {
@@ -202,6 +214,7 @@ export function load(module: WebAssembly.Module): Promise<Instance> {
   const instance = {
     current: undefined,
     failure: undefined,
+    initialBytes: 0,
     module,
     nextRequest: 1,
     procs: new Map(),
@@ -226,10 +239,15 @@ export function load(module: WebAssembly.Module): Promise<Instance> {
     if (version !== abiVersion)
       throw new EngineError('psh module has ABI ' + version + ', this glue ' + abiVersion)
     instance.exports.psh_init()
+    instance.initialBytes = instance.exports.memory.buffer.byteLength
+    ready.set(module, instance)
     return instance
   })
   instances.set(module, created)
-  created.catch(() => instances.delete(module))
+  created.catch(() => {
+    instances.delete(module)
+    ready.delete(module)
+  })
   return created
 }
 
@@ -254,6 +272,7 @@ export async function run(module: WebAssembly.Module, options: run.Options): Pro
   const instance = await load(module)
   if (instance.failure !== undefined) {
     instances.delete(module)
+    ready.delete(module)
     return run(module, options)
   }
 
@@ -481,6 +500,7 @@ function broken(module: WebAssembly.Module, instance: Instance, error: unknown):
     : 'psh stopped: ' + (instance.failure ?? error.message)
   instance.failure = message
   instances.delete(module)
+  ready.delete(module)
   for (const other of instance.shells.values()) wake(other)
   return spent ? memoryExceeded : new EngineError(message)
 }
@@ -491,14 +511,26 @@ function failed(instance: Instance): EngineError {
     : new EngineError(instance.failure)
 }
 
+function evictIfGrown(instance: Instance): boolean {
+  if (instance.shells.size > 0 || instance.procs.size > 0) return false
+  if (instance.exports.memory.buffer.byteLength <= instance.initialBytes + releaseGrowthBytes)
+    return false
+  if (ready.get(instance.module) === instance) {
+    ready.delete(instance.module)
+    instances.delete(instance.module)
+  }
+  return true
+}
+
 function release(instance: Instance, host: Host): void {
   for (const timer of host.timers) clearTimeout(timer)
   host.timers.clear()
   instance.shells.delete(host.id)
   if (instance.failure !== undefined) return
 
+  const grown = evictIfGrown(instance)
   const kept = host.options.kept
-  if (kept && host.finished && !kept.idle) {
+  if (!grown && kept && host.finished && !kept.idle) {
     kept.idle = host.id
     kept.instance = instance
     return
@@ -508,6 +540,8 @@ function release(instance: Instance, host: Host): void {
     instance.exports.psh_shell_free(host.id)
   } catch (error) {
     instance.failure = 'psh stopped: ' + (error instanceof Error ? error.message : String(error))
+    instances.delete(instance.module)
+    ready.delete(instance.module)
   }
 }
 
@@ -689,8 +723,12 @@ function writer() {
     if (at + length <= buffer.length) return
     const grown = new Uint8Array(Math.max(buffer.length * 2, at + length))
     grown.set(buffer.subarray(0, at))
-    buffer = scratch = grown
-    view = scratchView = new DataView(buffer.buffer)
+    buffer = grown
+    view = new DataView(buffer.buffer)
+    if (grown.length <= maxRetainedScratch) {
+      scratch = grown
+      scratchView = view
+    }
   }
   const u32 = (value: number) => {
     room(4)

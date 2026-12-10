@@ -1,4 +1,27 @@
 import * as Contracts from './Contracts.ts'
+import {
+  WIRE_HEADER,
+  WIRE_ZSTD_STREAM,
+  WireDecoder,
+  WireEncoder,
+  negotiateWire,
+  type WireFrameDecoder,
+  type WireFrameEncoder,
+} from './internal/ZstdStream.ts'
+
+export {
+  WIRE_HEADER as wireHeader,
+  WIRE_ZSTD_STREAM as wireProtocol,
+  WireDecoder,
+  WireEncoder,
+  negotiateWire,
+}
+export type { WireFrameDecoder, WireFrameEncoder }
+
+export type WirePair = {
+  decoder: WireFrameDecoder
+  encoder: WireFrameEncoder
+}
 
 export type Policy = {
   max_frame_bytes: number
@@ -12,6 +35,7 @@ export type Executor<S extends Contracts.MessageSocket = Contracts.MessageSocket
   readonly failure: string | undefined
   readonly parked: boolean
   readonly socket: S
+  readonly wire: WirePair
   cancel(id: number): void
   claim(owner: object): void
   disconnected(reason?: string): void
@@ -21,11 +45,12 @@ export type Executor<S extends Contracts.MessageSocket = Contracts.MessageSocket
   owns(owner: object): boolean
   park(reason?: string): void
   ready(): Promise<void>
-  rebind(socket: S, catalog: string): boolean
-  receive(data: unknown): void
+  rebind(socket: S, catalog: string, wire?: WirePair, extraFrames?: readonly string[]): boolean
+  receive(data: unknown, onFrame?: (frame: string) => void): string[]
   refuse(reason: string): void
   reject(reason: string): void
   release(): void
+  sendFrame(frame: string): void
 }
 
 export const handLeft = 4001
@@ -35,6 +60,8 @@ export const brainReplaced = 4002
 export const handAccepted = JSON.stringify({ type: 'ack', ids: [] })
 
 export const catalogHeader = 'nanocode-catalog'
+
+const WIRE_REQUIRED_ERROR = 'hand wire requires zstd-stream binary frames'
 
 export type HeldCatalog = {
   catalog_hash: string
@@ -47,13 +74,38 @@ export function toolsOnly(catalog: string): boolean {
 
 const encoder = new TextEncoder()
 
+function parseProtocols(request: Request): string[] {
+  return (request.headers.get('sec-websocket-protocol') ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean)
+}
+
+function setBinaryType(socket: unknown): void {
+  if (socket && typeof socket === 'object' && 'binaryType' in socket) {
+    try {
+      ;(socket as { binaryType: string }).binaryType = 'arraybuffer'
+    } catch {}
+  }
+}
+
+export function toBytes(data: ArrayBuffer | ArrayBufferView): Uint8Array {
+  if (data instanceof Uint8Array) return data
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  }
+  return new Uint8Array(data)
+}
+
 export function accept<S extends Contracts.MessageSocket>(
   socket: S,
   policy: Policy,
   held?: HeldCatalog,
+  wire?: WirePair,
 ): Executor<S> {
   validate(policy)
-  return create(socket, { held, listen: false, policy })
+  setBinaryType(socket)
+  return create(socket, { held, listen: false, policy, wire })
 }
 
 function hydrate(frame: string, held: HeldCatalog): string {
@@ -74,14 +126,24 @@ export function bearerProtocols(token: string): string[] {
   return ['bearer', token]
 }
 
+export function wireProtocols(token?: string): string[] {
+  return token ? ['bearer', token, WIRE_ZSTD_STREAM] : [WIRE_ZSTD_STREAM]
+}
+
 export function bearerToken(request: Request): string | undefined {
   const header = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1]
   if (header) return header
 
-  const [scheme, token] = (request.headers.get('sec-websocket-protocol') ?? '')
-    .split(',')
-    .map((value) => value.trim())
-  return scheme === 'bearer' && token ? token : undefined
+  const protocols = parseProtocols(request)
+  if (
+    protocols.length >= 2 &&
+    protocols[0] === 'bearer' &&
+    protocols[1] &&
+    protocols.slice(2).every((part) => part.toLowerCase() === WIRE_ZSTD_STREAM)
+  ) {
+    return protocols[1]
+  }
+  return undefined
 }
 
 export function bearerAccepted(request: Request): Record<string, string> {
@@ -90,9 +152,34 @@ export function bearerAccepted(request: Request): Record<string, string> {
     : {}
 }
 
+export function negotiateWireRequest(request: Request): typeof WIRE_ZSTD_STREAM | undefined {
+  const fromHeader = negotiateWire(request.headers.get(WIRE_HEADER))
+  if (fromHeader) return fromHeader
+  const protocols = parseProtocols(request)
+  if (protocols.some((part) => part.toLowerCase() === WIRE_ZSTD_STREAM)) {
+    return WIRE_ZSTD_STREAM
+  }
+  return undefined
+}
+
+export function wireAccepted(request: Request): Record<string, string> {
+  const headers: Record<string, string> = {
+    ...bearerAccepted(request),
+    [WIRE_HEADER]: WIRE_ZSTD_STREAM,
+  }
+  if (!('sec-websocket-protocol' in headers)) {
+    const protocols = parseProtocols(request)
+    if (protocols.some((part) => part.toLowerCase() === WIRE_ZSTD_STREAM)) {
+      headers['sec-websocket-protocol'] = WIRE_ZSTD_STREAM
+    }
+  }
+  return headers
+}
+
 export async function connect<S extends Contracts.MessageSocket>(
   open: (signal: AbortSignal) => Promise<S>,
   policy: Policy,
+  wire?: WirePair,
 ): Promise<Executor<S>> {
   validate(policy)
 
@@ -109,7 +196,8 @@ export async function connect<S extends Contracts.MessageSocket>(
   let executor: Executor<S> | undefined
   try {
     const socket = await Promise.race([open(controller.signal), deadline])
-    executor = create(socket, { listen: true, policy })
+    setBinaryType(socket)
+    executor = create(socket, { listen: true, policy, wire })
     await Promise.race([executor.ready(), deadline])
     return executor
   } catch (error) {
@@ -125,13 +213,22 @@ export function restore<S extends Contracts.MessageSocket>(
   options: restore.Options,
 ): Executor<S> {
   validate(options.policy)
-  return create(socket, { catalog: options.catalog, listen: false, policy: options.policy })
+  setBinaryType(socket)
+  return create(socket, {
+    catalog: options.catalog,
+    initialFrames: options.frames,
+    listen: false,
+    policy: options.policy,
+    wire: options.wire,
+  })
 }
 
 export declare namespace restore {
   type Options = {
     catalog: string
+    frames?: readonly string[] | undefined
     policy: Policy
+    wire?: WirePair | undefined
   }
 }
 
@@ -140,15 +237,21 @@ function create<S extends Contracts.MessageSocket>(
   options: {
     catalog?: string | undefined
     held?: HeldCatalog | undefined
+    initialFrames?: readonly string[] | undefined
     listen: boolean
     policy: Policy
+    wire?: WirePair | undefined
   },
 ): Executor<S> {
   const policy = options.policy
+  let wire: WirePair = options.wire ?? {
+    decoder: new WireDecoder(policy.max_frame_bytes),
+    encoder: new WireEncoder(),
+  }
   let catalog = options.catalog
   let catalogWaiter: { resolve(): void; reject(error: Error): void } | undefined
   let failure: string | undefined
-  let frames: string[] = []
+  let frames: string[] = options.initialFrames ? [...options.initialFrames] : []
   let owner: object | undefined
   let parked: ReturnType<typeof setTimeout> | undefined
   let queued: string[] = []
@@ -158,6 +261,15 @@ function create<S extends Contracts.MessageSocket>(
   const closed = new Promise<string>((resolve) => {
     close = resolve
   })
+
+  const disposeWire = (pair: WirePair) => {
+    try {
+      pair.encoder.dispose?.()
+    } catch {}
+    try {
+      pair.decoder.dispose?.()
+    } catch {}
+  }
 
   const catalogReady = (): Promise<void> => {
     if (catalog !== undefined) return Promise.resolve()
@@ -173,6 +285,7 @@ function create<S extends Contracts.MessageSocket>(
     if (parked !== undefined) clearTimeout(parked)
     parked = undefined
     queued = []
+    disposeWire(wire)
     close(reason)
 
     try {
@@ -184,6 +297,31 @@ function create<S extends Contracts.MessageSocket>(
     const pending = waiter
     waiter = undefined
     pending?.resolve({ closed: reason })
+  }
+
+  const deliver = (text: string, onFrame?: (frame: string) => void): string | undefined => {
+    if (failure !== undefined) return undefined
+    if (encoder.encode(text).byteLength > policy.max_frame_bytes) {
+      fail('remote code mode frame exceeds caller max_frame_bytes policy', 1009)
+      return undefined
+    }
+
+    if (catalog === undefined) {
+      catalog = options.held ? hydrate(text, options.held) : text
+      onFrame?.(catalog)
+      catalogWaiter?.resolve()
+      catalogWaiter = undefined
+      return catalog
+    }
+
+    onFrame?.(text)
+    frames.push(text)
+    const pending = waiter
+    if (pending) {
+      waiter = undefined
+      pending.resolve({ frames: frames.splice(0) })
+    }
+    return text
   }
 
   const executor: Executor<S> = {
@@ -199,6 +337,9 @@ function create<S extends Contracts.MessageSocket>(
     },
     get socket() {
       return socket
+    },
+    get wire() {
+      return wire
     },
 
     cancel(id) {
@@ -235,32 +376,28 @@ function create<S extends Contracts.MessageSocket>(
         case 'remote_send': {
           if (failure !== undefined) throw new Contracts.RemoteRefusalError(failure)
           const refused = new Set(request.refused)
+          const batch: string[] = []
+          for (const [index, frame] of (request.frames ?? []).entries()) {
+            if (!refused.has(index)) batch.push(frame)
+          }
 
           if (parked !== undefined) {
-            for (const [index, frame] of (request.frames ?? []).entries())
-              if (!refused.has(index)) queued.push(frame)
+            queued.push(...batch)
             return refused.size ? { refused: [...refused], reason: request.reason } : null
           }
 
-          let sent = 0
-          try {
-            for (const [index, frame] of (request.frames ?? []).entries())
-              if (!refused.has(index)) {
-                socket.send(frame)
-                sent++
-              }
-          } catch (error) {
-            if (sent === 0) {
+          if (batch.length > 0) {
+            try {
+              socket.send(wire.encoder.encodeBatch(batch))
+            } catch (error) {
               const reason = error instanceof Error ? error.message : String(error)
               executor.park(reason)
               if (parked !== undefined) {
-                for (const [index, frame] of (request.frames ?? []).entries())
-                  if (!refused.has(index)) queued.push(frame)
+                queued.push(...batch)
                 return refused.size ? { refused: [...refused], reason: request.reason } : null
               }
               throw new Contracts.RemoteRefusalError(reason)
             }
-            throw error
           }
           return refused.size ? { refused: [...refused], reason: request.reason } : null
         }
@@ -312,6 +449,9 @@ function create<S extends Contracts.MessageSocket>(
         return executor.disconnected(reason)
       if (parked !== undefined) return
       parked = setTimeout(() => executor.disconnected(reason), policy.timeout_ms)
+      if (typeof parked === 'object' && parked !== null && 'unref' in parked) {
+        ;(parked as { unref(): void }).unref()
+      }
     },
 
     async ready() {
@@ -334,18 +474,28 @@ function create<S extends Contracts.MessageSocket>(
       }
     },
 
-    rebind(next, frame) {
+    rebind(next, frame, nextWire, extraFrames) {
       if (failure !== undefined) return false
       if (parked !== undefined) clearTimeout(parked)
       parked = undefined
       socket = next
-      executor.receive(frame)
+      setBinaryType(socket)
+      const previousWire = wire
+      wire = nextWire ?? {
+        decoder: new WireDecoder(policy.max_frame_bytes),
+        encoder: new WireEncoder(),
+      }
+      if (previousWire !== wire) disposeWire(previousWire)
+      deliver(frame)
+      if (extraFrames) {
+        for (const extra of extraFrames) deliver(extra)
+      }
 
       const pending = queued
       queued = []
       for (let i = 0; i < pending.length; i++) {
         try {
-          next.send(pending[i]!)
+          next.send(wire.encoder.encodeOne(pending[i]!))
         } catch {
           queued = [...pending.slice(i), ...queued]
           return false
@@ -354,24 +504,28 @@ function create<S extends Contracts.MessageSocket>(
       return true
     },
 
-    receive(data) {
-      if (failure !== undefined) return
-      if (typeof data !== 'string') return fail('remote code mode requires JSON text frames', 1003)
-      if (encoder.encode(data).byteLength > policy.max_frame_bytes)
-        return fail('remote code mode frame exceeds caller max_frame_bytes policy', 1009)
-
-      if (catalog === undefined) {
-        catalog = options.held ? hydrate(data, options.held) : data
-        catalogWaiter?.resolve()
-        catalogWaiter = undefined
-        return
+    receive(data, onFrame) {
+      if (failure !== undefined) return []
+      if (!(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) {
+        fail(WIRE_REQUIRED_ERROR, 1003)
+        return []
       }
-
-      frames.push(data)
-      const pending = waiter
-      if (!pending) return
-      waiter = undefined
-      pending.resolve({ frames: frames.splice(0) })
+      let decoded: string[]
+      try {
+        decoded = wire.decoder.decode(toBytes(data))
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        const code = reason.includes('max_frame_bytes') ? 1009 : 1003
+        fail(reason, code)
+        return []
+      }
+      const delivered: string[] = []
+      for (const text of decoded) {
+        if (failure !== undefined) break
+        const resolved = deliver(text, onFrame)
+        if (resolved !== undefined) delivered.push(resolved)
+      }
+      return delivered
     },
 
     refuse(reason) {
@@ -384,6 +538,15 @@ function create<S extends Contracts.MessageSocket>(
 
     release() {
       owner = {}
+    },
+
+    sendFrame(frame) {
+      if (failure !== undefined) throw new Error(failure)
+      if (parked !== undefined) {
+        queued.push(frame)
+        return
+      }
+      socket.send(wire.encoder.encodeOne(frame))
     },
   }
 

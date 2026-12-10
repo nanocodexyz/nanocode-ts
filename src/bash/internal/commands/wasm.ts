@@ -10,6 +10,7 @@ import { decode, encode, fromBase64, parentOf, toBase64 } from '../Fs.ts'
 import { mkdirs } from './files.ts'
 import { wat2wasm } from './wat.ts'
 import { load, Refused, Trap, type HostFunction, type Live, type Loaded } from './engine.ts'
+import * as WasmModule from '../../../internal/WasmModule.ts'
 import type * as Wasm from '../../Wasm.ts'
 
 const SNAPSHOT_BYTES = 64 * 1024 * 1024
@@ -274,7 +275,14 @@ export async function compile(bytes: Uint8Array, options: Wasm.Options = {}): Pr
   const key =
     (await sha256(bytes)) + (options.force ? ':interpreter' : '') + ':' + options.memoryBytes
   const cached = MODULES.get(key)
-  if (cached && cached.interpreter === options.interpreter) return cached.loaded
+  const interpreter =
+    options.interpreter === undefined ? undefined : WasmModule.peek(options.interpreter)
+  if (
+    cached &&
+    (cached.interpreter === options.interpreter ||
+      (interpreter !== undefined && cached.interpreter === interpreter))
+  )
+    return cached.loaded
   let loaded: Loaded
   try {
     loaded = await load(bytes, options)
@@ -290,7 +298,11 @@ export async function compile(bytes: Uint8Array, options: Wasm.Options = {}): Pr
     MODULES.delete(oldest)
   }
   if (loaded.engine === 'interpreter' && bytes.length > INTERPRETED_CACHE_BYTES) return loaded
-  MODULES.set(key, { loaded, interpreter: options.interpreter })
+  const resolved =
+    options.interpreter === undefined
+      ? undefined
+      : (WasmModule.peek(options.interpreter) ?? options.interpreter)
+  MODULES.set(key, { loaded, interpreter: resolved })
   return loaded
 }
 

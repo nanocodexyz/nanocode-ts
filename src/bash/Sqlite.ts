@@ -1,3 +1,4 @@
+import * as WasmModule from '../internal/WasmModule.ts'
 import * as FileSystem from './FileSystem.ts'
 import { parentOf } from './internal/Fs.ts'
 
@@ -24,7 +25,7 @@ export type Driver = {
 
 export type Options = {
   driver?: Driver | (() => Promise<Driver>)
-  module?: WebAssembly.Module | (() => Promise<WebAssembly.Module>)
+  module?: WasmModule.Source
   unavailable?: string
 }
 
@@ -135,10 +136,7 @@ export async function loadDriver(options?: Options): Promise<Driver> {
   if (options?.unavailable) throw new Error(options.unavailable)
   if (options?.driver)
     return typeof options.driver === 'function' ? options.driver() : options.driver
-  if (options?.module) {
-    const mod = typeof options.module === 'function' ? await options.module() : options.module
-    return initSqlJsWithModule(mod)
-  }
+  if (options?.module) return initSqlJsWithModule(await WasmModule.resolve(options.module))
   defaultDriver ??= (async () => {
     const scope = globalThis as { location?: { href: string } }
     if (!scope.location) scope.location = { href: 'https://localhost/' }

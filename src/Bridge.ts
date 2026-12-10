@@ -16,6 +16,22 @@ function field(catalog: string, key: 'name' | 'runtime_id'): string | null {
   }
 }
 
+function dialRelay(address: string, token: string): WebSocket {
+  const node =
+    typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions
+      ?.node === 'string'
+  const socket = node
+    ? new (WebSocket as unknown as new (url: string, init: unknown) => WebSocket)(address, {
+        headers: {
+          authorization: `Bearer ${token}`,
+          [Remote.wireHeader]: Remote.wireProtocol,
+        },
+      })
+    : new WebSocket(address, Remote.wireProtocols(token))
+  socket.binaryType = 'arraybuffer'
+  return socket
+}
+
 export function relay(
   url: string,
   token: string,
@@ -36,7 +52,11 @@ export function relay(
   })
   const dial = (delay: number) => {
     if (signal.aborted) return
-    const socket = new WebSocket(address, Remote.bearerProtocols(token))
+    const socket = dialRelay(address, token)
+    const wire: Remote.WirePair = {
+      decoder: new Remote.WireDecoder(policy.max_frame_bytes),
+      encoder: new Remote.WireEncoder(),
+    }
     let cataloged = false
     const stop = () => {
       try {
@@ -47,15 +67,40 @@ export function relay(
     socket.addEventListener('message', (event) => {
       if (cataloged)
         return void (current?.executor.socket === socket && current.executor.receive(event.data))
-      if (typeof event.data !== 'string') return
+      if (!(event.data instanceof ArrayBuffer) && !ArrayBuffer.isView(event.data)) {
+        try {
+          socket.close(1003, 'hand wire requires zstd-stream binary frames')
+        } catch {}
+        return
+      }
+      let decoded: string[]
+      try {
+        decoded = wire.decoder.decode(Remote.toBytes(event.data))
+      } catch (error) {
+        try {
+          socket.close(
+            1003,
+            (error instanceof Error ? error.message : String(error)).slice(0, 120),
+          )
+        } catch {}
+        return
+      }
+      if (decoded.length === 0) return
       cataloged = true
-      const id = field(event.data, 'runtime_id')
-      if (current && id !== null && id === runtime && current.executor.rebind(socket, event.data))
+      const catalog = decoded[0]!
+      const extra = decoded.length > 1 ? decoded.slice(1) : undefined
+      const id = field(catalog, 'runtime_id')
+      if (
+        current &&
+        id !== null &&
+        id === runtime &&
+        current.executor.rebind(socket, catalog, wire, extra)
+      )
         return
       current?.executor.disconnected('the hand restarted')
-      const executor = Remote.restore(socket, { catalog: event.data, policy })
+      const executor = Remote.restore(socket, { catalog, frames: extra, policy, wire })
       runtime = id
-      current = { executor, name: field(event.data, 'name'), connection: crypto.randomUUID() }
+      current = { executor, name: field(catalog, 'name'), connection: crypto.randomUUID() }
       void executor.closed.then(() => lost(executor))
       onHand(current)
     })

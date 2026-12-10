@@ -108,6 +108,8 @@ export function build() {
           '--remap-path-prefix=' +
             (process.env.CARGO_HOME || join(homedir(), '.cargo')) +
             '=/cargo',
+          '-C target-feature=+simd128',
+          '-C link-arg=--merge-data-segments',
         ]
           .filter(Boolean)
           .join(' '),

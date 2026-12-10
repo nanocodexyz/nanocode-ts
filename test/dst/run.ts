@@ -16,6 +16,7 @@ type SeamName =
   | 'cross-provider'
   | 'isolate-oom'
   | 'pool-egress'
+  | 'wasm-emulators'
 
 function parseArgs(argv: readonly string[]): {
   seeds: number
@@ -49,7 +50,7 @@ function parseArgs(argv: readonly string[]): {
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2))
-  const [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11] = await Promise.all([
+  const [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12] = await Promise.all([
     import('./seam1-lease.ts'),
     import('./seam2-memory.ts'),
     import('./seam3-egress.ts'),
@@ -61,6 +62,7 @@ async function main(): Promise<void> {
     import('./seam9-cross-provider.ts'),
     import('./seam10-isolate-oom.ts'),
     import('./seam11-pool-egress.ts'),
+    import('./seam12-wasm-emulators.ts'),
   ])
 
   const seams: {
@@ -79,6 +81,7 @@ async function main(): Promise<void> {
     { name: 'cross-provider', salt: 9, run: s9.runSeam9 },
     { name: 'isolate-oom', salt: 10, run: s10.runSeam10 },
     { name: 'pool-egress', salt: 11, run: s11.runSeam11 },
+    { name: 'wasm-emulators', salt: 12, run: s12.runSeam12 },
   ]
 
   const selected = args.seam === 'all' ? seams : seams.filter((entry) => entry.name === args.seam)

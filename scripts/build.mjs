@@ -159,7 +159,7 @@ let previousBoard;
 try { previousBoard = readFileSync("dist/nanocode_board.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousBoard?.equals(boardBytes)) writeFileSync("dist/nanocode_board.wasm", boardBytes);
 
-const resume = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "resume", "--no-default-features", "--features", "resume-only", "--target-dir", "target/resume"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("-C link-arg=-zstack-size=262144") } });
+const resume = spawnSync("cargo", ["rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "resume", "--no-default-features", "--features", "resume-only", "--target-dir", "target/resume"], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_gates_only", "-C link-arg=-zstack-size=262144") } });
 if (resume.error) throw resume.error;
 if (resume.status !== 0) process.exit(resume.status ?? 1);
 optimize("target/resume/wasm32-unknown-unknown/resume/nanocode_wasm.wasm", "target/resume/wasm32-unknown-unknown/resume/nanocode_resume.opt.wasm", ["-Oz", "--converge", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
@@ -172,21 +172,21 @@ fetchCrates("interpreter");
 const interpreter = spawnSync("cargo", ["build", "--locked", "--offline", "--release", "--target", "wasm32-unknown-unknown", "--target-dir", "../target/interpreter"], { cwd: "interpreter", stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags() } });
 if (interpreter.error) throw interpreter.error;
 if (interpreter.status !== 0) process.exit(interpreter.status ?? 1);
-optimize("target/interpreter/wasm32-unknown-unknown/release/nanocode_interpreter.wasm", "target/interpreter/wasm32-unknown-unknown/release/nanocode_interpreter.opt.wasm");
+optimize("target/interpreter/wasm32-unknown-unknown/release/nanocode_interpreter.wasm", "target/interpreter/wasm32-unknown-unknown/release/nanocode_interpreter.opt.wasm", ["-Oz", "--converge", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
 const interpreterBytes = readFileSync("target/interpreter/wasm32-unknown-unknown/release/nanocode_interpreter.opt.wasm");
 let previousInterpreter;
 try { previousInterpreter = readFileSync("dist/interpreter.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousInterpreter?.equals(interpreterBytes)) writeFileSync("dist/interpreter.wasm", interpreterBytes);
 
 const psh = buildPsh();
-optimize(psh, "target/psh/psh.opt.wasm");
+optimize(psh, "target/psh/psh.opt.wasm", ["-Oz", "--converge", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
 const pshBytes = readFileSync("target/psh/psh.opt.wasm");
 let previousPsh;
 try { previousPsh = readFileSync("dist/psh.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previousPsh?.equals(pshBytes)) writeFileSync("dist/psh.wasm", pshBytes);
 
 process.env.NANOCODE_CC = pythonCompiler.path;
-optimize(buildPython(), "target/python/python.opt.wasm", ["-Oz"]);
+optimize(buildPython(), "target/python/python.opt.wasm", ["-Oz", "--strip-debug", "--strip-producers", "--low-memory-unused", "--zero-filled-memory", "--vacuum", "--dce", "--merge-blocks", "--reorder-locals"]);
 const { module: pythonBytes, image: pythonImage } = bakePython(readFileSync("target/python/python.opt.wasm"), { image: true });
 let previousPython;
 try { previousPython = readFileSync("dist/python.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }

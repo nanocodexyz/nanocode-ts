@@ -19,7 +19,9 @@ import * as Remote from '../Remote.ts'
 import * as Gateway from './Gateway.ts'
 import * as Journal from './Journal.ts'
 import * as Wasm from './Wasm.ts'
-import type * as FileSystem from '../bash/FileSystem.ts'
+import * as FileSystem from '../bash/FileSystem.ts'
+import * as InstructionsCache from '../internal/InstructionsCache.ts'
+import type * as WasmModule from '../internal/WasmModule.ts'
 import * as GitHub from '../bash/GitHub.ts'
 import type * as Python from '../bash/Python.ts'
 import * as Files from '../internal/Files.ts'
@@ -115,6 +117,67 @@ const setupOperations = new Set(['format', 'mws_claim', 'mws_put_record', 'mws_p
 
 const setupWrite = (transaction: Journal.Transaction) =>
   transaction.kind === 'log' && setupOperations.has(transaction.operation)
+
+const textEncoder = new TextEncoder()
+
+const textDecoder = new TextDecoder()
+
+async function ensureParentDirs(fs: FileSystem.FileSystem, target: string): Promise<void> {
+  const slash = target.lastIndexOf('/')
+  if (slash <= 0) return
+  const parts = target.slice(0, slash).split('/').filter(Boolean)
+  let current = ''
+  for (const part of parts) {
+    current += '/' + part
+    if (!(await fs.stat(current))) await fs.mkdir(current)
+  }
+}
+
+function lazyWorkspaceHost(
+  fs: FileSystem.FileSystem,
+  cwd: string,
+  loadShell: () => Promise<Contracts.WorkspaceHost>,
+): Contracts.WorkspaceHost {
+  const maxReadBytes = Math.floor((64 * 1024 * 1024) / 6)
+  const host: Contracts.WorkspaceHost = {
+    read: async (path) => {
+      const target = FileSystem.resolvePath(cwd, path)
+      const stat = await fs.stat(target)
+      if (!stat) return null
+      if (stat.kind !== 'file') throw new FileSystem.FsError('EISDIR', target)
+      if (stat.size > maxReadBytes) return (await loadShell()).read(path)
+      return textDecoder.decode(await fs.read(target))
+    },
+    write: async (path, contents) => {
+      const target = FileSystem.resolvePath(cwd, path)
+      await ensureParentDirs(fs, target)
+      await fs.write(target, textEncoder.encode(contents))
+      if (InstructionsCache.isInstructionFile(target)) InstructionsCache.invalidate(fs, target)
+    },
+    readBytes: (path) => fs.read(FileSystem.resolvePath(cwd, path)),
+    writeBytes: async (path, data, append) => {
+      const target = FileSystem.resolvePath(cwd, path)
+      await ensureParentDirs(fs, target)
+      await fs.write(target, data, append)
+      if (InstructionsCache.isInstructionFile(target)) InstructionsCache.invalidate(fs, target)
+    },
+    remove: async (path) => {
+      const target = FileSystem.resolvePath(cwd, path)
+      await fs.remove(target)
+      InstructionsCache.invalidate(fs, target)
+    },
+    run: async (request, signal) => (await loadShell()).run(request, signal),
+    wasm: async (request, signal) => {
+      const shell = await loadShell()
+      if (!shell.wasm) throw new Error('self workspace does not run WebAssembly')
+      return shell.wasm(request, signal)
+    },
+  }
+  InstructionsCache.attachAnchor(host, (path) =>
+    InstructionsCache.resolveAnchor(fs, FileSystem.resolvePath(cwd, path)),
+  )
+  return host
+}
 
 const handoffBytes = 64 * 1024 * 1024
 
@@ -304,7 +367,15 @@ export type Subscription = {
 
 function openSocket(url: string, signal: AbortSignal): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url)
+    const node =
+      typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions
+        ?.node === 'string'
+    const socket = node
+      ? new (WebSocket as unknown as new (url: string, init: unknown) => WebSocket)(url, {
+          headers: { [Remote.wireHeader]: Remote.wireProtocol },
+        })
+      : new WebSocket(url, Remote.wireProtocols())
+    socket.binaryType = 'arraybuffer'
     const fail = (reason: string) => {
       try {
         socket.close()
@@ -479,73 +550,83 @@ export function create(options: create.Options = {}): create.ReturnType {
       transaction: (kind, operation, statements, access) =>
         bound.journal.transaction(kind, operation, statements, access),
     }
+    const moduleSource: WasmModule.Source =
+      options.module ??
+      (options.codeMode === false && session.provider === 'claude' && !handed
+        ? Wasm.gates
+        : Wasm.load)
+    const resumeSource: WasmModule.Source | undefined =
+      options.resumeModule ?? (Wasm.hasResume() ? Wasm.resume : undefined)
     const runtime =
       reused?.runtime ??
-      (await AgentRuntime.instantiate(
-        await (
-          options.module ??
-          (options.codeMode === false && session.provider === 'claude' && !handed
-            ? Wasm.gates
-            : Wasm.load)
-        )(),
-        sql,
-        {
-          log_retained_turns: gates.retained_turns,
-          resume: true,
-          published: (events) => {
-            for (const logged of events) {
-              const call = modelCall(logged)
-              if (!call) continue
-              bound.counts.models.push(call)
-              bound.live({ type: 'usage', ...call })
-            }
-            bound.publish(events)
-          },
+      (await AgentRuntime.instantiate(moduleSource, sql, {
+        log_retained_turns: gates.retained_turns,
+        resume: true,
+        ...(resumeSource ? { resume_module: resumeSource } : {}),
+        published: (events) => {
+          for (const logged of events) {
+            const call = modelCall(logged)
+            if (!call) continue
+            bound.counts.models.push(call)
+            bound.live({ type: 'usage', ...call })
+          }
+          bound.publish(events)
         },
-      ))
+      }))
     runtime.reads(live === silentLive ? ['model.call.completed'] : 'all')
     const configuredFetch = options.sessionFetch?.(ctx.runId) ?? options.fetch
     const githubToken = options.github?.token
     const cellFetch = GitHub.wrap(Egress.guard(configuredFetch), {
       token: githubToken ? () => githubToken(ctx.runId) : undefined,
     })
-    const workspace =
+    const workspaceModules =
       reused || options.workspace === false
         ? undefined
-        : await Promise.all([
-            import('../bash/Bash.ts'),
-            import('../bash/Sources.ts'),
-            import('../bash/SqlFileSystem.ts'),
-          ])
+        : await Promise.all([import('../bash/Sources.ts'), import('../bash/SqlFileSystem.ts')])
     const files = reused
       ? reused.files
-      : workspace?.[2].create(sql, {
+      : workspaceModules?.[1].create(sql, {
           scope,
-          sources: workspace[1].create({
+          sources: workspaceModules[0].create({
             fetch: Egress.guard(),
             ...(githubToken ? { token: () => githubToken(ctx.runId) } : {}),
           }),
         })
     const workspaceOptions = options.workspace === false ? undefined : options.workspace
-    const shell =
-      !workspace || !files || options.workspace === false
+    const workspaceCwd = workspaceOptions?.cwd ?? '/workspace'
+    let shellPromise: Promise<Contracts.WorkspaceHost> | undefined
+    const loadShellHost = () => {
+      if (!shellPromise) {
+        shellPromise = (async () => {
+          const bashModule = await import('../bash/Bash.ts')
+          workspaceSetup.active = true
+          try {
+            const created = await bashModule.create({
+              fs: files!,
+              cwd: workspaceCwd,
+              python: workspaceOptions?.python ?? {},
+              ...(workspaceOptions?.files ? { files: workspaceOptions.files } : {}),
+              ...(workspaceOptions?.github ? { github: workspaceOptions.github } : {}),
+              ...(workspaceOptions?.psh ? { psh: workspaceOptions.psh } : {}),
+              ...(configuredFetch ? { fetch: cellFetch } : {}),
+            })
+            return created.workspace()
+          } finally {
+            workspaceSetup.active = false
+          }
+        })().catch((error: unknown) => {
+          shellPromise = undefined
+          throw error
+        })
+      }
+      return shellPromise
+    }
+    const workspaceHost: Contracts.WorkspaceHost | undefined =
+      !workspaceModules || !files || options.workspace === false
         ? undefined
-        : await (async () => {
-            workspaceSetup.active = true
-            try {
-              return await workspace[0].create({
-                fs: files,
-                cwd: workspaceOptions?.cwd ?? '/workspace',
-                python: workspaceOptions?.python ?? {},
-                ...(workspaceOptions?.files ? { files: workspaceOptions.files } : {}),
-                ...(workspaceOptions?.github ? { github: workspaceOptions.github } : {}),
-                ...(workspaceOptions?.psh ? { psh: workspaceOptions.psh } : {}),
-                ...(configuredFetch ? { fetch: cellFetch } : {}),
-              })
-            } finally {
-              workspaceSetup.active = false
-            }
-          })()
+        : workspaceOptions?.files
+          ? await loadShellHost()
+          : lazyWorkspaceHost(files, workspaceCwd, loadShellHost)
     const mcpServers = options.mcp?.servers ?? []
     const mcpFetch =
       options.mcp?.fetch?.(ctx.runId) ??
@@ -595,13 +676,13 @@ export function create(options: create.Options = {}): create.ReturnType {
               tools: definitions,
               ...(session.web_search === false ? { web_search: false } : {}),
               ...(mcpServers.length ? { mcp_servers: mcpServers } : {}),
-              ...(shell ? { workspace: shell.cwd } : {}),
-              ...((session.provider === 'codex' || session.provider === 'claude') && shell
-                ? { environment: { cwd: shell.cwd } }
+              ...(workspaceHost ? { workspace: workspaceCwd } : {}),
+              ...((session.provider === 'codex' || session.provider === 'claude') && workspaceHost
+                ? { environment: { cwd: workspaceCwd } }
                 : {}),
             },
             {
-              ...(shell ? { workspace: shell.workspace() } : {}),
+              ...(workspaceHost ? { workspace: workspaceHost } : {}),
               fetch: async (input, init) => {
                 await bound.journal.cover()
                 return cellFetch(input, init)
@@ -823,7 +904,7 @@ export function create(options: create.Options = {}): create.ReturnType {
         }
 
       const runtime = await AgentRuntime.instantiate(
-        await (options.module ?? Wasm.load)(),
+        options.module ?? Wasm.load,
         {
           sole_writer: true,
           transaction: (_kind, _operation, statements, access) =>
@@ -1182,7 +1263,8 @@ export declare namespace create {
       store?: Contracts.McpStore
     }
     model?: string
-    module?: () => Promise<WebAssembly.Module>
+    module?: WasmModule.Source
+    resumeModule?: WasmModule.Source
     name?: string
     promptImages?: (session: Session) => boolean
     provider?: Contracts.ModelProvider
@@ -1205,7 +1287,10 @@ export declare namespace create {
           cwd?: string
           files?: Record<string, string>
           github?: GitHub.Options
-          psh?: WebAssembly.Module | Promise<WebAssembly.Module>
+          psh?:
+            | WebAssembly.Module
+            | Promise<WebAssembly.Module>
+            | (() => Promise<WebAssembly.Module>)
           // python3's options: sci: PythonSci.local() runs scripts that import polars in this process.
           python?: Python.Options
         }
