@@ -327,12 +327,16 @@ export function pythonCommands(
       (sci.mode === 'all' || (mode !== 'version' && (await importsAny(ctx, mode, stdin, modules))))
     )
       return runSci(ctx, sci, run)
-    const compiled = await rustModule(options)
+    const resolved = peekRustModule(options)
+    const modulePromise = rustModule(options)
+    const eagerData =
+      resolved && !RustPython.needsImage(resolved) ? undefined : startPreparedData(options)
+    const compiled = await modulePromise
     if (!compiled) {
       ctx.stderr.write(NO_MODULE + '\n')
       return 126
     }
-    const missing = await rustImage(options, compiled)
+    const missing = await rustImage(options, compiled, eagerData)
     if (missing) {
       ctx.stderr.write(missing + '\n')
       return 126
@@ -443,19 +447,29 @@ async function packagedData(): Promise<Data | undefined> {
 }
 
 // Loads python.data once per module and isolate; a failed load is retried on the next run.
+function startPreparedData(options: PythonOptions): Promise<RustPython.PreparedImage | undefined> {
+  const promise = (async () => {
+    const data = await (typeof options.data === 'function'
+      ? options.data()
+      : (options.data ?? packagedData()))
+    return data ? RustPython.prepareImage(data) : undefined
+  })()
+  promise.catch(() => {})
+  return promise
+}
+
 function rustImage(
   options: PythonOptions,
   module: WebAssembly.Module,
+  prepared?: Promise<RustPython.PreparedImage | undefined>,
 ): Promise<string | undefined> {
   if (!RustPython.needsImage(module)) return Promise.resolve(undefined)
   let loading = imageLoads.get(module)
   if (!loading) {
     loading = (async () => {
-      const data = await (typeof options.data === 'function'
-        ? options.data()
-        : (options.data ?? packagedData()))
-      if (!data) return NO_IMAGE
-      await RustPython.provide(module, data)
+      const ready = await (prepared ?? startPreparedData(options))
+      if (!ready) return NO_IMAGE
+      await RustPython.provide(module, ready)
       return undefined
     })().catch(
       (error: unknown) =>
@@ -469,22 +483,17 @@ function rustImage(
   return loading
 }
 
-const moduleLoads = new WeakMap<() => Promise<WebAssembly.Module>, Promise<WebAssembly.Module>>()
+let packagedResolved: WebAssembly.Module | undefined
 
-function loadModule(load: () => Promise<WebAssembly.Module>): Promise<WebAssembly.Module> {
-  let loading = moduleLoads.get(load)
-  if (!loading) {
-    loading = load()
-    moduleLoads.set(load, loading)
-    loading.catch(() => moduleLoads.delete(load))
-  }
-  return loading
+function peekRustModule(options: PythonOptions): WebAssembly.Module | undefined {
+  if (options.module === false) return undefined
+  if (options.module) return WasmModule.peek(options.module)
+  return packagedResolved
 }
 
 function rustModule(options: PythonOptions): Promise<WebAssembly.Module | undefined> {
   if (options.module === false) return Promise.resolve(undefined)
-  if (options.module instanceof WebAssembly.Module) return Promise.resolve(options.module)
-  if (options.module) return loadModule(options.module)
+  if (options.module) return WasmModule.resolve(options.module)
   packagedRust.module ??= (async () => {
     const process = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } })
       .process
@@ -502,7 +511,9 @@ function rustModule(options: PythonOptions): Promise<WebAssembly.Module | undefi
     const compile = (
       WebAssembly as unknown as { compile(bytes: Uint8Array): Promise<WebAssembly.Module> }
     ).compile
-    return compile(bytes)
+    const mod = await compile(bytes)
+    packagedResolved = mod
+    return mod
   })().catch(() => undefined)
   return packagedRust.module
 }
@@ -1037,8 +1048,14 @@ async function executeRust(
       const ran = spawn(child)
       return cache?.missed() ? resumed(child, at, mark) : onward(child, at, ran)
     })
-  const hasSitecustomize =
-    (await ctx.fs.stat(sitePackages + '/sitecustomize.py').catch(() => undefined))?.kind === 'file'
+  await cache?.probe([ctx.cwd, sitePackages])
+  const siteCustomizePath = sitePackages + '/sitecustomize.py'
+  const cachedSite = cache?.hasFile(siteCustomizePath)
+  const hasSitecustomize = ctx.fs.sync
+    ? ctx.fs.sync.stat(siteCustomizePath)?.kind === 'file'
+    : cachedSite !== undefined
+      ? cachedSite
+      : (await ctx.fs.stat(siteCustomizePath).catch(() => undefined))?.kind === 'file'
   const forceSite =
     hasSitecustomize || (ctx.env['VIRTUAL_UID'] !== undefined && ctx.env['VIRTUAL_UID'] !== '0')
   let effectiveArgv: readonly string[] =
@@ -1055,7 +1072,6 @@ async function executeRust(
     tape.timeAt = 0
     return attempt()
   }
-  await cache?.probe([ctx.cwd, sitePackages])
   let ran = await attempt()
   for (;;) {
     if (cache?.missed()) {
@@ -1299,9 +1315,14 @@ async function runSci(
   run: Parameters<typeof executeRust>[2],
 ): Promise<number> {
   if (sci.module) {
-    const compiled =
-      sci.module instanceof WebAssembly.Module ? sci.module : await loadModule(sci.module)
-    const missing = await rustImage({ data: sci.data }, compiled)
+    const sciResolved = WasmModule.peek(sci.module)
+    const sciModulePromise = WasmModule.resolve(sci.module)
+    const sciEagerData =
+      sciResolved && !RustPython.needsImage(sciResolved)
+        ? undefined
+        : startPreparedData({ data: sci.data })
+    const compiled = await sciModulePromise
+    const missing = await rustImage({ data: sci.data }, compiled, sciEagerData)
     if (missing) {
       ctx.stderr.write(missing.replace('python.data', 'python-polars.data') + '\n')
       return 126

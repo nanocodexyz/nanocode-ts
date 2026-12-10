@@ -125,7 +125,25 @@ const instances = new WeakMap<WebAssembly.Module, Instance>()
 // file, so the blob stays here, compressed, once per isolate and outside every instance's memory. The
 // module's custom section names the python.data it needs: its SHA-256 and layout (scripts/python.mjs).
 // A module baked without an image keeps the blob in its own data custom section instead.
-export type Image = { base: number; bytes: Uint8Array; data: Uint8Array; length: number }
+export type Image = {
+  base: number
+  bytes: Uint8Array
+  data: Uint8Array
+  length: number
+  memory?: Uint8Array | undefined
+  memoryTimer?: ReturnType<typeof setTimeout> | undefined
+}
+
+export type PreparedImage = {
+  readonly base: number
+  readonly blob: Uint8Array
+  readonly bytes: Uint8Array
+  readonly digest: Uint8Array
+  readonly length: number
+  readonly memory: Promise<Uint8Array>
+}
+
+const memoryRetainMs = 15_000
 
 const imageSection = 'nanocode.python.image'
 
@@ -158,40 +176,107 @@ export function needsImage(module: WebAssembly.Module): boolean {
   return descriptor(module) !== undefined && !images.has(module)
 }
 
+type NodeZlib = {
+  gunzip(buffer: Uint8Array, callback: (error: Error | null, result: Uint8Array) => void): void
+}
+
+let nodeZlib: NodeZlib | null | undefined
+
+function getNodeZlib(): NodeZlib | null {
+  if (nodeZlib !== undefined) return nodeZlib
+  try {
+    const process = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } })
+      .process
+    const mod = process?.getBuiltinModule?.('node:zlib') as Partial<NodeZlib> | undefined
+    nodeZlib = typeof mod?.gunzip === 'function' ? (mod as NodeZlib) : null
+  } catch {
+    nodeZlib = null
+  }
+  return nodeZlib
+}
+
 async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
+  const zlib = getNodeZlib()
+  if (zlib) {
+    return new Promise<Uint8Array>((resolve, reject) => {
+      zlib.gunzip(bytes, (error, result) => {
+        if (error) reject(error)
+        else resolve(result)
+      })
+    })
+  }
   const stream = new Response(bytes as unknown as ArrayBuffer).body!.pipeThrough(
     new DecompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>,
   )
   return new Uint8Array(await new Response(stream).arrayBuffer())
 }
 
-export async function provide(
-  module: WebAssembly.Module,
-  data: Uint8Array | ArrayBuffer,
-): Promise<void> {
-  const wanted = descriptor(module)
-  if (!wanted || images.has(module)) return
+function retainMemory(image: Image, memory: Uint8Array): void {
+  image.memory = memory
+  if (image.memoryTimer !== undefined) clearTimeout(image.memoryTimer)
+  const timer = setTimeout(() => {
+    image.memory = undefined
+    image.memoryTimer = undefined
+  }, memoryRetainMs)
+  ;(timer as { unref?: () => void }).unref?.()
+  image.memoryTimer = timer
+}
+
+function isPrepared(value: Uint8Array | ArrayBuffer | PreparedImage): value is PreparedImage {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !(value instanceof Uint8Array) &&
+    !(value instanceof ArrayBuffer) &&
+    'memory' in value &&
+    'digest' in value
+  )
+}
+
+export function prepareImage(data: Uint8Array | ArrayBuffer): PreparedImage {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
-  const header = bytes.subarray(0, 8 + wanted.length)
-  if (header.length !== 56 || text.decode(header.subarray(0, 8)) !== imageMagic)
+  if (bytes.length < 56 || text.decode(bytes.subarray(0, 8)) !== imageMagic)
     throw new Error('it is not a python.data image of this format')
-  if (!header.subarray(8).every((byte, index) => byte === wanted[index]))
-    throw new Error('it belongs to another build of python.wasm')
-  const view = new DataView(header.buffer, header.byteOffset, header.length)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, 56)
+  const base = view.getUint32(40, true)
   const length = view.getUint32(44, true)
   const packed = view.getUint32(48, true)
   const blobLength = view.getUint32(52, true)
-  if (bytes.length !== header.length + packed + blobLength) throw new Error('it is truncated')
-  const memory = await gunzip(bytes.subarray(header.length, header.length + packed))
-  if (memory.length !== length) throw new Error('its memory image is corrupt')
-  // The blob is copied out so that the bytes it came in, with the image's gzip, can be collected.
-  const start = header.length + packed
-  const image = {
-    base: view.getUint32(40, true),
-    bytes: bytes.slice(header.length, start),
-    data: bytes.slice(start, start + blobLength),
+  if (bytes.length !== 56 + packed + blobLength) throw new Error('it is truncated')
+  const packedSlice = bytes.subarray(56, 56 + packed)
+  const memory = gunzip(packedSlice)
+  memory.catch(() => {})
+  return {
+    base,
+    blob: bytes.subarray(56 + packed, 56 + packed + blobLength),
+    bytes: packedSlice,
+    digest: bytes.subarray(8, 56),
     length,
+    memory,
   }
+}
+
+export async function provide(
+  module: WebAssembly.Module,
+  data: Uint8Array | ArrayBuffer | PreparedImage,
+): Promise<void> {
+  const wanted = descriptor(module)
+  if (!wanted || images.has(module)) return
+  const prepared = isPrepared(data) ? data : prepareImage(data)
+  if (
+    prepared.digest.length !== wanted.length ||
+    !prepared.digest.every((byte, index) => byte === wanted[index])
+  )
+    throw new Error('it belongs to another build of python.wasm')
+  const memory = await prepared.memory
+  if (memory.length !== prepared.length) throw new Error('its memory image is corrupt')
+  const image: Image = {
+    base: prepared.base,
+    bytes: prepared.bytes,
+    data: prepared.blob,
+    length: prepared.length,
+  }
+  retainMemory(image, memory)
   const instance = await instantiate(module, { image, memory })
   images.set(module, image)
   instances.set(module, instance)
@@ -465,7 +550,14 @@ async function instantiate(
   options.running?.add(state)
   try {
     if (image) {
-      const bytes = options.memory ?? (await gunzip(image.bytes))
+      let bytes = options.memory ?? image.memory
+      if (bytes) {
+        retainMemory(image, bytes)
+      } else {
+        bytes = await gunzip(image.bytes)
+        if (bytes.length !== image.length) throw new Error('its memory image is corrupt')
+        retainMemory(image, bytes)
+      }
       if (bytes.length !== image.length) throw new Error('its memory image is corrupt')
       new Uint8Array(state.exports.memory.buffer, image.base, bytes.length).set(bytes)
     }
@@ -484,6 +576,7 @@ export function layered(
   changes(): Changes
   fetch(): Promise<void>
   files: SyncFileSystem
+  hasFile(path: string): boolean | undefined
   missed(): boolean
   probe(dirs: readonly string[]): Promise<void>
   reset(): void
@@ -527,11 +620,19 @@ export function layered(
     return stats.get(path)?.kind
   }
   const listing = async (dirs: readonly string[]) => {
-    for (const dir of new Set(dirs)) {
-      if (!stats.has(dir)) keepStat(dir, await fs.stat(dir))
-      if (names.has(dir) || stats.get(dir)?.kind !== 'directory') continue
-      const children = await fs.list(dir)
-      if (fits(weight(children))) keepNames(dir, children)
+    const unique = [...new Set(dirs)]
+    const needStat = unique.filter((dir) => !stats.has(dir))
+    if (needStat.length) {
+      const found = await Promise.all(needStat.map((dir) => fs.stat(dir)))
+      for (let i = 0; i < needStat.length; i++) keepStat(needStat[i]!, found[i]!)
+    }
+    const needList = unique.filter((dir) => !names.has(dir) && stats.get(dir)?.kind === 'directory')
+    if (needList.length) {
+      const lists = await Promise.all(needList.map((dir) => fs.list(dir)))
+      for (let i = 0; i < needList.length; i++) {
+        const children = lists[i]!
+        if (fits(weight(children))) keepNames(needList[i]!, children)
+      }
     }
   }
   const absent = (path: string): boolean => {
@@ -699,8 +800,12 @@ export function layered(
       ),
     }),
     async fetch() {
-      for (const path of wanted.stat) keepStat(path, await fs.stat(path))
-      await listing([...wanted.stat].map(parentOf))
+      const statPaths = [...wanted.stat]
+      if (statPaths.length) {
+        const found = await Promise.all(statPaths.map((path) => fs.stat(path)))
+        for (let i = 0; i < statPaths.length; i++) keepStat(statPaths[i]!, found[i]!)
+      }
+      await listing(statPaths.map(parentOf))
       for (const path of wanted.list) {
         const up = parentOf(path)
         const siblings = path === '/' ? undefined : names.get(up)
@@ -710,9 +815,12 @@ export function layered(
         if (names.has(path)) continue
         const children = await fs.list(path)
         keepNames(path, children)
-        for (const name of children) {
-          const child = join(path, name)
-          if (!stats.has(child)) keepStat(child, await fs.stat(child))
+        const missing = children
+          .map((name) => join(path, name))
+          .filter((child) => !stats.has(child))
+        if (missing.length) {
+          const childStats = await Promise.all(missing.map((child) => fs.stat(child)))
+          for (let i = 0; i < missing.length; i++) keepStat(missing[i]!, childStats[i]!)
         }
       }
       for (const path of wanted.read) asked.add(suffixOf(path))
@@ -724,6 +832,13 @@ export function layered(
       }
       for (const set of Object.values(wanted)) set.clear()
       checked()
+    },
+    hasFile(path: string): boolean | undefined {
+      if (files.has(path)) return true
+      if (dirs.has(path) || hidden(path)) return false
+      if (stats.has(path)) return stats.get(path)?.kind === 'file'
+      if (absent(path)) return false
+      return undefined
     },
     files: {
       list,

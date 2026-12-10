@@ -744,8 +744,11 @@ function hostCall(
   }
 }
 
+const textDecoder = new TextDecoder()
+const textEncoder = new TextEncoder()
+
 function text(raw: Raw): string {
-  return new TextDecoder().decode(
+  return textDecoder.decode(
     new Uint8Array(raw.memory.buffer, raw.out_ptr() >>> 0, raw.out_len() >>> 0),
   )
 }
@@ -910,7 +913,7 @@ function interpret(state: Machine, bytes: Uint8Array, options: Wasm.Options): Lo
             writeSlot(view, slots + index * 8, type, args[index]),
           )
           state.thrown = undefined
-          const encoded = new TextEncoder().encode(name)
+          const encoded = textEncoder.encode(name)
           let used = Math.min(budget, SLICE)
           let status = guard(state, () =>
             withBytes(raw, encoded, (pointer) =>

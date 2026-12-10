@@ -10,26 +10,9 @@ import type * as Python from './Python.ts'
 import type * as Sqlite from './Sqlite.ts'
 import type * as VirtualNet from './VirtualNet.ts'
 import type * as Wasm from './Wasm.ts'
-import { decode, display, encode, parentOf, useCodec, type Codec } from './internal/Fs.ts'
+import { decode, display, encode, mkdirs, parentOf, useCodec, type Codec } from './internal/Fs.ts'
 import * as Psh from './internal/Psh.ts'
 import * as Shell from './internal/Shell.ts'
-import { awk } from './internal/commands/awk.ts'
-import { ccCommands } from './internal/commands/cc.ts'
-import { curl, wget } from './internal/commands/curl.ts'
-import { diffCommands } from './internal/commands/diff.ts'
-import { extraCommands } from './internal/commands/extra.ts'
-import { fileCommands, mkdirs } from './internal/commands/files.ts'
-import { gitCommands } from './internal/commands/git.ts'
-import { jq } from './internal/commands/jq.ts'
-import { openssl } from './internal/commands/openssl.ts'
-import { patch } from './internal/commands/patch.ts'
-import { pythonCommands } from './internal/commands/python.ts'
-import { sed } from './internal/commands/sed.ts'
-import { sqliteCommands } from './internal/commands/sqlite3.ts'
-import { systemCommands } from './internal/commands/system.ts'
-import { textCommands } from './internal/commands/text.ts'
-import { wasmCommands, wasmHost } from './internal/commands/wasm.ts'
-import { unzip, zip } from './internal/commands/zip.ts'
 
 export type { Limits } from './internal/Shell.ts'
 export type { Codec } from './internal/Fs.ts'
@@ -97,6 +80,7 @@ export type Result = {
 type EngineKept = {
   entries: [string, string][]
   held: Psh.Kept
+  token: object
 }
 
 type EngineOutcome = {
@@ -130,30 +114,231 @@ export const defaultLimits: Shell.Limits = {
   timeoutMs: 30_000,
 }
 
+function lazyGroup(
+  names: readonly string[],
+  load: () => Promise<Record<string, Command.Handler>>,
+): Record<string, Command.Handler> {
+  let pending: Promise<Record<string, Command.Handler>> | undefined
+  const resolve = () => {
+    if (!pending) {
+      pending = load().catch((error: unknown) => {
+        pending = undefined
+        throw error
+      })
+    }
+    return pending
+  }
+  const out: Record<string, Command.Handler> = {}
+  for (const name of names) out[name] = async (context) => (await resolve())[name]!(context)
+  return out
+}
+
+function lazyHandler(load: () => Promise<Command.Handler>): Command.Handler {
+  let pending: Promise<Command.Handler> | undefined
+  return async (context) => {
+    if (!pending) {
+      pending = load().catch((error: unknown) => {
+        pending = undefined
+        throw error
+      })
+    }
+    return (await pending)(context)
+  }
+}
+
+const fileCommandNames = [
+  'basename',
+  'cat',
+  'chgrp',
+  'chmod',
+  'chown',
+  'cp',
+  'dirname',
+  'du',
+  'find',
+  'ls',
+  'mkdir',
+  'mktemp',
+  'mv',
+  'readlink',
+  'realpath',
+  'rm',
+  'rmdir',
+  'stat',
+  'tee',
+  'touch',
+] as const
+
+const textCommandNames = [
+  'base64',
+  'cksum',
+  'clear',
+  'column',
+  'comm',
+  'cut',
+  'date',
+  'echo',
+  'egrep',
+  'expr',
+  'fgrep',
+  'fold',
+  'grep',
+  'head',
+  'hostname',
+  'nl',
+  'nproc',
+  'paste',
+  'printf',
+  'rev',
+  'seq',
+  'sha1sum',
+  'sha256sum',
+  'sha512sum',
+  'sleep',
+  'sort',
+  'tac',
+  'tail',
+  'tr',
+  'uname',
+  'uniq',
+  'wc',
+  'whoami',
+  'xargs',
+] as const
+
+const extraCommandNames = [
+  'bc',
+  'cmp',
+  'csplit',
+  'env',
+  'envsubst',
+  'expand',
+  'file',
+  'fmt',
+  'gunzip',
+  'gzip',
+  'hexdump',
+  'iconv',
+  'id',
+  'install',
+  'join',
+  'kill',
+  'ln',
+  'make',
+  'md5sum',
+  'numfmt',
+  'od',
+  'rg',
+  'shuf',
+  'split',
+  'strings',
+  'tar',
+  'time',
+  'timeout',
+  'tree',
+  'truncate',
+  'unexpand',
+  'which',
+  'xxd',
+  'yes',
+  'yq',
+  'zcat',
+] as const
+
+const systemCommandNames = [
+  'base32',
+  'dd',
+  'df',
+  'factor',
+  'free',
+  'less',
+  'more',
+  'nohup',
+  'printenv',
+  'ps',
+  'runuser',
+  'sponge',
+  'uuidgen',
+] as const
+
+const gitCommandNames = ['gh', 'git'] as const
+
+const wasmCommandNames = ['wasm', 'wasmtime'] as const
+
+const pythonCommandNames = ['pip', 'pip3', 'pytest', 'python', 'python3', 'uv', 'uvx'] as const
+
+const sqliteCommandNames = ['sqlite3'] as const
+
+const ccCommandNames = [
+  'ar',
+  'c++',
+  'c++filt',
+  'cc',
+  'clang',
+  'clang++',
+  'g++',
+  'gcc',
+  'nm',
+  'objcopy',
+  'objdump',
+  'ranlib',
+  'size',
+  'strip',
+  'wasm-ld',
+] as const
+
+const lazyAwk = lazyHandler(async () => (await import('./internal/commands/awk.ts')).awk)
+
 const builtinCommands: Record<string, Command.Handler> = {
-  ...fileCommands,
-  ...textCommands,
-  ...diffCommands,
-  ...extraCommands,
-  ...systemCommands,
-  ...gitCommands(),
-  ...wasmCommands(),
-  ...pythonCommands(),
-  ...sqliteCommands(),
-  ...ccCommands(),
-  sed,
-  awk,
-  mawk: awk,
-  nawk: awk,
-  jq,
-  curl,
-  wget,
-  ffmpeg: async (context) => (await import('./internal/commands/ffmpeg.ts')).ffmpeg(context),
-  openssl,
-  patch,
-  unzip,
-  zip,
-  wat2wasm: async (context) => (await import('./internal/commands/wat.ts')).wat(context),
+  ...lazyGroup(
+    fileCommandNames,
+    async () => (await import('./internal/commands/files.ts')).fileCommands,
+  ),
+  ...lazyGroup(
+    textCommandNames,
+    async () => (await import('./internal/commands/text.ts')).textCommands,
+  ),
+  ...lazyGroup(['diff'], async () => (await import('./internal/commands/diff.ts')).diffCommands),
+  ...lazyGroup(
+    extraCommandNames,
+    async () => (await import('./internal/commands/extra.ts')).extraCommands,
+  ),
+  ...lazyGroup(
+    systemCommandNames,
+    async () => (await import('./internal/commands/system.ts')).systemCommands,
+  ),
+  ...lazyGroup(gitCommandNames, async () =>
+    (await import('./internal/commands/git.ts')).gitCommands(),
+  ),
+  ...lazyGroup(wasmCommandNames, async () =>
+    (await import('./internal/commands/wasm.ts')).wasmCommands(),
+  ),
+  ...lazyGroup(pythonCommandNames, async () =>
+    (await import('./internal/commands/python.ts')).pythonCommands(),
+  ),
+  ...lazyGroup(sqliteCommandNames, async () =>
+    (await import('./internal/commands/sqlite3.ts')).sqliteCommands(),
+  ),
+  ...lazyGroup(ccCommandNames, async () =>
+    (await import('./internal/commands/cc.ts')).ccCommands(),
+  ),
+  sed: lazyHandler(async () => (await import('./internal/commands/sed.ts')).sed),
+  awk: lazyAwk,
+  mawk: lazyAwk,
+  nawk: lazyAwk,
+  jq: lazyHandler(async () => (await import('./internal/commands/jq.ts')).jq),
+  ...lazyGroup(['curl', 'wget'], async () => {
+    const mod = await import('./internal/commands/curl.ts')
+    return { curl: mod.curl, wget: mod.wget }
+  }),
+  ffmpeg: lazyHandler(async () => (await import('./internal/commands/ffmpeg.ts')).ffmpeg),
+  openssl: lazyHandler(async () => (await import('./internal/commands/openssl.ts')).openssl),
+  patch: lazyHandler(async () => (await import('./internal/commands/patch.ts')).patch),
+  ...lazyGroup(['unzip', 'zip'], async () => {
+    const mod = await import('./internal/commands/zip.ts')
+    return { unzip: mod.unzip, zip: mod.zip }
+  }),
+  wat2wasm: lazyHandler(async () => (await import('./internal/commands/wat.ts')).wat),
 }
 
 export const commandNames = Object.keys(builtinCommands).sort()
@@ -192,20 +377,39 @@ export async function create(options: create.Options = {}): Promise<Bash> {
   const commands: Map<string, Command.Handler> = new Map(
     Object.entries({
       ...builtinCommands,
-      ...(options.github ? gitCommands(options.github) : {}),
-      ...(options.wasm ? wasmCommands(options.wasm) : {}),
-      ...(options.sqlite ? sqliteCommands(options.sqlite) : {}),
-      ...(options.cc ? ccCommands(options.cc) : {}),
+      ...(options.github
+        ? lazyGroup(gitCommandNames, async () =>
+            (await import('./internal/commands/git.ts')).gitCommands(options.github),
+          )
+        : {}),
+      ...(options.wasm
+        ? lazyGroup(wasmCommandNames, async () =>
+            (await import('./internal/commands/wasm.ts')).wasmCommands(options.wasm),
+          )
+        : {}),
+      ...(options.sqlite
+        ? lazyGroup(sqliteCommandNames, async () =>
+            (await import('./internal/commands/sqlite3.ts')).sqliteCommands(options.sqlite),
+          )
+        : {}),
+      ...(options.cc
+        ? lazyGroup(ccCommandNames, async () =>
+            (await import('./internal/commands/cc.ts')).ccCommands(options.cc),
+          )
+        : {}),
       ...(options.python
-        ? pythonCommands(
-            options.python,
-            options.psh,
-            options.python.subprocess
-              ? { has: () => true, run: options.python.subprocess }
-              : {
-                  has: (name): boolean => commands.has(name) || Object.hasOwn(Shell.BUILTINS, name),
-                  run: (request) => spawned(request),
-                },
+        ? lazyGroup(pythonCommandNames, async () =>
+            (await import('./internal/commands/python.ts')).pythonCommands(
+              options.python,
+              options.psh,
+              options.python!.subprocess
+                ? { has: () => true, run: options.python!.subprocess }
+                : {
+                    has: (name): boolean =>
+                      commands.has(name) || Object.hasOwn(Shell.BUILTINS, name),
+                    run: (request) => spawned(request),
+                  },
+            ),
           )
         : {}),
       ...options.commands,
@@ -251,12 +455,12 @@ export async function create(options: create.Options = {}): Promise<Bash> {
     if (machine) return Promise.resolve()
     if (!dirsReady) {
       const targets = [...new Set([cwd, env.HOME, '/tmp'])]
-      dirsReady = (async () => {
-        for (const dir of targets) await mkdirs(fs, dir)
-      })().catch((error: unknown) => {
-        dirsReady = undefined
-        throw error
-      })
+      dirsReady = Promise.all(targets.map((dir) => mkdirs(fs, dir)))
+        .then(() => undefined)
+        .catch((error: unknown) => {
+          dirsReady = undefined
+          throw error
+        })
     }
     return dirsReady
   }
@@ -269,8 +473,10 @@ export async function create(options: create.Options = {}): Promise<Bash> {
     signal: AbortSignal
     stdin: Uint8Array
   }): Promise<{ status: number; stderr: Uint8Array; stdout: Uint8Array }> => {
-    await ensureDirs()
-    const engine = options.psh === undefined ? undefined : await WasmModule.resolve(options.psh)
+    const [, engine] = await Promise.all([
+      ensureDirs(),
+      options.psh === undefined ? Promise.resolve(undefined) : WasmModule.resolve(options.psh),
+    ])
     if (engine) {
       const ran = await Psh.run(engine, {
         commandFs: request.fs,
@@ -377,10 +583,12 @@ export async function create(options: create.Options = {}): Promise<Bash> {
       let directory: string
       let engine: WebAssembly.Module | undefined
       try {
-        await ensureDirs()
         directory =
           execOptions.cwd === undefined ? cwd : FileSystem.resolvePath(cwd, execOptions.cwd)
-        engine = options.psh === undefined ? undefined : await WasmModule.resolve(options.psh)
+        ;[, engine] = await Promise.all([
+          ensureDirs(),
+          options.psh === undefined ? Promise.resolve(undefined) : WasmModule.resolve(options.psh),
+        ])
       } catch (error) {
         cleanup()
         throw error
@@ -571,8 +779,16 @@ export async function create(options: create.Options = {}): Promise<Bash> {
           }
         },
         wasm: async (request, signal) => {
-          await ensureDirs()
-          return wasm(request, signal)
+          const [, hostFn] = await Promise.all([
+            ensureDirs(),
+            (wasm ??= import('./internal/commands/wasm.ts')
+              .then((mod) => mod.wasmHost(shell, options.wasm))
+              .catch((error: unknown) => {
+                wasm = undefined
+                throw error
+              })),
+          ])
+          return hostFn(request, signal)
         },
       }
       InstructionsCache.attachAnchor(host, (path) =>
@@ -581,7 +797,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
       return host
     },
   }
-  const wasm = wasmHost(shell, options.wasm)
+  let wasm: Promise<NonNullable<Contracts.WorkspaceHost['wasm']>> | undefined
   let kept: EngineKept | undefined
   let spare: { budget: { used: number; refused: boolean }; fs: FileSystem.FileSystem } | undefined
 
@@ -633,9 +849,13 @@ export async function create(options: create.Options = {}): Promise<Bash> {
               entry[0] === kept!.entries[index]![0] && entry[1] === kept!.entries[index]![1],
           )
         if (!same) {
-          if (kept) Psh.drop(kept.held)
-          kept = { entries, held: Psh.keep(settings) }
-          idle.register(shell, kept.held)
+          if (kept) {
+            idle.unregister(kept.token)
+            Psh.drop(kept.held)
+          }
+          const token = {}
+          kept = { entries, held: Psh.keep(settings), token }
+          idle.register(shell, kept.held, token)
         }
         settings.kept = kept!.held
         return await Psh.run(engine, settings)

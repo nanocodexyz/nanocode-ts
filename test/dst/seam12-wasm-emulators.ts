@@ -6,6 +6,7 @@ import * as MemoryFileSystem from '../../src/bash/MemoryFileSystem.ts'
 import * as Mount from '../../src/bash/Mount.ts'
 import * as SqlFileSystem from '../../src/bash/SqlFileSystem.ts'
 import * as Psh from '../../src/bash/internal/Psh.ts'
+import * as RustPython from '../../src/bash/internal/commands/rustpython.ts'
 import * as InstructionsCache from '../../src/internal/InstructionsCache.ts'
 import * as WasmModule from '../../src/internal/WasmModule.ts'
 import type * as Contracts from '../../src/Contracts.ts'
@@ -291,6 +292,91 @@ export async function runSeam12(seed: number): Promise<SeamResult> {
     trace.push('wasm-source:' + failTimes)
   }
 
+  {
+    assert.equal(Bash.commandNames.length, 144)
+    const sh = await Bash.create({ fs: MemoryFileSystem.create() })
+    const cmds = [
+      ['echo \'{"a":42}\' | jq .a', '42'],
+      ['printf "1 2\\n3 4\\n" | awk \'{s+=$1} END {print s}\'', '4'],
+      ['printf "hello" | sed "s/hello/world/"', 'world'],
+      ['printf "a\\nb\\n" | wc -l', '2'],
+      ['printf "hi" | base64', 'aGk='],
+    ] as const
+    const chosen = Array.from({ length: rng.int(3, 5) }, () => rng.pick(cmds))
+    const results = await Promise.all(chosen.map(([script]) => sh.exec(script)))
+    for (let i = 0; i < chosen.length; i++) {
+      assert.equal(results[i]!.exitCode, 0)
+      assert.equal(results[i]!.stdout.trim(), chosen[i]![1])
+    }
+    ops += chosen.length
+    trace.push('lazy-cmds:' + chosen.length)
+  }
+
+  {
+    let failFirstSchema = rng.bool()
+    const storage = new SimSqlStorage()
+    const { sql, ops: sqlOps } = makeTrackedSql(storage, {
+      failNext: () => {
+        if (failFirstSchema) {
+          failFirstSchema = false
+          return new Error('transient schema failure')
+        }
+        return undefined
+      },
+    })
+    const f1 = SqlFileSystem.create(sql, { scope: 'schema-1-' + seed })
+    const f2 = SqlFileSystem.create(sql, { scope: 'schema-2-' + seed })
+    const f3 = SqlFileSystem.create(sql, { scope: 'schema-3-' + seed })
+    try {
+      await f1.stat('/a')
+    } catch {
+      await f1.stat('/a')
+    }
+    await Promise.all([f2.stat('/b'), f3.stat('/c'), f1.write('/a', encoder.encode('ok'))])
+    const schemaCalls = sqlOps.filter((op) => op === 'files.schema').length
+    assert.ok(
+      schemaCalls <= 2,
+      'shared schemaReady must run files.schema once per SqlHost (plus at most 1 retry)',
+    )
+    const afterBefore = sqlOps.filter((op) => op === 'files.schema').length
+    const f4 = SqlFileSystem.create(sql, { scope: 'schema-4-' + seed })
+    await f4.stat('/d')
+    assert.equal(
+      sqlOps.filter((op) => op === 'files.schema').length,
+      afterBefore,
+      'later SqlFileSystem instances on the same SqlHost must reuse schemaReady',
+    )
+    ops += 5
+    trace.push('sql-schema:' + schemaCalls)
+  }
+
+  {
+    const base = MemoryFileSystem.create()
+    await base.mkdir('/home')
+    await base.mkdir('/home/user')
+    await base.mkdir('/usr')
+    await base.mkdir('/usr/local')
+    await base.mkdir('/usr/local/lib')
+    await base.mkdir('/usr/local/lib/python3.14')
+    await base.mkdir('/usr/local/lib/python3.14/site-packages')
+    const hasCustom = rng.bool()
+    if (hasCustom)
+      await base.write(
+        '/usr/local/lib/python3.14/site-packages/sitecustomize.py',
+        encoder.encode('x = 1\n'),
+      )
+    const cache = RustPython.layered(base, {
+      limits: Bash.defaultLimits,
+    })
+    await cache.probe(['/home/user', '/usr/local/lib/python3.14/site-packages'])
+    assert.equal(cache.missed(), false)
+    const found = cache.hasFile('/usr/local/lib/python3.14/site-packages/sitecustomize.py')
+    assert.equal(cache.missed(), false, 'hasFile must never mutate missed()')
+    assert.equal(found, hasCustom ? undefined : false)
+    ops += 3
+    trace.push('layered-hasFile:' + (hasCustom ? 1 : 0))
+  }
+
   return {
     ops,
     digest: trace.join('|'),
@@ -299,6 +385,9 @@ export async function runSeam12(seed: number): Promise<SeamResult> {
       'Bash.create executes 0 SQL ops until first exec and recovers cleanly from transient ensureDirs faults',
       'AGENTS.md TTL cache enforces strict cross-tenant isolation across Mount and SqlFileSystem scopes, singleflights bursts, preserves cache on unrelated writes, and invalidates immediately on instruction file mutations',
       'WasmModule.resolve singleflights concurrent callers, evicts rejected thunks for clean retry, and caches resolved modules for synchronous peek',
+      'lazy Bash command groups preserve all 144 command names and execute cleanly under concurrent first invocations',
+      'SqlFileSystem shares files.schema readiness per SqlHost and recovers cleanly from transient schema failures',
+      'RustPython.layered probe/hasFile checks absence without triggering missed() side effects',
     ],
   }
 }
