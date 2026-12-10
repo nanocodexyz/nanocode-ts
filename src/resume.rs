@@ -17,11 +17,11 @@ use nanocode::{
         prompt_id,
     },
 };
-use nanocode_turnlog::{EffectClass, Effects};
 use nanocode_durability_core::{
     Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
     StoreFuture,
 };
+use nanocode_turnlog::{EffectClass, Effects};
 use serde::Deserialize;
 
 #[link(wasm_import_module = "resume")]
@@ -206,8 +206,8 @@ enum Lean {
 }
 
 fn reader_store() -> Result<Arc<dyn GateStore>, String> {
-    let reader =
-        SqlGates::reader(Arc::new(HostSql) as Arc<dyn Sql + Send + Sync>).map_err(|error| error.to_string())?;
+    let reader = SqlGates::reader(Arc::new(HostSql) as Arc<dyn Sql + Send + Sync>)
+        .map_err(|error| error.to_string())?;
     Ok(Arc::new(reader))
 }
 

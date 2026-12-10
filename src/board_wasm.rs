@@ -1,9 +1,15 @@
 #[path = "wasm/board.rs"]
 mod board;
-#[expect(dead_code, reason = "the board module reaches the host through part of the bridge")]
+#[expect(
+    dead_code,
+    reason = "the board module reaches the host through part of the bridge"
+)]
 #[path = "wasm/bridge.rs"]
 mod bridge;
-#[expect(dead_code, reason = "the board module stores its log through WorkerStore only")]
+#[expect(
+    dead_code,
+    reason = "the board module stores its log through WorkerStore only"
+)]
 #[path = "wasm/store.rs"]
 mod store;
 

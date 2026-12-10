@@ -239,15 +239,19 @@ fn snapshot_rows_and_tip(
                 params: &head_params,
             },
         ];
-        let queries: &[Query<'_>] = if first { &both } else { std::slice::from_ref(&page_query) };
+        let queries: &[Query<'_>] = if first {
+            &both
+        } else {
+            std::slice::from_ref(&page_query)
+        };
         streamed(queries, |statement, columns| match statement {
             0 => {
                 seen += 1;
                 let digest = col(columns, 0)?;
                 let body = col(columns, 1)?;
-                let suffix = digest
-                    .get(prefix..)
-                    .ok_or_else(|| "a snapshot row's key is shorter than its session's".to_owned())?;
+                let suffix = digest.get(prefix..).ok_or_else(|| {
+                    "a snapshot row's key is shorter than its session's".to_owned()
+                })?;
                 last_key = Some(digest.to_vec());
                 assembler.row(suffix, body).map_err(|e| e.to_string())
             }
@@ -379,7 +383,8 @@ fn check_wire_chunk_roles(
         let Some(slice) = lengths.get(at..at + 4) else {
             return false;
         };
-        let len = u32::from_le_bytes(slice.try_into().unwrap()) as usize;
+        assert_eq!(slice.len(), 4);
+        let len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
         let Some(end) = start.checked_add(len) else {
             return false;
         };
@@ -399,7 +404,8 @@ fn wire_body_prefix_len(lengths: &[u8], first: usize, count: usize) -> Option<us
     for i in 0..count {
         let at = (first + i) * 4;
         let slice = lengths.get(at..at + 4)?;
-        let len = u32::from_le_bytes(slice.try_into().unwrap()) as usize;
+        assert_eq!(slice.len(), 4);
+        let len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
         if i > 0 {
             total = total.checked_add(1)?;
         }
@@ -589,7 +595,9 @@ fn render_spliced_direct(
         0 => &[],
         id => shipped(u64::from(id))?.bytes(),
     };
-    let records_at = block_count.checked_mul(FOLD_BLOCK)?.checked_add(FOLD_HEAD)?;
+    let records_at = block_count
+        .checked_mul(FOLD_BLOCK)?
+        .checked_add(FOLD_HEAD)?;
     let index_at = records_at.checked_add(records_len)?;
     let frames_at = index_at.checked_add(index_len)?;
     if frames_at.checked_add(frames_len) != Some(section.len()) {
@@ -930,7 +938,8 @@ fn text(bytes: &[u8], range: Range<usize>) -> Option<String> {
                             if !(0xDC00..=0xDFFF).contains(&lo) {
                                 return None;
                             }
-                            let cp = 0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00));
+                            let cp =
+                                0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00));
                             out.push(char::from_u32(cp)?);
                         } else if (0xDC00..=0xDFFF).contains(&hi) {
                             return None;
@@ -962,7 +971,14 @@ fn quoted(out: &mut Vec<u8>, s: &str) {
             0x0D => b"\\r",
             0x00..=0x1F => {
                 out.extend_from_slice(&bytes[start..i]);
-                out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]);
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ]);
                 start = i + 1;
                 continue;
             }
@@ -991,7 +1007,8 @@ fn parse_byte_vec(bytes: &[u8], range: Range<usize>) -> Option<Vec<u8>> {
 
 fn parse_request(bytes: &[u8]) -> Result<Request, String> {
     let trimmed = bytes.trim_ascii();
-    let fs = fields(trimmed, 0..trimmed.len()).ok_or_else(|| "invalid resume request".to_owned())?;
+    let fs =
+        fields(trimmed, 0..trimmed.len()).ok_or_else(|| "invalid resume request".to_owned())?;
     let prompt = field(&fs, "prompt")
         .and_then(|r| text(trimmed, r))
         .ok_or_else(|| "missing prompt".to_owned())?;
@@ -1314,8 +1331,8 @@ fn render(request: Request) -> Result<Outcome, String> {
     if state_bytes.len() < 8 {
         return Ok(Outcome::Declined(SHAPE));
     }
-    let skel_len = usize::try_from(u64::from_le_bytes(word(&state_bytes, 0)))
-        .map_err(|_| SHAPE.to_owned())?;
+    let skel_len =
+        usize::try_from(u64::from_le_bytes(word(&state_bytes, 0))).map_err(|_| SHAPE.to_owned())?;
     let Some(skel_end) = 8usize.checked_add(skel_len) else {
         return Ok(Outcome::Declined(SHAPE));
     };
@@ -1362,8 +1379,8 @@ fn render(request: Request) -> Result<Outcome, String> {
         .route
         .as_deref()
         .and_then(|bytes| std::str::from_utf8(bytes).ok());
-    let total_tokens = template.total_tokens_reminder
-        && route.is_none_or(total_tokens_reminder_model);
+    let total_tokens =
+        template.total_tokens_reminder && route.is_none_or(total_tokens_reminder_model);
     let identity = SubscriptionIdentity {
         install_id: template.install,
         account_uuid: template.account,

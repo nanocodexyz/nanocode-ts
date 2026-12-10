@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use super::bridge::HostFuture;
 use nanocode::{
     FunctionHandler, FunctionTool,
     tool_contract::{Tool, ToolContext},
 };
-use super::bridge::HostFuture;
 use nanocode_turnlog::EffectClass;
 use serde::Deserialize;
 use serde_json::{Value, json};

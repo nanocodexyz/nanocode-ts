@@ -123,7 +123,6 @@ fn call(op: u32, path: &[u8], data: &[u8], arg: u64) -> io::Result<Vec<u8>> {
     }))
 }
 
-/// One entry's stat as the host replies it; LSTAT does not follow a final symlink.
 fn stat(op: u32, path: &[u8]) -> io::Result<Stat> {
     let reply = call(op, path, &[], 0)?;
     let mut reader = Reader(&reply);

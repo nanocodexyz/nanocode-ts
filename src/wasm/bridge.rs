@@ -239,11 +239,7 @@ fn arm_timer(now: f64, deadline: f64) {
                     let _ = tx.send(());
                 }
             }
-            timers
-                .waiters
-                .values()
-                .map(|(dl, _)| *dl)
-                .reduce(f64::min)
+            timers.waiters.values().map(|(dl, _)| *dl).reduce(f64::min)
         });
         if let Some(next_dl) = next_deadline {
             arm_timer(now, next_dl);
@@ -336,8 +332,6 @@ pub fn encode_tag_f64(tag: OpTag, value: f64) -> Vec<u8> {
     bytes.extend_from_slice(&value.to_le_bytes());
     bytes
 }
-
-
 
 pub async fn request(request: Value) -> Reply {
     send_encoded(&request, None::<&[u8]>).await

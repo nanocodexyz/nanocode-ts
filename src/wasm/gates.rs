@@ -3,8 +3,8 @@ use std::sync::{Arc, OnceLock};
 use nanocode::{
     durability::{SessionStore, Sql, StoreError},
     gates::{
-        Decided, Extract, Extracted, GateConfig, GateFactLog, GateFacts, GateLog,
-        GateStateStore, Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
+        Decided, Extract, Extracted, GateConfig, GateFactLog, GateFacts, GateLog, GateStateStore,
+        Intended, Policy, SharedGates, Summarized, Tools, Used, Window,
         log::{
             AtRisk, Block, Codec, Dictionary, Key, LEVEL_MAX, Level, SqlGates, Status,
             ThinkingRetention,
@@ -12,12 +12,12 @@ use nanocode::{
     },
     tool_contract::ToolOutput,
 };
+use nanocode_sync::Atom;
 use nanocode_tool_host::{
     effects::{EffectGate, Recovered},
     embedded::HostFuture,
 };
 use nanocode_turnlog::{EffectClass, Effects};
-use nanocode_sync::Atom;
 use serde_json::value::RawValue;
 
 use super::{shard::HostShards, store::GateWorker};
@@ -219,12 +219,11 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     Ok(opened)
 }
 
-// A Postgres session may still hold only the turn log it started on, and
-// PgLegacyMigrator reads that log through nanocode's turn log, so only the
-// full module opens one. The gates module opens sole-writer and sharded hosts.
 #[cfg(feature = "full")]
 async fn log_store() -> Result<SharedGates, StoreError> {
-    Ok(Arc::new(SqlGates::log(Arc::new(GateWorker::log()) as Arc<dyn Sql + Send + Sync>).await?))
+    Ok(Arc::new(
+        SqlGates::log(Arc::new(GateWorker::log()) as Arc<dyn Sql + Send + Sync>).await?,
+    ))
 }
 
 #[cfg(not(feature = "full"))]
@@ -250,9 +249,9 @@ impl Gates {
             StoreError::Backend("the highest zstd level is not a level".to_owned())
         })?;
         let extract = Arc::new(HostExtract::default());
-        let effects = CODE_MODE_TOOLS
-            .iter()
-            .fold(Effects::builtin(), |e, name| e.declare(*name, EffectClass::None));
+        let effects = CODE_MODE_TOOLS.iter().fold(Effects::builtin(), |e, name| {
+            e.declare(*name, EffectClass::None)
+        });
         let tools = Arc::new(HostTools(Atom::new(effects)));
         let facts = GateFacts::new(GateConfig {
             store: store().await?,
@@ -333,11 +332,17 @@ impl Gates {
     }
 
     #[cfg(not(nanocode_gates_only))]
-    pub async fn log_query(&self, session_id: &str) -> Result<Arc<dyn nanocode::tool_contract::Tool>, StoreError> {
-        let sessions: Arc<dyn nanocode::log_query::GateSessions> = Arc::new(vec![session_id.to_owned()]);
+    pub async fn log_query(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<dyn nanocode::tool_contract::Tool>, StoreError> {
+        let sessions: Arc<dyn nanocode::log_query::GateSessions> =
+            Arc::new(vec![session_id.to_owned()]);
         let index = nanocode::log_query::GateLogIndex::new(store().await?, sessions)
             .with_extracts(Arc::new(Arc::clone(&self.extract) as Arc<dyn Extract>));
-        Ok(Arc::new(nanocode::log_query::LogQueryTools::allow_all(Arc::new(index)).into_tool()))
+        Ok(Arc::new(
+            nanocode::log_query::LogQueryTools::allow_all(Arc::new(index)).into_tool(),
+        ))
     }
 
     pub fn refused(what: &str) -> StoreError {

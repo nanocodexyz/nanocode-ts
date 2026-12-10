@@ -13,11 +13,11 @@ use nanocode::codex::transport::host::{
     HostFuture, HostHttpResponse, HostMessage, HostTransport, send_http, send_http_body,
 };
 use nanocode_http::layer::{BoxFuture, Error, Request, RequestBody, Response, Sender, origin};
-use nanocode_sync::StreamExt;
 use nanocode_http::{
     StatusCode,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
+use nanocode_sync::StreamExt;
 use serde_json::{Value, json};
 
 use super::bridge::{PushedBody, Reply, call, call_with_body};
@@ -123,8 +123,10 @@ async fn upload_body(upload: u32, body: RequestBody) {
         let written = match chunk {
             Ok(bytes) => call_with_body(json!({"op": "http_write", "upload": upload}), bytes).await,
             Err(error) => {
-                let _ = call(json!({"op": "http_abort", "upload": upload, "message": error.to_string()}))
-                    .await;
+                let _ = call(
+                    json!({"op": "http_abort", "upload": upload, "message": error.to_string()}),
+                )
+                .await;
                 return;
             }
         };
@@ -145,7 +147,11 @@ impl Drop for Body {
         if !self.eof {
             let id = self.id;
             super::bridge::spawn(async move {
-                let _ = super::bridge::call_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpClose, id)).await;
+                let _ = super::bridge::call_binary(super::bridge::encode_tag_u32(
+                    super::bridge::OpTag::HttpClose,
+                    id,
+                ))
+                .await;
             });
         }
     }
@@ -239,19 +245,23 @@ impl Sender for WorkerTransport {
             }
             .map_err(transport_layer_error)?;
             let id = serde_json::from_value(started["id"].clone()).map_err(layer_error)?;
-            let body = nanocode_sync::stream::try_unfold(Body { id, eof: false }, |mut body| async move {
-                let chunk = super::bridge::bytes_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpRead, body.id))
+            let body =
+                nanocode_sync::stream::try_unfold(Body { id, eof: false }, |mut body| async move {
+                    let chunk = super::bridge::bytes_binary(super::bridge::encode_tag_u32(
+                        super::bridge::OpTag::HttpRead,
+                        body.id,
+                    ))
                     .await
                     .map_err(transport_layer_error)?;
-                match chunk {
-                    Some(bytes) => Ok(Some((bytes, body))),
-                    None => {
-                        body.eof = true;
-                        drop(body);
-                        Ok(None)
+                    match chunk {
+                        Some(bytes) => Ok(Some((bytes, body))),
+                        None => {
+                            body.eof = true;
+                            drop(body);
+                            Ok(None)
+                        }
                     }
-                }
-            });
+                });
             Ok(Response::new(
                 status(&started).map_err(layer_error)?,
                 header_map(&started).map_err(layer_error)?,
