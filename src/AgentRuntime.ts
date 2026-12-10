@@ -499,7 +499,12 @@ function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
       })
     },
     chunkPut: (lo: number, hi: number, pointer: number, length: number) => {
-      chunks.set(key(lo, hi), getMem().subarray(pointer, pointer + length).slice())
+      chunks.set(
+        key(lo, hi),
+        getMem()
+          .subarray(pointer, pointer + length)
+          .slice(),
+      )
       return 1
     },
     chunkLength: (lo: number, hi: number) => {
@@ -572,7 +577,11 @@ async function localResumeEngine(module: WebAssembly.Module): Promise<Contracts.
   const resume = {
     sql: (pointer: number, length: number) => {
       if (!sql) throw new Error('the resume path reads SQL only while it renders')
-      reply = sql(mem().subarray(pointer, pointer + length).slice())
+      reply = sql(
+        mem()
+          .subarray(pointer, pointer + length)
+          .slice(),
+      )
       return reply.byteLength
     },
     sql_read: (pointer: number) => {
@@ -603,7 +612,9 @@ async function localResumeEngine(module: WebAssembly.Module): Promise<Contracts.
         mem().set(input, pointer)
         const at = wasm.resume(pointer, input.byteLength)
         const length = wasm.output_length()
-        return mem().subarray(at, at + length).slice()
+        return mem()
+          .subarray(at, at + length)
+          .slice()
       } finally {
         sql = undefined
         reply = new Uint8Array(0)
@@ -650,7 +661,12 @@ function engineHostImports(
       pusherOf().chunkRead(lo, hi, at, pointer, length),
     chunk_drop: (lo: number, hi: number) => pusherOf().chunkDrop(lo, hi),
     row_read: (key: number, keyLength: number, pointer: number, length: number) => {
-      const body = hostOf().rowRead?.(getMem().subarray(key, key + keyLength).slice(), length)
+      const body = hostOf().rowRead?.(
+        getMem()
+          .subarray(key, key + keyLength)
+          .slice(),
+        length,
+      )
       if (!body || body.byteLength !== length) return 0
       getMem().set(body, pointer)
       return 1
@@ -717,7 +733,12 @@ function engineHostImports(
       getMem().set(storedOf().get(setup)!, pointer)
     },
     snapshot_write: (setup: bigint, pointer: number, length: number) => {
-      storedOf().set(setup, getMem().subarray(pointer, pointer + length).slice())
+      storedOf().set(
+        setup,
+        getMem()
+          .subarray(pointer, pointer + length)
+          .slice(),
+      )
     },
   }
 }
@@ -763,7 +784,11 @@ export async function localEngine(
   const resume = {
     sql: (pointer: number, length: number) => {
       if (!sql) throw new Error('the resume path reads SQL only while it renders')
-      reply = sql(mem().subarray(pointer, pointer + length).slice())
+      reply = sql(
+        mem()
+          .subarray(pointer, pointer + length)
+          .slice(),
+      )
       return reply.byteLength
     },
     sql_read: (pointer: number) => {
@@ -808,7 +833,9 @@ export async function localEngine(
               const written = wasm.wire_encoder_encode!(handle, ptr, packed.length)
               const outPtr = wasm.wire_output_ptr!()
               const outLen = wasm.wire_output_len!()
-              const out = mem().subarray(outPtr, outPtr + outLen).slice()
+              const out = mem()
+                .subarray(outPtr, outPtr + outLen)
+                .slice()
               if (written < 0) throw new Error(fatalDecoder.decode(out))
               return out
             }
@@ -890,7 +917,9 @@ export async function localEngine(
         mem().set(input, pointer)
         const at = wasm.resume(pointer, input.byteLength)
         const length = wasm.output_length()
-        return mem().subarray(at, at + length).slice()
+        return mem()
+          .subarray(at, at + length)
+          .slice()
       } finally {
         sql = undefined
         reply = new Uint8Array(0)
@@ -1007,6 +1036,11 @@ async function create(
     resumeEngine: Contracts.Engine | undefined
     encoder: TextEncoder
     decoder: TextDecoder
+    delivered: Map<string, Contracts.ToolDelivery>
+    deliveries: Map<
+      string,
+      { reject(error: Error): void; resolve(delivery: Contracts.ToolDelivery): void }
+    >
     inflight: Map<number, () => void>
     sleeps: Set<number>
     bodies: Map<
@@ -1079,6 +1113,8 @@ async function create(
     resumeEngine: undefined as Contracts.Engine | undefined,
     encoder: sharedEncoder,
     decoder: sharedDecoder,
+    delivered: new Map<string, Contracts.ToolDelivery>(),
+    deliveries: new Map(),
     inflight: new Map<number, () => void>(),
     sleeps: new Set<number>(),
     bodies: new Map<
@@ -1401,15 +1437,26 @@ async function create(
           if (state.depth > 0) queueMicrotask(() => internal.completeOk(id, replyVal))
           else internal.completeOk(id, replyVal)
         }
+        const failTool = (error: unknown) => {
+          internal.completeError(id, error)
+          state.timings.record(names.host, performance.now() - started)
+        }
+        const settleTool = (called: unknown) => {
+          if (called !== Contracts.running) {
+            finishTool(called)
+            return
+          }
+          internal.awaitDelivery(context.call_id, controller.signal).then((delivery) => {
+            if (delivery.is_error) failTool(new Error(String(delivery.content)))
+            else finishTool(delivery.content)
+          }, failTool)
+        }
         try {
           const pending = state.options.tools.call(name, input, controller.signal, context)
           if (pending instanceof Promise) {
-            pending.then(finishTool, (error) => {
-              internal.completeError(id, error)
-              state.timings.record(names.host, performance.now() - started)
-            })
+            pending.then(settleTool, failTool)
           } else {
-            finishTool(pending)
+            settleTool(pending)
           }
         } catch (error) {
           state.timings.record(names.host, performance.now() - started)
@@ -1765,8 +1812,70 @@ async function create(
       return !state.stopped && state.inflight.has(id)
     },
 
+    awaitDelivery(callId: string, signal: AbortSignal): Promise<Contracts.ToolDelivery> {
+      const early = state.delivered.get(callId)
+      if (early) {
+        state.delivered.delete(callId)
+        return Promise.resolve(early)
+      }
+
+      return new Promise((resolve, reject) => {
+        const abort = () => {
+          state.deliveries.delete(callId)
+          reject(new Error(Contracts.stoppedToolCall))
+        }
+
+        if (signal.aborted) return abort()
+        signal.addEventListener('abort', abort, { once: true })
+        state.deliveries.set(callId, {
+          reject: (error) => {
+            signal.removeEventListener('abort', abort)
+            reject(error)
+          },
+          resolve: (delivery) => {
+            signal.removeEventListener('abort', abort)
+            resolve(delivery)
+          },
+        })
+      })
+    },
+
+    async recoverTool(id: number, request: any): Promise<unknown> {
+      const controller = new AbortController()
+      internal.onCancel(id, () => controller.abort())
+
+      const delivery = await (async (): Promise<Contracts.ToolDelivery | undefined> => {
+        const early = state.delivered.get(request.context.call_id)
+        if (early) {
+          state.delivered.delete(request.context.call_id)
+          return early
+        }
+
+        const recover = state.options.tools?.recover
+        if (!recover) return undefined
+        const value = await recover(request.name, controller.signal, request.context)
+        if (value === undefined) return undefined
+        if (value !== Contracts.running) return { call_id: request.context.call_id, content: value }
+        return internal.awaitDelivery(request.context.call_id, controller.signal)
+      })().catch(
+        (error): Contracts.ToolDelivery => ({
+          call_id: request.context.call_id,
+          content: error instanceof Error ? error.message : String(error),
+          is_error: true,
+        }),
+      )
+
+      if (!delivery) return { outcome: 'unknown' }
+      if (delivery.is_error) return { message: String(delivery.content), outcome: 'error' }
+      return { outcome: 'output', output: delivery.content ?? null }
+    },
+
     async execute(id: number, request: any): Promise<unknown> {
-      if (!internal.live(id) && (state.stopped || request.op !== 'tool_call')) return null
+      if (
+        !internal.live(id) &&
+        (state.stopped || (request.op !== 'tool_call' && request.op !== 'tool_recover'))
+      )
+        return null
       if (request.op.startsWith('remote_')) {
         if (!state.options.remote) throw new Error('remote executor is not configured')
         internal.onCancel(id, () => state.options.remote!.cancel(id))
@@ -2137,12 +2246,21 @@ async function create(
           state.counters.tool_calls++
           const controller = new AbortController()
           internal.onCancel(id, () => controller.abort())
-          const value = await state.options.tools.call(
+          const called = await state.options.tools.call(
             request.name,
             request.input,
             controller.signal,
             request.context,
           )
+          const value = await (async () => {
+            if (called !== Contracts.running) return called
+            const delivery = await internal.awaitDelivery(
+              request.context.call_id,
+              controller.signal,
+            )
+            if (delivery.is_error) throw new Error(String(delivery.content))
+            return delivery.content
+          })()
           if (typeof value === 'string') {
             const encoded = state.encoder.encode(value)
             return encodedReply(encoded.byteLength, (target) => {
@@ -2151,6 +2269,8 @@ async function create(
           }
           return value ?? null
         }
+        case 'tool_recover':
+          return internal.recoverTool(id, request)
         case 'file_read':
           return await internal.workspace().read(request.path)
         case 'file_exists':
@@ -3746,6 +3866,25 @@ async function create(
       return (await internal.command('import_events', { scope, after, events })) as number
     },
 
+    cancelToolCalls(): number {
+      const waiting = [...state.deliveries.values()]
+      state.deliveries.clear()
+      for (const entry of waiting) entry.reject(new Error(Contracts.stoppedToolCall))
+      return waiting.length
+    },
+
+    deliverToolResult(delivery: Contracts.ToolDelivery): boolean {
+      const waiting = state.deliveries.get(delivery.call_id)
+      if (!waiting) {
+        state.delivered.set(delivery.call_id, delivery)
+        return false
+      }
+
+      state.deliveries.delete(delivery.call_id)
+      waiting.resolve(delivery)
+      return true
+    },
+
     async cancel(
       scope: string,
       request_id: string,
@@ -4325,7 +4464,11 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
   const resumeImports = {
     sql: (pointer: number, length: number) => {
       if (!active.sql) throw new Error('the resume path reads SQL only while it renders')
-      active.reply = active.sql(mem().subarray(pointer, pointer + length).slice())
+      active.reply = active.sql(
+        mem()
+          .subarray(pointer, pointer + length)
+          .slice(),
+      )
       return active.reply.byteLength
     },
     sql_read: (pointer: number) => {
@@ -4408,7 +4551,9 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
           mem().set(input, pointer)
           const at = wasm.resume(pointer, input.byteLength)
           const length = wasm.output_length()
-          return mem().subarray(at, at + length).slice()
+          return mem()
+            .subarray(at, at + length)
+            .slice()
         } finally {
           active.sql = undefined
           active.reply = new Uint8Array(0)

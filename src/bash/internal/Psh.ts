@@ -194,6 +194,23 @@ const instances = new WeakMap<WebAssembly.Module, Promise<Instance>>()
 
 const ready = new WeakMap<WebAssembly.Module, Instance>()
 
+const trackedPsh = new Set<WeakRef<Instance>>()
+
+const trackedPshRefs = new WeakMap<Instance, WeakRef<Instance>>()
+
+export function retainedBytes(): number {
+  let total = 0
+  for (const ref of trackedPsh) {
+    const instance = ref.deref()
+    if (!instance) {
+      trackedPsh.delete(ref)
+      continue
+    }
+    total += instance.exports.memory.buffer.byteLength
+  }
+  return total
+}
+
 const releaseGrowthBytes = 16 * 1024 * 1024
 
 const maxRetainedScratch = 64 * 1024
@@ -241,6 +258,11 @@ export function load(module: WebAssembly.Module): Promise<Instance> {
     instance.exports.psh_init()
     instance.initialBytes = instance.exports.memory.buffer.byteLength
     ready.set(module, instance)
+    if (!trackedPshRefs.has(instance)) {
+      const ref = new WeakRef(instance)
+      trackedPshRefs.set(instance, ref)
+      trackedPsh.add(ref)
+    }
     return instance
   })
   instances.set(module, created)

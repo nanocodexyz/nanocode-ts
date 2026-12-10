@@ -808,7 +808,7 @@ type Carried = {
   dists: Map<string, [string, string, string]>
 }
 
-const carriedCache = new WeakMap<object, Carried>()
+const carriedCache = new WeakMap<object, Promise<Carried>>()
 
 async function carried(ctx: CommandContext): Promise<Carried> {
   const names = Object.values(carriedDists).map(([, module]) => module)
@@ -827,12 +827,16 @@ async function carried(ctx: CommandContext): Promise<Carried> {
   }
 }
 
-async function carriedOnce(ctx: CommandContext): Promise<Carried> {
-  const known = carriedCache.get(ctx.fs)
+function carriedOnce(ctx: CommandContext, cacheKey?: object): Promise<Carried> {
+  const key = cacheKey ?? ctx.fs
+  const known = carriedCache.get(key)
   if (known) return known
-  const found = await carried(ctx)
-  carriedCache.set(ctx.fs, found)
-  return found
+  const pending = carried(ctx).catch((error) => {
+    carriedCache.delete(key)
+    throw error
+  })
+  carriedCache.set(key, pending)
+  return pending
 }
 
 const downloads = new Map<string, Uint8Array>()
@@ -848,8 +852,10 @@ async function download(ctx: CommandContext, url: string): Promise<Uint8Array> {
   if (!response.ok)
     throw new CommandError('could not download ' + url + ': HTTP ' + response.status, 1)
   const data = new Uint8Array(await response.arrayBuffer())
-  if (data.length <= 16 * 1024 * 1024) {
-    while (downloadBytes + data.length > 64 * 1024 * 1024 && downloads.size) {
+  const maxCacheBytes = Math.min(64 * 1024 * 1024, Math.floor(ctx.limits.maxMemoryBytes / 4))
+  const maxEntryBytes = Math.min(16 * 1024 * 1024, Math.floor(maxCacheBytes / 2))
+  if (maxCacheBytes > 0 && data.length <= maxEntryBytes) {
+    while (downloadBytes + data.length > maxCacheBytes && downloads.size) {
       const [first, bytes] = downloads.entries().next().value!
       downloads.delete(first)
       downloadBytes -= bytes.length
@@ -1230,6 +1236,7 @@ async function install(
   wanted: string[],
   flags: Flags,
   extra?: readonly EmbeddedPackage[],
+  cacheKey?: object,
 ): Promise<number> {
   const fetch = ctx.fetch
   const say = (text: string) => {
@@ -1239,7 +1246,7 @@ async function install(
   const present = await installed(ctx.fs)
   const original = new Map(present)
   const pending = new Map<string, { top: boolean; unit: Unit }>()
-  const modules = await carriedOnce(ctx)
+  const modules = await carriedOnce(ctx, cacheKey)
   await stubCarried(ctx, modules, present)
   const queue: { requirement: Requirement; top: boolean }[] = []
   const done: string[] = []
@@ -1724,6 +1731,7 @@ export async function pip(
   ctx: CommandContext,
   args: string[],
   extra?: readonly EmbeddedPackage[],
+  cacheKey?: object,
 ): Promise<number> {
   const rest: string[] = []
   let command: string | undefined
@@ -1794,7 +1802,7 @@ export async function pip(
         'You must give at least one requirement to install (see "pip help install")',
         1,
       )
-    return install(ctx, specs, flags, extra)
+    return install(ctx, specs, flags, extra, cacheKey)
   }
   if (command === 'uninstall') {
     const present = await installed(ctx.fs)
@@ -1825,7 +1833,7 @@ export async function pip(
   }
   if (command === 'list' || command === 'freeze') {
     const present = await installed(ctx.fs)
-    const modules = await carriedOnce(ctx).catch(() => undefined)
+    const modules = await carriedOnce(ctx, cacheKey).catch(() => undefined)
     for (const [key, [name, , version]] of modules?.dists ?? [])
       if (!present.has(key)) present.set(key, { name, version, dir: '', requires: [] })
     for (const embedded of embeddedDistList(extra))

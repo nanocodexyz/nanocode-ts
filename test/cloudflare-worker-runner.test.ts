@@ -849,7 +849,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       const cleared = await fetch(worker.base + '/test/exec', {
         body: JSON.stringify({
           session,
-          statements: [['DELETE FROM nanocode_files']],
+          statements: [['DROP TABLE IF EXISTS nanocode_files']],
         }),
         headers: authHeaders,
         method: 'POST',
@@ -1086,10 +1086,11 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.equal(mintRes.status, 200)
     const minted = (await mintRes.json()) as { token: string }
 
-    const { onFrames, sendFrame, ws: handWs } = openHandSocket(
-      wsBase + '/sessions/' + session + '/hands/devbox',
-      minted.token,
-    )
+    const {
+      onFrames,
+      sendFrame,
+      ws: handWs,
+    } = openHandSocket(wsBase + '/sessions/' + session + '/hands/devbox', minted.token)
     const received: Record<string, unknown>[] = []
     await new Promise<void>((resolve, reject) => {
       handWs.addEventListener('open', () => resolve(), { once: true })

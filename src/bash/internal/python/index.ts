@@ -1,331 +1,418 @@
-import {
-  FsError,
-  normalize,
-  type FileStat,
-  type LinkStat,
-  type SyncFileSystem,
-} from '../../FileSystem.ts'
-import { encode, parentOf } from '../Fs.ts'
-import * as Bio from './bio.ts'
-import * as Crypto from './crypto.ts'
-import * as Extra from './extra.ts'
-import * as Gemmi from './gemmi.ts'
-import * as Lxml from './lxml.ts'
-import * as Pydantic from './pydantic.ts'
-import * as Pytest from './pytest.ts'
-import * as Rdkit from './rdkit.ts'
-import * as ScipyCore from './scipy-core.ts'
-import * as ScipyNum from './scipy-num.ts'
-import * as ScipyStats from './scipy-stats.ts'
-import * as Shapely from './shapely.ts'
+import { FsError, type FileStat, type SyncFileSystem } from '../../FileSystem.ts'
 
 export const sitePackages = '/usr/local/lib/python3.14/site-packages'
 
 export type EmbeddedPackage = {
-  aliases?: readonly string[] | undefined
-  files: Record<string, string>
-  name: string
-  summary: string
-  version: string
+  readonly aliases?: readonly string[] | undefined
+  readonly files: Record<string, string>
+  readonly name: string
+  readonly summary: string
+  readonly version: string
 }
 
-export const embeddedPackages: readonly EmbeddedPackage[] = [
+export type EmbeddedOverlay = SyncFileSystem & {
+  fetch(): Promise<boolean>
+  missed(): boolean
+}
+
+type LoaderState =
+  | { readonly kind: 'loaded'; readonly files: Record<string, string> }
+  | { readonly kind: 'loading'; readonly promise: Promise<Record<string, string>> }
+  | { readonly kind: 'unloaded' }
+
+type BuiltinSpec = {
+  readonly aliases?: readonly string[] | undefined
+  readonly deps?: readonly string[] | undefined
+  readonly entries: readonly string[]
+  readonly load: () => Promise<Record<string, string>>
+  readonly name: string
+  state: LoaderState
+  readonly summary: string
+  readonly version: string
+}
+
+const builtins: readonly BuiltinSpec[] = [
   {
-    aliases: ['pytest-json-ctrf'],
-    files: Pytest.files,
+    deps: ['pypdfium2'],
+    entries: ['pytest'],
+    load: () => import('./pytest.ts').then((mod) => mod.files),
     name: 'pytest',
-    summary: 'Embedded pytest test runner with --ctrf support',
-    version: '9.1.1',
+    state: { kind: 'unloaded' },
+    summary: 'pytest: simple powerful testing with Python',
+    version: '8.3.0',
   },
   {
-    files: { ...ScipyCore.files, ...ScipyStats.files, ...ScipyNum.files },
+    entries: ['scipy'],
+    load: async () => {
+      const [core, stats, num] = await Promise.all([
+        import('./scipy-core.ts'),
+        import('./scipy-stats.ts'),
+        import('./scipy-num.ts'),
+      ])
+      return { ...core.files, ...stats.files, ...num.files }
+    },
     name: 'scipy',
-    summary:
-      'Embedded numpy-backed SciPy core (stats, spatial, optimize, linalg, sparse, signal, integrate, interpolate, ndimage, special, io, fft, cluster)',
-    version: '1.16.1',
+    state: { kind: 'unloaded' },
+    summary: 'Fundamental algorithms for scientific computing in Python',
+    version: '1.14.0',
   },
   {
     aliases: ['pycryptodome', 'pycryptodomex'],
-    files: Crypto.files,
+    entries: ['Crypto', '_nanocode_crypto.py', 'cryptography'],
+    load: () => import('./crypto.ts').then((mod) => mod.files),
     name: 'cryptography',
-    summary: 'Embedded pure-Python cryptography and PyCryptodome (Crypto) primitives',
-    version: '44.0.0',
+    state: { kind: 'unloaded' },
+    summary: 'cryptography provides cryptographic recipes and primitives to Python developers',
+    version: '43.0.0',
   },
   {
-    files: Lxml.files,
+    entries: ['lxml'],
+    load: () => import('./lxml.ts').then((mod) => mod.files),
     name: 'lxml',
-    summary: 'Embedded lxml.etree and lxml.html over stdlib XML/HTML parsers',
-    version: '6.0.0',
+    state: { kind: 'unloaded' },
+    summary: 'Powerful and Pythonic XML processing library',
+    version: '5.3.0',
   },
   {
-    files: Bio.files,
+    entries: ['Bio'],
+    load: () => import('./bio.ts').then((mod) => mod.files),
     name: 'biopython',
-    summary: 'Embedded Bio.PDB, Bio.Seq, Bio.SeqIO, Bio.SeqUtils and Bio.Align',
-    version: '1.85',
+    state: { kind: 'unloaded' },
+    summary: 'Freely available tools for computational molecular biology',
+    version: '1.84',
   },
   {
     aliases: ['rdkit-pypi'],
-    files: Rdkit.files,
+    entries: ['rdkit'],
+    load: () => import('./rdkit.ts').then((mod) => mod.files),
     name: 'rdkit',
-    summary:
-      'Embedded pure-Python rdkit.Chem V2000 MOL parser, SMARTS matcher, and rdMolTransforms',
-    version: '2024.09.1',
+    state: { kind: 'unloaded' },
+    summary: 'A collection of cheminformatics and machine-learning software',
+    version: '2024.3.5',
   },
   {
-    files: Shapely.files,
+    entries: ['shapely'],
+    load: () => import('./shapely.ts').then((mod) => mod.files),
     name: 'shapely',
-    summary: 'Embedded 2D computational geometry (Point, LineString, Polygon, STRtree)',
-    version: '2.1.2',
+    state: { kind: 'unloaded' },
+    summary: 'Manipulation and analysis of geometric objects',
+    version: '2.0.6',
   },
   {
-    files: Gemmi.files,
+    entries: ['gemmi'],
+    load: () => import('./gemmi.ts').then((mod) => mod.files),
     name: 'gemmi',
-    summary: 'Embedded CIF reader and crystallographic unit cell symmetry expander',
-    version: '0.7.5',
+    state: { kind: 'unloaded' },
+    summary: 'Library for structural biology',
+    version: '0.6.7',
   },
   {
     aliases: ['pydantic-core'],
-    files: Pydantic.files,
+    entries: ['pydantic', 'pydantic_core'],
+    load: () => import('./pydantic.ts').then((mod) => mod.files),
     name: 'pydantic',
-    summary: 'Embedded pure-Python Pydantic v2 and pydantic_core shim',
-    version: '2.10.6',
+    state: { kind: 'unloaded' },
+    summary: 'Data validation using Python type hints',
+    version: '2.9.0',
   },
   {
-    aliases: [
-      'orjson',
-      'psutil',
+    aliases: ['orjson', 'psutil', 'pytest-asyncio', 'rtree', 'statsmodels'],
+    entries: [
+      '_nanocode_curl_adapter.py',
+      '_nanocode_site_hooks.py',
+      '_nanocode_site_hooks_impl.py',
+      'ctypes.py',
+      'curses',
+      'fcntl.py',
+      'grp.py',
+      'mmap.py',
+      'orjson.py',
+      'psutil.py',
+      'pwd.py',
+      'pypdfium2',
+      'pytest_asyncio',
+      'resource.py',
       'rtree',
+      'sitecustomize.py',
+      'ssl.py',
       'statsmodels',
-      'pytest-asyncio',
-      'pytest-subtests',
-      'pytest-timeout',
-      'pytest-xdist',
+      'termios.py',
+      'tty.py',
     ],
-    files: Extra.files,
+    load: () => import('./extra.ts').then((mod) => mod.files),
     name: 'pypdfium2',
-    summary: 'Embedded pypdfium2, psutil, rtree and statsmodels.stats.multitest shims',
+    state: { kind: 'unloaded' },
+    summary: 'Python bindings to PDFium',
     version: '4.30.0',
   },
 ]
 
-function normalizeDist(name: string): string {
-  return name.toLowerCase().replace(/[-_.]+/g, '-')
-}
+const builtinByName = new Map<string, BuiltinSpec>()
+const builtinByEntry = new Map<string, BuiltinSpec>()
+const rootNames: string[] = []
 
-function distDirName(name: string, version: string): string {
-  return name.replace(/[-_.]+/g, '_') + '-' + version + '.dist-info'
-}
-
-type VirtualTree = {
-  dirs: Map<string, string[]>
-  dists: Map<string, { name: string; summary: string; version: string }>
-  encoded: Map<string, Uint8Array>
-  files: Map<string, string>
-}
-
-let cachedTree: VirtualTree | undefined
-const cachedExtraTrees = new WeakMap<readonly EmbeddedPackage[], VirtualTree>()
-
-function readVirtual(vt: VirtualTree, path: string): Uint8Array | undefined {
-  let data = vt.encoded.get(path)
-  if (data !== undefined) return data
-  const body = vt.files.get(path)
-  if (body === undefined) return undefined
-  data = encode(body)
-  vt.encoded.set(path, data)
-  return data
-}
-
-function buildTree(packages: readonly EmbeddedPackage[]): VirtualTree {
-  const files = new Map<string, string>()
-  const encoded = new Map<string, Uint8Array>()
-  const dirSets = new Map<string, Set<string>>()
-  const dists = new Map<string, { name: string; summary: string; version: string }>()
-
-  const registerFile = (fullPath: string, body: string) => {
-    const clean = normalize(fullPath)
-    files.set(clean, body)
-    let cur = clean
-    for (;;) {
-      const parent = parentOf(cur)
-      if (parent === cur) break
-      const name = cur.slice(parent === '/' ? 1 : parent.length + 1)
-      let set = dirSets.get(parent)
-      if (!set) {
-        set = new Set<string>()
-        dirSets.set(parent, set)
-      }
-      set.add(name)
-      cur = parent
-    }
+for (const spec of builtins) {
+  builtinByName.set(spec.name, spec)
+  for (const entry of spec.entries) {
+    builtinByEntry.set(entry, spec)
+    const root = entry.endsWith('.py') ? entry.slice(0, -3) : entry
+    if (!root.startsWith('_')) rootNames.push(root)
   }
+}
 
-  for (const pkg of packages) {
-    const meta = { name: pkg.name, summary: pkg.summary, version: pkg.version }
-    dists.set(normalizeDist(pkg.name), meta)
-    const distDir = sitePackages + '/' + distDirName(pkg.name, pkg.version)
-    registerFile(
-      distDir + '/METADATA',
+export function embeddedRootNames(): readonly string[] {
+  return rootNames
+}
+
+function addWithDeps(spec: BuiltinSpec, into: Set<BuiltinSpec>): void {
+  if (into.has(spec)) return
+  into.add(spec)
+  for (const dep of spec.deps ?? []) {
+    const target = builtinByName.get(dep)
+    if (target) addWithDeps(target, into)
+  }
+}
+
+function loadSpec(spec: BuiltinSpec): Promise<Record<string, string>> {
+  if (spec.state.kind === 'loaded') return Promise.resolve(spec.state.files)
+  if (spec.state.kind === 'loading') return spec.state.promise
+  const promise = spec.load().then(
+    (files) => {
+      spec.state = { files, kind: 'loaded' }
+      return files
+    },
+    (error) => {
+      spec.state = { kind: 'unloaded' }
+      throw error
+    },
+  )
+  spec.state = { kind: 'loading', promise }
+  return promise
+}
+
+export async function preloadEmbedded(hints: Iterable<string>): Promise<void> {
+  const targets = new Set<BuiltinSpec>()
+  for (const hint of hints) {
+    const spec =
+      builtinByEntry.get(hint) ??
+      builtinByEntry.get(hint + '.py') ??
+      builtinByName.get(normalizeKey(hint))
+    if (spec && spec.state.kind !== 'loaded') addWithDeps(spec, targets)
+  }
+  if (!targets.size) return
+  await Promise.all([...targets].map(loadSpec))
+}
+
+const encoder = new TextEncoder()
+const overlayMtime = 1700000000000
+const sitePrefix = sitePackages + '/'
+
+type Tree = {
+  readonly dirs: Map<string, Set<string>>
+  readonly files: Map<string, Uint8Array>
+  readonly indexed: Set<BuiltinSpec>
+}
+
+function ensureDir(dirs: Map<string, Set<string>>, dir: string): void {
+  let cur = dir
+  while (cur && cur !== '/') {
+    if (!dirs.has(cur)) dirs.set(cur, new Set())
+    const slash = cur.lastIndexOf('/')
+    const parent = slash <= 0 ? '/' : cur.slice(0, slash)
+    const name = cur.slice(slash + 1)
+    let children = dirs.get(parent)
+    if (!children) {
+      children = new Set()
+      dirs.set(parent, children)
+    }
+    children.add(name)
+    cur = parent
+  }
+}
+
+function addFile(tree: Tree, full: string, content: string): void {
+  tree.files.set(full, encoder.encode(content))
+  const slash = full.lastIndexOf('/')
+  const dir = slash <= 0 ? '/' : full.slice(0, slash)
+  const name = full.slice(slash + 1)
+  ensureDir(tree.dirs, dir)
+  tree.dirs.get(dir)!.add(name)
+}
+
+function indexFiles(tree: Tree, files: Record<string, string>): void {
+  for (const [rel, content] of Object.entries(files)) addFile(tree, sitePrefix + rel, content)
+}
+
+function addDistInfo(
+  tree: Tree,
+  pkg: {
+    readonly aliases?: readonly string[] | undefined
+    readonly name: string
+    readonly summary: string
+    readonly version: string
+  },
+): void {
+  const distName = pkg.name.replace(/-/g, '_')
+  const dist = sitePrefix + distName + '-' + pkg.version + '.dist-info'
+  addFile(
+    tree,
+    dist + '/METADATA',
+    'Metadata-Version: 2.1\nName: ' +
+      pkg.name +
+      '\nVersion: ' +
+      pkg.version +
+      '\nSummary: ' +
+      pkg.summary +
+      '\n',
+  )
+  addFile(tree, dist + '/INSTALLER', 'nanocode\n')
+  for (const alias of pkg.aliases ?? []) {
+    const aliasDist = sitePrefix + alias.replace(/-/g, '_') + '-' + pkg.version + '.dist-info'
+    addFile(
+      tree,
+      aliasDist + '/METADATA',
       'Metadata-Version: 2.1\nName: ' +
-        pkg.name +
+        alias +
         '\nVersion: ' +
         pkg.version +
         '\nSummary: ' +
         pkg.summary +
         '\n',
     )
-    registerFile(distDir + '/INSTALLER', 'nanocode\n')
-    for (const alias of pkg.aliases ?? []) {
-      dists.set(normalizeDist(alias), { name: alias, summary: pkg.summary, version: pkg.version })
-      const aliasDir = sitePackages + '/' + distDirName(alias, pkg.version)
-      registerFile(
-        aliasDir + '/METADATA',
-        'Metadata-Version: 2.1\nName: ' +
-          alias +
-          '\nVersion: ' +
-          pkg.version +
-          '\nSummary: ' +
-          pkg.summary +
-          '\n',
-      )
-      registerFile(aliasDir + '/INSTALLER', 'nanocode\n')
+    addFile(tree, aliasDist + '/INSTALLER', 'nanocode\n')
+  }
+}
+
+function buildTree(extra?: readonly EmbeddedPackage[]): Tree {
+  const tree: Tree = {
+    dirs: new Map([['/', new Set()]]),
+    files: new Map(),
+    indexed: new Set(),
+  }
+  ensureDir(tree.dirs, sitePackages)
+  const siteChildren = tree.dirs.get(sitePackages)!
+  for (const spec of builtins) {
+    addDistInfo(tree, spec)
+    for (const entry of spec.entries) siteChildren.add(entry)
+    if (spec.state.kind === 'loaded') {
+      indexFiles(tree, spec.state.files)
+      tree.indexed.add(spec)
     }
-    for (const [rel, body] of Object.entries(pkg.files)) {
-      registerFile(sitePackages + '/' + rel, body)
-    }
   }
-
-  const dirs = new Map<string, string[]>()
-  for (const [dir, entries] of dirSets) dirs.set(dir, [...entries].sort())
-  return { dirs, dists, encoded, files }
-}
-
-function tree(extra?: readonly EmbeddedPackage[]): VirtualTree {
-  if (!extra?.length) {
-    cachedTree ??= buildTree(embeddedPackages)
-    return cachedTree
+  for (const pkg of extra ?? []) {
+    addDistInfo(tree, pkg)
+    indexFiles(tree, pkg.files)
   }
-  const cached = cachedExtraTrees.get(extra)
-  if (cached) return cached
-  const built = buildTree([...embeddedPackages, ...extra])
-  cachedExtraTrees.set(extra, built)
-  return built
+  return tree
 }
 
-export function embeddedDist(
-  key: string,
-  extra?: readonly EmbeddedPackage[],
-): { name: string; summary: string; version: string } | undefined {
-  return tree(extra).dists.get(normalizeDist(key))
+function syncSpec(tree: Tree, spec: BuiltinSpec): void {
+  if (spec.state.kind !== 'loaded' || tree.indexed.has(spec)) return
+  indexFiles(tree, spec.state.files)
+  tree.indexed.add(spec)
 }
 
-export function embeddedDistList(extra?: readonly EmbeddedPackage[]): readonly {
-  key: string
-  name: string
-  summary: string
-  version: string
-}[] {
-  return [...tree(extra).dists.entries()].map(([key, value]) => ({ key, ...value }))
-}
-
-export function embeddedFileMap(): ReadonlyMap<string, Uint8Array> {
-  const vt = tree()
-  if (vt.encoded.size < vt.files.size) {
-    for (const path of vt.files.keys()) readVirtual(vt, path)
+function ensurePath(tree: Tree, clean: string, pending: Set<BuiltinSpec>): void {
+  if (!clean.startsWith(sitePrefix)) return
+  const rest = clean.slice(sitePrefix.length)
+  const slash = rest.indexOf('/')
+  const top = slash === -1 ? rest : rest.slice(0, slash)
+  const owner = builtinByEntry.get(top)
+  if (!owner) return
+  if (owner.state.kind === 'loaded') {
+    syncSpec(tree, owner)
+    return
   }
-  return vt.encoded
+  addWithDeps(owner, pending)
+  throw new FsError('EAGAIN', clean)
 }
 
-function ensureParents(base: SyncFileSystem, path: string): void {
-  const parent = parentOf(path)
-  if (parent === path) return
-  if (!base.stat(parent)) {
-    ensureParents(base, parent)
-    try {
-      base.mkdir(parent)
-    } catch {}
-  }
+let cachedTree: Tree | undefined
+
+function normalize(path: string): string {
+  if (path === '/') return '/'
+  return path.endsWith('/') ? path.slice(0, -1) : path
 }
 
 export function embeddedOverlay(
   base: SyncFileSystem,
   extra?: readonly EmbeddedPackage[],
-): SyncFileSystem {
-  const vt = tree(extra)
+): EmbeddedOverlay {
+  let tree: Tree
+  if (!extra?.length) {
+    cachedTree ??= buildTree()
+    tree = cachedTree
+  } else {
+    tree = buildTree(extra)
+  }
   const deleted = new Set<string>()
+  const pending = new Set<BuiltinSpec>()
   const isDeleted = (path: string): boolean => {
     if (deleted.has(path)) return true
-    for (const d of deleted) if (path.startsWith(d + '/')) return true
+    let cur = path
+    while (cur.length > 1) {
+      const slash = cur.lastIndexOf('/')
+      cur = slash <= 0 ? '/' : cur.slice(0, slash)
+      if (deleted.has(cur)) return true
+    }
     return false
   }
   const vstat = (path: string): FileStat | null => {
     if (isDeleted(path)) return null
-    const data = readVirtual(vt, path)
-    if (data) return { kind: 'file', size: data.length, mtime: 0, mode: 0o644 }
-    if (vt.dirs.has(path)) return { kind: 'directory', size: 0, mtime: 0, mode: 0o755 }
+    ensurePath(tree, path, pending)
+    const file = tree.files.get(path)
+    if (file) return { kind: 'file', mode: 0o644, mtime: overlayMtime, size: file.length }
+    if (tree.dirs.has(path)) return { kind: 'directory', mode: 0o755, mtime: overlayMtime, size: 0 }
     return null
   }
-  return {
-    stat(path) {
-      const clean = normalize(path)
-      return base.stat(clean) ?? vstat(clean)
+  const overlay: EmbeddedOverlay = {
+    async fetch() {
+      if (!pending.size) return false
+      const specs = [...pending]
+      pending.clear()
+      await Promise.all(specs.map(loadSpec))
+      for (const spec of specs) syncSpec(tree, spec)
+      return true
     },
-    ...(base.lstat
-      ? {
-          lstat(path): LinkStat | null {
-            const clean = normalize(path)
-            return base.lstat!(clean) ?? vstat(clean)
-          },
-        }
-      : {}),
+    list(path) {
+      const clean = normalize(path)
+      let baseEntries: string[] | undefined
+      try {
+        baseEntries = base.list(clean)
+      } catch (error) {
+        if (error instanceof FsError && (error.code === 'EIO' || error.code === 'EAGAIN'))
+          throw error
+      }
+      if (!isDeleted(clean)) ensurePath(tree, clean, pending)
+      const vEntries = isDeleted(clean) ? undefined : tree.dirs.get(clean)
+      if (!baseEntries && !vEntries) throw new FsError('ENOENT', clean)
+      const merged = new Set<string>(baseEntries ?? [])
+      if (vEntries) {
+        const prefix = clean === '/' ? '/' : clean + '/'
+        for (const name of vEntries) if (!isDeleted(prefix + name)) merged.add(name)
+      }
+      return [...merged].sort()
+    },
+    missed: () => pending.size > 0,
+    mkdir(path) {
+      const clean = normalize(path)
+      deleted.delete(clean)
+      base.mkdir(clean)
+    },
     read(path) {
       const clean = normalize(path)
       try {
         return base.read(clean)
       } catch (error) {
+        if (error instanceof FsError && (error.code === 'EIO' || error.code === 'EAGAIN'))
+          throw error
         if (!isDeleted(clean)) {
-          const data = readVirtual(vt, clean)
+          ensurePath(tree, clean, pending)
+          const data = tree.files.get(clean)
           if (data) return data
         }
         throw error
       }
-    },
-    list(path) {
-      const clean = normalize(path)
-      let real: string[] | undefined
-      try {
-        real = base.list(clean)
-      } catch (error) {
-        if (!vt.dirs.has(clean) || isDeleted(clean)) throw error
-      }
-      const virt = isDeleted(clean) ? undefined : vt.dirs.get(clean)
-      if (!virt) return real ?? []
-      const merged = new Set<string>(real ?? [])
-      const prefix = clean === '/' ? '/' : clean + '/'
-      for (const name of virt) {
-        if (!isDeleted(prefix + name)) merged.add(name)
-      }
-      return [...merged].sort()
-    },
-    mkdir(path) {
-      const clean = normalize(path)
-      deleted.delete(clean)
-      ensureParents(base, clean)
-      if (!base.stat(clean)) base.mkdir(clean)
-    },
-    write(path, data, append) {
-      const clean = normalize(path)
-      deleted.delete(clean)
-      ensureParents(base, clean)
-      if (append && !base.stat(clean) && vt.files.has(clean)) {
-        const existing = readVirtual(vt, clean)!
-        const joined = new Uint8Array(existing.length + data.length)
-        joined.set(existing, 0)
-        joined.set(data, existing.length)
-        base.write(clean, joined, false)
-        return
-      }
-      base.write(clean, data, append)
     },
     remove(path) {
       const clean = normalize(path)
@@ -333,44 +420,94 @@ export function embeddedOverlay(
       try {
         base.remove(clean)
       } catch (error) {
-        if (!vt.files.has(clean) && !vt.dirs.has(clean)) throw error
+        if (!(error instanceof FsError && error.code === 'ENOENT')) throw error
       }
     },
     rename(from, to) {
-      const src = normalize(from)
-      const dst = normalize(to)
-      deleted.delete(dst)
-      if (!base.stat(src) && vt.files.has(src) && !isDeleted(src)) {
-        ensureParents(base, dst)
-        base.write(dst, readVirtual(vt, src)!)
-        deleted.add(src)
-        return
-      }
-      ensureParents(base, dst)
-      base.rename(src, dst)
-      if (vt.files.has(src) || vt.dirs.has(src)) deleted.add(src)
+      const cleanFrom = normalize(from)
+      const cleanTo = normalize(to)
+      deleted.delete(cleanTo)
+      base.rename(cleanFrom, cleanTo)
     },
-    ...(base.chmod
-      ? {
-          chmod(path, mode) {
-            const clean = normalize(path)
-            if (base.stat(clean)) base.chmod!(clean, mode)
-            else if (!vstat(clean)) throw new FsError('ENOENT', clean)
-          },
-        }
-      : {}),
-    ...(base.utimes
-      ? {
-          utimes(path, mtime) {
-            const clean = normalize(path)
-            if (base.stat(clean)) base.utimes!(clean, mtime)
-            else if (!vstat(clean)) throw new FsError('ENOENT', clean)
-          },
-        }
-      : {}),
-    ...(base.symlink ? { symlink: (target, path) => base.symlink!(target, path) } : {}),
-    ...(base.readlink ? { readlink: (path) => base.readlink!(path) } : {}),
-    ...(base.link ? { link: (existing, path) => base.link!(existing, path) } : {}),
-    ...(base.links ? { links: (path, follow) => base.links!(path, follow) } : {}),
+    stat(path) {
+      const clean = normalize(path)
+      const real = base.stat(clean)
+      if (real) return real
+      return vstat(clean)
+    },
+    write(path, data, append) {
+      const clean = normalize(path)
+      deleted.delete(clean)
+      base.write(clean, data, append)
+    },
   }
+  if (base.chmod) overlay.chmod = (path, mode) => base.chmod!(path, mode)
+  if (base.utimes) overlay.utimes = (path, mtime) => base.utimes!(path, mtime)
+  if (base.lstat) {
+    overlay.lstat = (path) => {
+      const clean = normalize(path)
+      const real = base.lstat!(clean)
+      if (real) return real
+      return vstat(clean)
+    }
+  }
+  if (base.symlink)
+    overlay.symlink = (target, path) => {
+      deleted.delete(normalize(path))
+      base.symlink!(target, path)
+    }
+  if (base.readlink) overlay.readlink = (path) => base.readlink!(path)
+  if (base.link)
+    overlay.link = (existing, path) => {
+      deleted.delete(normalize(path))
+      base.link!(existing, path)
+    }
+  if (base.links) overlay.links = (path, follow) => base.links!(path, follow)
+  return overlay
+}
+
+function normalizeKey(name: string): string {
+  return name.toLowerCase().replace(/[-_.]+/g, '-')
+}
+
+function distEntries(extra?: readonly EmbeddedPackage[]): readonly {
+  readonly aliases?: readonly string[] | undefined
+  readonly name: string
+  readonly summary: string
+  readonly version: string
+}[] {
+  return extra?.length ? [...builtins, ...extra] : builtins
+}
+
+export function embeddedDist(
+  key: string,
+  extra?: readonly EmbeddedPackage[],
+): { readonly name: string; readonly version: string } | undefined {
+  for (const pkg of distEntries(extra)) {
+    if (normalizeKey(pkg.name) === key) return { name: pkg.name, version: pkg.version }
+    for (const alias of pkg.aliases ?? [])
+      if (normalizeKey(alias) === key) return { name: alias, version: pkg.version }
+  }
+  return undefined
+}
+
+export function embeddedDistKeys(extra?: readonly EmbeddedPackage[]): string[] {
+  const keys: string[] = []
+  for (const pkg of distEntries(extra)) {
+    keys.push(normalizeKey(pkg.name))
+    for (const alias of pkg.aliases ?? []) keys.push(normalizeKey(alias))
+  }
+  return keys
+}
+
+export function embeddedDistList(
+  extra?: readonly EmbeddedPackage[],
+): { readonly key: string; readonly name: string; readonly version: string }[] {
+  const out: { readonly key: string; readonly name: string; readonly version: string }[] = []
+  for (const pkg of distEntries(extra)) {
+    out.push({ key: normalizeKey(pkg.name), name: pkg.name, version: pkg.version })
+    for (const alias of pkg.aliases ?? [])
+      out.push({ key: normalizeKey(alias), name: alias, version: pkg.version })
+  }
+  return out
 }

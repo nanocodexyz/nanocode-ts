@@ -2050,6 +2050,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
                     .chain(image(family)),
             )
             .map_err(configuration)?;
+        let tools = tools.with_tool_recovery(Arc::new(tools::Recovery));
         #[cfg(not(nanocode_gates_only))]
         if placement || local {
             return attach_code_mode_tools(

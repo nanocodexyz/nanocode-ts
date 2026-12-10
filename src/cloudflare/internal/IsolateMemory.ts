@@ -58,6 +58,11 @@ const maxReadWaiters = 64
 
 const runtimes = new Map<symbol, TrackedRuntime>()
 const reservations = new Map<symbol, { bytes: number; child: boolean; readOnly: boolean }>()
+const overheads = new Map<string, () => number>()
+
+export function registerOverhead(name: string, measure: () => number): void {
+  overheads.set(name, measure)
+}
 const evicting = new Set<symbol>()
 const waiters = new Set<() => void>()
 const readWaiters = new Set<() => void>()
@@ -80,6 +85,7 @@ export function totalBytes(): number {
   let total = 0
   for (const entry of runtimes.values()) total += estimatedBytes(entry)
   for (const entry of reservations.values()) total += entry.bytes
+  for (const measure of overheads.values()) total += measure()
   return total
 }
 

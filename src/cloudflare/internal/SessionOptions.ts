@@ -437,6 +437,32 @@ export function runtime<E extends App.Env>(
           combineSignals(signal, host.signal?.()),
         )
       },
+      ...(app.tools.recover
+        ? {
+            recover: async (
+              name: string,
+              signal: AbortSignal,
+              context: Contracts.ToolCallContext,
+            ) => {
+              if (host.blocked()) throw new Error('request authority stopped')
+              await host.durable()
+              return app.tools!.recover!(
+                {
+                  authority: {
+                    account_id: authority.account_id,
+                    session_id: authority.session_id,
+                    session_name: authority.session_name,
+                  },
+                  context,
+                  grant: host.grant(),
+                  name,
+                },
+                env,
+                combineSignals(signal, host.signal?.()),
+              )
+            },
+          }
+        : {}),
     },
     remote: {
       failed: () => outbound.failed(),

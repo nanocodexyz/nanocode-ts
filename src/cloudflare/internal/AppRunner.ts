@@ -12,7 +12,9 @@ import * as Subagents from '../../client/Subagents.ts'
 import * as Contracts from '../../Contracts.ts'
 import * as Egress from '../../internal/Egress.ts'
 import * as Files from '../../internal/Files.ts'
+import * as InstructionsCache from '../../internal/InstructionsCache.ts'
 import * as Published from '../../internal/Published.ts'
+import * as Mcp from '../../Mcp.ts'
 import type * as App from '../App.ts'
 import * as Plans from '../Plans.ts'
 import * as Executor from './Executor.ts'
@@ -1506,10 +1508,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     descriptor: App.SessionDescriptor,
     authority: App.SessionAuthority,
     cellFetch: typeof fetch,
+    workspaceEmpty?: boolean,
+    workspaceInstructions?: string | null,
   ): Promise<Bash.Bash | undefined> {
     if (app.workspace === false || descriptor.executor_id) return undefined
     const workspace = app.workspace
+    const plainWorkspace = !workspace?.mounts && !workspace?.files
     const storage = SqlFileSystem.create(sql, {
+      ...(plainWorkspace && workspaceEmpty ? { empty: true } : {}),
       maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
       scope,
     })
@@ -1518,6 +1524,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       : storage
     const resolved = await workspace?.resolve?.({ authority, env, fs })
     const cwd = resolved?.cwd ?? workspace?.cwd ?? '/workspace'
+    if (plainWorkspace && cwd === '/workspace' && workspaceInstructions !== undefined) {
+      InstructionsCache.seed(storage, cwd, workspaceInstructions ?? undefined)
+    }
     const baseEnv =
       typeof workspace?.env === 'function' ? await workspace.env(authority, env) : workspace?.env
     const shellEnv = baseEnv || resolved?.env ? { ...baseEnv, ...resolved?.env } : undefined
@@ -1535,12 +1544,24 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         ? {
             cpuMs: workspace?.pythonCpuMs ?? pythonCpuMs,
             data: workspace?.pythonData ? () => workspace.pythonData!(env) : () => assetData(env),
+            maxConcurrency: 1,
+            maxRetainBytes: Math.floor(workspaceMemoryBytes * 0.75),
             module: pythonModule,
             ...sciOption(sci),
             stepsPerMs: pythonStepsPerMs,
             unavailable: workspace?.pythonUnavailable,
           }
         : undefined
+    if (pythonModule) {
+      void import('../../bash/internal/commands/rustpython.ts').then((mod) => {
+        IsolateMemory.registerOverhead('python', mod.retainedBytes)
+      })
+    }
+    if (workspace?.psh) {
+      void import('../../bash/internal/Psh.ts').then((mod) => {
+        IsolateMemory.registerOverhead('psh', mod.retainedBytes)
+      })
+    }
     return Bash.create({
       ...(commands ? { commands } : {}),
       cwd,
@@ -1640,6 +1661,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     sessionId: string
     sql: Contracts.SqlHost
     stub: AgentSessionStub
+    workspaceEmpty?: boolean | undefined
+    workspaceInstructions?: string | null | undefined
   }): Promise<AgentRuntime.AgentRuntime> {
     const { descriptor, env, ref, scope, sessionId, sql } = openOptions
     const provider = descriptor.provider ?? 'claude'
@@ -1681,7 +1704,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const cellFetch = buildCellFetch(authority, env)
     const shell = openOptions.readOnly
       ? undefined
-      : await buildShell(sql, scope, env, descriptor, authority, cellFetch.cell)
+      : await buildShell(
+          sql,
+          scope,
+          env,
+          descriptor,
+          authority,
+          cellFetch.cell,
+          openOptions.workspaceEmpty,
+          openOptions.workspaceInstructions,
+        )
     const wireProvider = Contracts.wireProvider(provider, model)
     const codexEndpoint =
       wireProvider === 'codex' && descriptor.subscription
@@ -3128,6 +3160,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     const started = subscribing(descriptor, input, env)
+    const mcpStore = app.mcp?.store?.(env)
+    if (mcpStore) {
+      try {
+        const rawServers = app.mcp?.servers
+        const prefetchAuthority: App.SessionAuthority = {
+          account_id: descriptor.account_id,
+          ...(descriptor.executor_id ? { executor_id: descriptor.executor_id } : {}),
+          session_id: '',
+          session_name: descriptor.session_name,
+        }
+        const servers =
+          typeof rawServers === 'function' ? rawServers(prefetchAuthority, env) : (rawServers ?? [])
+        if (servers.length > 0) Mcp.prefetch(mcpStore, servers)
+      } catch {}
+    }
     // If no reusable warm session exists, check isolate admission BEFORE taking a DO lease
     // or instantiating WASM so saturated isolates refuse cleanly without OOM-killing active work.
     let reservation = acquireOptions.reservation
@@ -3392,6 +3439,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
       const remoteSql = RemoteSql.create(() => ref.stub, {
         epoch: begun.epoch,
+        freshGates: begun.fresh_gates,
         onSideband: (sideband) => applySideband(ref, sideband),
         readAhead: begun.read_ahead,
         valueLimit: begun.value_limit,
@@ -3434,6 +3482,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           sessionId: begun.session_id,
           sql: remoteSql,
           stub,
+          workspaceEmpty: begun.workspace_empty,
+          workspaceInstructions: begun.workspace_instructions,
         })
       const runtime = await open()
       let sessionRef: WarmSession<E> | undefined
@@ -3847,6 +3897,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             return { early: undefined }
           })
           if (preDrive.early) {
+            await session.remoteSql.flush()
             if (keepsCrossRequestIo(session)) await evict(key, session)
             return preDrive.early
           }
@@ -3866,6 +3917,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             sessionId: session.sessionId,
           })
 
+          await session.remoteSql.flush()
           await delivery.flush()
           session.watched = ref.watched
           session.lastUsedAt = Date.now()

@@ -252,6 +252,17 @@ export type ModelEntry = {
 
 export type ModelCatalog = { harnesses: { id: ModelProvider; models: ModelEntry[] }[] }
 
+export const running: unique symbol = Symbol.for('nanocode.tool.running')
+
+export const stoppedToolCall =
+  'This tool call was stopped before it finished. Its outcome is unknown.'
+
+export type ToolDelivery = {
+  call_id: string
+  content: unknown
+  is_error?: boolean | undefined
+}
+
 export type ToolCallContext = {
   session_id: string
   call_id: string
@@ -751,6 +762,7 @@ export type RuntimeOptions = {
       signal: AbortSignal,
       context: ToolCallContext,
     ): Promise<unknown>
+    recover?(name: string, signal: AbortSignal, context: ToolCallContext): Promise<unknown>
   }
   workspace?: WorkspaceHost
   fetch?(input: string, init: RequestInit, subagent: Subagent | null): Promise<Response>

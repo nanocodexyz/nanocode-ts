@@ -180,7 +180,7 @@ function restore(fs: SyncFileSystem, effects: Effects): void {
 
 export function view(
   files: SyncFileSystem,
-  options: { retry: (() => Promise<boolean>) | undefined },
+  options: { retry: (() => Promise<boolean>) | undefined; sync?: boolean },
 ): FileSystem {
   const retry = options.retry
   const run = async <T>(body: () => T): Promise<T> => {
@@ -208,7 +208,7 @@ export function view(
   if (files.link) fs.link = (existing, path) => run(() => files.link!(existing, path))
   if (files.links) fs.links = (path, follow) => run(() => files.links!(path, follow))
   if (files.readlink) fs.readlink = (path) => run(() => files.readlink!(path))
-  if (!retry) fs.sync = files
+  if (options.sync ?? !retry) fs.sync = files
   return fs
 }
 

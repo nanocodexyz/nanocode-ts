@@ -1,5 +1,4 @@
 {
-  "repository": "https://github.com/nanocodexyz/nanocode",
-  "branch": "pin/python-36fcf81a8-repro",
-  "revision": "6e905abdcdc5bf44327f0294ffd69b5c009d1ac2"
+  "commit": "43773fd15ce596f468d8ec5ef5f51c137aa1121c",
+  "repo": "nanocodexyz/nanocode"
 }
