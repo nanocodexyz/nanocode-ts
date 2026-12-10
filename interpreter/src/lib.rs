@@ -51,9 +51,8 @@ fn put<T>(list: &mut Vec<Option<T>>, value: T) -> u32 {
         return index as u32;
     }
     list.push(Some(value));
-    let len = list.len();
-    assert!(len <= u32::MAX as usize + 1, "instance list must not exceed u32::MAX");
-    (len - 1) as u32
+    let index = list.len() - 1;
+    u32::try_from(index).expect("instance list must not exceed u32::MAX")
 }
 
 fn output(text: &str) {
