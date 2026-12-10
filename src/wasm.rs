@@ -22,6 +22,7 @@ mod shard;
 mod store;
 mod tools;
 mod transport;
+#[cfg(feature = "code-mode")]
 mod wire;
 #[cfg(not(nanocode_gates_only))]
 mod workspace;
