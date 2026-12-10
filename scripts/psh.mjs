@@ -66,7 +66,7 @@ export function build() {
     process.env.RUSTFLAGS,
     '--remap-path-prefix=' + directory + '=/psh',
     '--remap-path-prefix=' + cargoHome + '=/cargo',
-    '-C target-feature=+simd128',
+    '-C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals,+multivalue,+reference-types,+extended-const,+relaxed-simd',
     '-C link-arg=--merge-data-segments',
   ]
     .filter(Boolean)

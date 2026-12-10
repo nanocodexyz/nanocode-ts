@@ -108,7 +108,7 @@ export function build() {
           '--remap-path-prefix=' +
             (process.env.CARGO_HOME || join(homedir(), '.cargo')) +
             '=/cargo',
-          '-C target-feature=+simd128',
+          '-C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals,+multivalue,+reference-types,+extended-const,+relaxed-simd',
           '-C link-arg=--merge-data-segments',
         ]
           .filter(Boolean)
@@ -172,6 +172,7 @@ function expression(bytes, at) {
     else if (op === 0x43) at += 4
     else if (op === 0x44) at += 8
     else if (op === 0x23) at = leb(bytes, at)[1]
+    else if (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e) ;
     else throw new Error('python.wasm has a constant expression with opcode ' + op)
   }
 }

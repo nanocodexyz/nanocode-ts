@@ -218,7 +218,6 @@ fn arm_timer(now: f64, deadline: f64) {
     });
     let bytes = encode_tag_f64(OpTag::Sleep, delay);
     unsafe { dispatch(host_id, bytes.as_ptr(), bytes.len()) };
-    drop(bytes);
     spawn(async move {
         if receiver.await.is_err() {
             return;
@@ -319,50 +318,46 @@ pub enum OpTag {
     Sleep = 10,
 }
 
-pub fn encode_tag(tag: OpTag) -> Vec<u8> {
-    (tag as u16).to_le_bytes().to_vec()
+pub fn encode_tag(tag: OpTag) -> [u8; 2] {
+    (tag as u16).to_le_bytes()
 }
 
-pub fn encode_tag_u32(tag: OpTag, value: u32) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(6);
-    bytes.extend_from_slice(&(tag as u16).to_le_bytes());
-    bytes.extend_from_slice(&value.to_le_bytes());
-    bytes
+pub fn encode_tag_u32(tag: OpTag, value: u32) -> [u8; 6] {
+    let tag = (tag as u16).to_le_bytes();
+    let val = value.to_le_bytes();
+    [tag[0], tag[1], val[0], val[1], val[2], val[3]]
 }
 
-pub fn encode_tag_f64(tag: OpTag, value: f64) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(10);
-    bytes.extend_from_slice(&(tag as u16).to_le_bytes());
-    bytes.extend_from_slice(&value.to_le_bytes());
-    bytes
+pub fn encode_tag_f64(tag: OpTag, value: f64) -> [u8; 10] {
+    let tag = (tag as u16).to_le_bytes();
+    let val = value.to_le_bytes();
+    [
+        tag[0], tag[1], val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
+    ]
 }
-
-
 
 pub async fn request(request: Value) -> Reply {
     send_encoded(&request, None::<&[u8]>).await
 }
 
-pub async fn request_binary(bytes: Vec<u8>) -> Reply {
-    send(bytes, None::<&[u8]>).await
+pub async fn request_with(request: &impl serde::Serialize) -> Reply {
+    send_encoded(request, None::<&[u8]>).await
 }
 
-pub async fn call_binary(bytes: Vec<u8>) -> Result<Value, Value> {
+pub async fn request_binary(bytes: &[u8]) -> Reply {
+    send_slice(bytes, None::<&[u8]>).await
+}
+
+pub async fn call_binary(bytes: &[u8]) -> Result<Value, Value> {
     settle(request_binary(bytes).await)
 }
 
-pub async fn bytes_binary(bytes: Vec<u8>) -> Result<Option<Vec<u8>>, Value> {
+pub async fn bytes_binary(bytes: &[u8]) -> Result<Option<Vec<u8>>, Value> {
     optional(request_binary(bytes).await)
 }
 
 thread_local! {
     static ENCODE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(1024));
-}
-
-fn encode(request: &impl serde::Serialize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(256);
-    serde_json::to_writer(&mut bytes, request).expect("encode host request");
-    bytes
 }
 
 async fn send_encoded(request: &impl serde::Serialize, body: Option<impl AsRef<[u8]>>) -> Reply {
@@ -395,7 +390,7 @@ async fn send_encoded(request: &impl serde::Serialize, body: Option<impl AsRef<[
     response
 }
 
-async fn send(bytes: Vec<u8>, body: Option<impl AsRef<[u8]>>) -> Reply {
+async fn send_slice(bytes: &[u8], body: Option<impl AsRef<[u8]>>) -> Reply {
     let id = NEXT.with_borrow_mut(|next| {
         *next = next
             .checked_add(1)
@@ -413,7 +408,6 @@ async fn send(bytes: Vec<u8>, body: Option<impl AsRef<[u8]>>) -> Reply {
         None => unsafe { dispatch(id, bytes.as_ptr(), bytes.len()) },
     }
     drop(body);
-    drop(bytes);
     let response = receiver.await.expect("host request sender dropped");
     drop(guard);
     response
@@ -448,7 +442,13 @@ pub async fn call_bytes_with(
 }
 
 pub async fn call_optional_bytes(request: Value) -> Result<Option<Vec<u8>>, Value> {
-    match self::request(request).await {
+    call_optional_bytes_with(&request).await
+}
+
+pub async fn call_optional_bytes_with(
+    request: &impl serde::Serialize,
+) -> Result<Option<Vec<u8>>, Value> {
+    match request_with(request).await {
         Reply::Bytes(bytes) => Ok(Some(bytes)),
         reply => settle(reply).map(|_| None),
     }
@@ -488,8 +488,7 @@ impl PushedBody {
         unsafe { body_push_cached(self.slot, lo, hi) as usize }
     }
 
-    pub async fn dispatch(mut self, request: &Value) -> Result<Value, Value> {
-        let bytes = encode(request);
+    pub async fn dispatch(mut self, request: &impl serde::Serialize) -> Result<Value, Value> {
         let id = NEXT.with_borrow_mut(|next| {
             *next = next
                 .checked_add(1)
@@ -500,8 +499,14 @@ impl PushedBody {
         PENDING.with_borrow_mut(|pending| pending.insert(id, sender));
         let guard = Pending(id);
         self.active = false;
-        unsafe { dispatch_pushed(id, bytes.as_ptr(), bytes.len(), self.slot) };
-        drop(bytes);
+        ENCODE_BUF.with_borrow_mut(|bytes| {
+            bytes.clear();
+            serde_json::to_writer(&mut *bytes, request).expect("encode host request");
+            unsafe { dispatch_pushed(id, bytes.as_ptr(), bytes.len(), self.slot) };
+            if bytes.capacity() > 64 * 1024 {
+                *bytes = Vec::with_capacity(1024);
+            }
+        });
         let response = receiver.await.expect("host request sender dropped");
         drop(guard);
         settle(response)
@@ -518,6 +523,13 @@ impl Drop for PushedBody {
 
 pub async fn call_with_body(request: Value, body: impl AsRef<[u8]>) -> Result<Value, Value> {
     settle(send_encoded(&request, Some(body)).await)
+}
+
+pub async fn call_with_body_ref(
+    request: &impl serde::Serialize,
+    body: impl AsRef<[u8]>,
+) -> Result<Value, Value> {
+    settle(send_encoded(request, Some(body)).await)
 }
 
 pub async fn call_framed(request: Value, body: Option<&[u8]>) -> Result<(Value, Vec<u8>), Value> {
@@ -624,17 +636,54 @@ impl Host for WorkerHost {
     }
 
     fn monotonic_time(&self) -> Duration {
-        Duration::from_secs_f64(unsafe { clock(1) } / 1000.0)
+        Duration::from_micros((unsafe { clock(1) } * 1000.0) as u64)
     }
 
     fn system_time(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs_f64(unsafe { clock(0) } / 1000.0)
+        UNIX_EPOCH + Duration::from_millis(unsafe { clock(0) } as u64)
     }
 
     fn fill_random(&self, bytes: &mut [u8]) -> std::io::Result<()> {
-        unsafe { random(bytes.as_mut_ptr(), bytes.len()) };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() >= ENTROPY_BYTES {
+            unsafe { random(bytes.as_mut_ptr(), bytes.len()) };
+            return Ok(());
+        }
+        ENTROPY.with_borrow_mut(|entropy| {
+            let avail = ENTROPY_BYTES - entropy.pos;
+            if bytes.len() <= avail {
+                bytes.copy_from_slice(&entropy.buf[entropy.pos..entropy.pos + bytes.len()]);
+                entropy.pos += bytes.len();
+            } else {
+                if avail > 0 {
+                    bytes[..avail].copy_from_slice(&entropy.buf[entropy.pos..ENTROPY_BYTES]);
+                }
+                unsafe { random(entropy.buf.as_mut_ptr(), ENTROPY_BYTES) };
+                let rem = bytes.len() - avail;
+                bytes[avail..].copy_from_slice(&entropy.buf[..rem]);
+                entropy.pos = rem;
+            }
+        });
         Ok(())
     }
+}
+
+const ENTROPY_BYTES: usize = 4096;
+
+struct Entropy {
+    buf: [u8; ENTROPY_BYTES],
+    pos: usize,
+}
+
+thread_local! {
+    static ENTROPY: RefCell<Entropy> = const {
+        RefCell::new(Entropy {
+            buf: [0u8; ENTROPY_BYTES],
+            pos: ENTROPY_BYTES,
+        })
+    };
 }
 
 #[unsafe(no_mangle)]
@@ -666,4 +715,16 @@ pub unsafe extern "C" fn complete_bytes(id: u32, pointer: *mut u8, length: usize
 #[unsafe(no_mangle)]
 pub extern "C" fn poll() {
     POOL.with(|pool| pool.borrow_mut().run_until_stalled());
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn complete_and_poll(id: u32, pointer: *mut u8, length: usize) {
+    unsafe { complete(id, pointer, length) };
+    poll();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn complete_bytes_and_poll(id: u32, pointer: *mut u8, length: usize) {
+    unsafe { complete_bytes(id, pointer, length) };
+    poll();
 }

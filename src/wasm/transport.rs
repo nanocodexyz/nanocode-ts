@@ -1,5 +1,6 @@
+use std::cell::Cell;
+#[cfg(feature = "full")]
 use std::{
-    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -18,9 +19,12 @@ use nanocode_http::{
     StatusCode,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
-use super::bridge::{PushedBody, Reply, call, call_with_body};
+#[cfg(feature = "full")]
+use super::bridge::{Reply, request_with};
+use super::bridge::{PushedBody, call_with, call_with_body_ref};
 
 #[derive(Clone, Copy)]
 pub struct WorkerTransport(Option<&'static str>);
@@ -69,18 +73,42 @@ fn transport_host_error(value: impl std::fmt::Display) -> HostError {
 }
 
 fn status(value: &Value) -> Result<StatusCode, String> {
-    let status = serde_json::from_value::<u16>(value["status"].clone()).map_err(text)?;
-    StatusCode::from_u16(status).map_err(text)
+    let code = value
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| "invalid HTTP status".to_owned())?;
+    StatusCode::from_u16(code).map_err(text)
+}
+
+fn response_id(value: &Value) -> Result<u32, String> {
+    value
+        .get("id")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| "missing response id".to_owned())
 }
 
 fn header_map(value: &Value) -> Result<HeaderMap, String> {
-    let pairs: Vec<(String, String)> =
-        serde_json::from_value(value["headers"].clone()).map_err(text)?;
-    let mut headers = HeaderMap::new();
-    for (name, value) in pairs {
+    let entries = value
+        .get("headers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid HTTP headers".to_owned())?;
+    let mut headers = HeaderMap::with_capacity(entries.len());
+    for entry in entries {
+        let pair = entry
+            .as_array()
+            .filter(|pair| pair.len() == 2)
+            .ok_or_else(|| "invalid HTTP header pair".to_owned())?;
+        let name = pair[0]
+            .as_str()
+            .ok_or_else(|| "invalid HTTP header name".to_owned())?;
+        let val = pair[1]
+            .as_str()
+            .ok_or_else(|| "invalid HTTP header value".to_owned())?;
         headers.append(
-            HeaderName::try_from(name).map_err(text)?,
-            HeaderValue::try_from(value).map_err(text)?,
+            HeaderName::from_bytes(name.as_bytes()).map_err(text)?,
+            HeaderValue::from_str(val).map_err(text)?,
         );
     }
     Ok(headers)
@@ -116,15 +144,57 @@ fn upload_id() -> u32 {
     })
 }
 
+#[derive(Serialize)]
+struct HttpUploadOp {
+    op: &'static str,
+    upload: u32,
+}
+
+#[derive(Serialize)]
+struct HttpAbortOp<'a> {
+    op: &'static str,
+    upload: u32,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct HttpStart<'a> {
+    op: &'static str,
+    provider: Option<&'static str>,
+    endpoint: &'a str,
+    method: &'a str,
+    headers: &'a [(&'a str, &'a str)],
+    origin: Option<&'a str>,
+    subagent: &'a Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upload: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    length: Option<u64>,
+}
+
 async fn upload_body(upload: u32, body: RequestBody) {
     let mut chunks = body.open();
     drop(body);
     while let Some(chunk) = chunks.next().await {
         let written = match chunk {
-            Ok(bytes) => call_with_body(json!({"op": "http_write", "upload": upload}), bytes).await,
+            Ok(bytes) => {
+                call_with_body_ref(
+                    &HttpUploadOp {
+                        op: "http_write",
+                        upload,
+                    },
+                    bytes,
+                )
+                .await
+            }
             Err(error) => {
-                let _ = call(json!({"op": "http_abort", "upload": upload, "message": error.to_string()}))
-                    .await;
+                let message = error.to_string();
+                let _ = call_with(&HttpAbortOp {
+                    op: "http_abort",
+                    upload,
+                    message: &message,
+                })
+                .await;
                 return;
             }
         };
@@ -132,7 +202,11 @@ async fn upload_body(upload: u32, body: RequestBody) {
             return;
         }
     }
-    let _ = call(json!({"op": "http_finish", "upload": upload})).await;
+    let _ = call_with(&HttpUploadOp {
+        op: "http_finish",
+        upload,
+    })
+    .await;
 }
 
 struct Body {
@@ -145,7 +219,11 @@ impl Drop for Body {
         if !self.eof {
             let id = self.id;
             super::bridge::spawn(async move {
-                let _ = super::bridge::call_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpClose, id)).await;
+                let _ = super::bridge::call_binary(&super::bridge::encode_tag_u32(
+                    super::bridge::OpTag::HttpClose,
+                    id,
+                ))
+                .await;
             });
         }
     }
@@ -166,12 +244,23 @@ impl Sender for WorkerTransport {
             } = request;
             let origin = origin::current();
             let subagent = subagent().await;
-            let mut start = json!({"op": "http_start", "provider": self.0, "endpoint": url, "method": method.as_str(), "headers": header_pairs(&headers).map_err(layer_error)?, "origin": origin.as_deref(), "subagent": subagent});
-            drop((headers, url));
+            let pairs = header_pairs(&headers).map_err(layer_error)?;
             let started = match body.as_bytes().cloned() {
                 Some(bytes) => {
                     drop(body);
-                    call_with_body(start, bytes).await
+                    let start = HttpStart {
+                        op: "http_start",
+                        provider: self.0,
+                        endpoint: &url,
+                        method: method.as_str(),
+                        headers: &pairs,
+                        origin: origin.as_deref(),
+                        subagent: &subagent,
+                        upload: None,
+                        length: None,
+                    };
+                    let fut = call_with_body_ref(&start, bytes);
+                    fut.await
                 }
                 None => match usize::try_from(body.length()).ok() {
                     Some(length) => {
@@ -224,23 +313,44 @@ impl Sender for WorkerTransport {
                                 "request body ended at {written} of {length} bytes"
                             )));
                         }
-                        start["length"] = (length as u64).into();
+                        let start = HttpStart {
+                            op: "http_start",
+                            provider: self.0,
+                            endpoint: &url,
+                            method: method.as_str(),
+                            headers: &pairs,
+                            origin: origin.as_deref(),
+                            subagent: &subagent,
+                            upload: None,
+                            length: Some(length as u64),
+                        };
                         pushed.dispatch(&start).await
                     }
                     None => {
                         let upload = upload_id();
-                        start["upload"] = upload.into();
-                        start["length"] = body.length().into();
-                        let starting = call(start);
+                        let start = HttpStart {
+                            op: "http_start",
+                            provider: self.0,
+                            endpoint: &url,
+                            method: method.as_str(),
+                            headers: &pairs,
+                            origin: origin.as_deref(),
+                            subagent: &subagent,
+                            upload: Some(upload),
+                            length: Some(body.length()),
+                        };
+                        let starting = call_with(&start);
                         super::bridge::spawn(upload_body(upload, body));
                         starting.await
                     }
                 },
             }
             .map_err(transport_layer_error)?;
-            let id = serde_json::from_value(started["id"].clone()).map_err(layer_error)?;
+            drop(pairs);
+            drop((headers, url));
+            let id = response_id(&started).map_err(layer_error)?;
             let body = nanocode_sync::stream::try_unfold(Body { id, eof: false }, |mut body| async move {
-                let chunk = super::bridge::bytes_binary(super::bridge::encode_tag_u32(super::bridge::OpTag::HttpRead, body.id))
+                let chunk = super::bridge::bytes_binary(&super::bridge::encode_tag_u32(super::bridge::OpTag::HttpRead, body.id))
                     .await
                     .map_err(transport_layer_error)?;
                 match chunk {
@@ -269,6 +379,32 @@ struct Socket {
 }
 
 #[cfg(feature = "full")]
+#[derive(Serialize)]
+struct SocketIdOp {
+    op: &'static str,
+    id: u32,
+}
+
+#[cfg(feature = "full")]
+#[derive(Serialize)]
+struct SocketSend<'a> {
+    op: &'static str,
+    id: u32,
+    origin: Option<&'a str>,
+    subagent: &'a Option<Value>,
+}
+
+#[cfg(feature = "full")]
+#[derive(Serialize)]
+struct SocketOpen<'a> {
+    op: &'static str,
+    provider: Option<&'static str>,
+    headers: &'a [(&'a str, &'a str)],
+    origin: Option<&'a str>,
+    subagent: &'a Option<Value>,
+}
+
+#[cfg(feature = "full")]
 impl HostConnection for Socket {
     fn send<'a>(&'a self, message: &'a str) -> HostFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
@@ -276,8 +412,13 @@ impl HostConnection for Socket {
             super::remote::settle().await.map_err(host_error)?;
             let origin = origin::current();
             let subagent = subagent().await;
-            match call_with_body(
-                json!({"op": "socket_send", "id": self.id, "origin": origin.as_deref(), "subagent": subagent}),
+            match call_with_body_ref(
+                &SocketSend {
+                    op: "socket_send",
+                    id: self.id,
+                    origin: origin.as_deref(),
+                    subagent: &subagent,
+                },
                 message.as_bytes(),
             )
             .await
@@ -294,7 +435,12 @@ impl HostConnection for Socket {
 
     fn next(&mut self) -> HostFuture<'_, Result<HostMessage, HostError>> {
         Box::pin(async move {
-            match super::bridge::request(json!({"op": "socket_next", "id": self.id})).await {
+            match request_with(&SocketIdOp {
+                op: "socket_next",
+                id: self.id,
+            })
+            .await
+            {
                 Reply::Bytes(bytes) => String::from_utf8(bytes)
                     .map(HostMessage::Text)
                     .map_err(host_error),
@@ -320,7 +466,11 @@ impl HostConnection for Socket {
         if std::mem::replace(&mut self.open, false) {
             let id = self.id;
             super::bridge::spawn(async move {
-                let _ = call(json!({"op": "socket_close", "id": id})).await;
+                let _ = call_with(&SocketIdOp {
+                    op: "socket_close",
+                    id,
+                })
+                .await;
             });
         }
     }
@@ -343,9 +493,16 @@ impl HostTransport for WorkerTransport {
             let headers = request.socket_headers()?;
             let origin = origin::current();
             let subagent = subagent().await;
-            let opened = call(json!({"op": "socket_open", "provider": self.0, "headers": header_pairs(&headers).map_err(host_error)?, "origin": origin.as_deref(), "subagent": subagent}))
-                .await
-                .map_err(transport_host_error)?;
+            let pairs = header_pairs(&headers).map_err(host_error)?;
+            let opened = call_with(&SocketOpen {
+                op: "socket_open",
+                provider: self.0,
+                headers: &pairs,
+                origin: origin.as_deref(),
+                subagent: &subagent,
+            })
+            .await
+            .map_err(transport_host_error)?;
             let status = status(&opened).map_err(host_error)?;
             let headers = header_map(&opened).map_err(host_error)?;
             if status != StatusCode::SWITCHING_PROTOCOLS {
@@ -355,11 +512,15 @@ impl HostTransport for WorkerTransport {
                     opened["body"].as_str().unwrap_or_default(),
                 ));
             }
-            let id = serde_json::from_value(opened["id"].clone()).map_err(host_error)?;
+            let id = response_id(&opened).map_err(host_error)?;
             let closed = Arc::new(AtomicBool::new(false));
             let watched = Arc::clone(&closed);
             super::bridge::spawn(async move {
-                let _ = call(json!({"op": "socket_wait", "id": id})).await;
+                let _ = call_with(&SocketIdOp {
+                    op: "socket_wait",
+                    id,
+                })
+                .await;
                 watched.store(true, Ordering::Release);
             });
             Ok(ConnectedHost::new(

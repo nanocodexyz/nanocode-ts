@@ -1,77 +1,120 @@
 import type * as Contracts from '../Contracts.ts'
+import * as Utf8 from './Utf8.ts'
 
 const absent = 0xffffffff
 const moduleDecoder = new TextDecoder()
 const moduleEncoder = new TextEncoder()
 
+function readU32(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset]! |
+      (bytes[offset + 1]! << 8) |
+      (bytes[offset + 2]! << 16) |
+      (bytes[offset + 3]! << 24)) >>>
+    0
+  )
+}
+
+function writeU32(out: Uint8Array, offset: number, value: number): void {
+  out[offset] = value & 0xff
+  out[offset + 1] = (value >>> 8) & 0xff
+  out[offset + 2] = (value >>> 16) & 0xff
+  out[offset + 3] = (value >>> 24) & 0xff
+}
+
 function encodeRows(statements: Contracts.SqlValue[][][], encoder: TextEncoder): Uint8Array {
-  const parts: (Uint8Array | null)[] = []
+  const parts: (Uint8Array | string | null)[] = []
   const shape: number[] = []
   let rows = 0
   let length = 4
-  for (const [statement, found] of statements.entries())
-    for (const row of found) {
+  for (let statement = 0; statement < statements.length; statement++) {
+    const found = statements[statement]!
+    for (let r = 0; r < found.length; r++) {
+      const row = found[r]!
       rows++
       shape.push(statement, row.length)
       length += 8
-      for (const cell of row) {
-        let bytes: Uint8Array | null
-        if (cell === null) bytes = null
-        else if (cell instanceof ArrayBuffer) bytes = new Uint8Array(cell)
-        else if (ArrayBuffer.isView(cell))
-          bytes = new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
-        else bytes = encoder.encode(String(cell))
-        parts.push(bytes)
-        length += 4 + (bytes?.byteLength ?? 0)
+      for (let c = 0; c < row.length; c++) {
+        const cell = row[c]
+        let prepared: Uint8Array | string | null
+        if (cell === null || cell === undefined) {
+          prepared = null
+        } else if (cell instanceof Uint8Array) {
+          prepared = cell
+        } else if (cell instanceof ArrayBuffer) {
+          prepared = new Uint8Array(cell)
+        } else if (ArrayBuffer.isView(cell)) {
+          prepared = new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
+        } else {
+          const text = typeof cell === 'string' ? cell : String(cell)
+          prepared = Utf8.ascii(text) ? text : encoder.encode(text)
+        }
+        parts.push(prepared)
+        length += 4 + (prepared === null ? 0 : prepared.length)
       }
     }
+  }
 
   const out = new Uint8Array(length)
-  const view = new DataView(out.buffer)
   let offset = 0
-  view.setUint32(offset, rows, true)
+  writeU32(out, offset, rows)
   offset += 4
   let part = 0
   for (let at = 0; at < shape.length; at += 2) {
-    view.setUint32(offset, shape[at]!, true)
-    view.setUint32(offset + 4, shape[at + 1]!, true)
+    const columns = shape[at + 1]!
+    writeU32(out, offset, shape[at]!)
+    writeU32(out, offset + 4, columns)
     offset += 8
-    for (let column = 0; column < shape[at + 1]!; column++) {
-      const bytes = parts[part++] ?? null
-      view.setUint32(offset, bytes === null ? absent : bytes.byteLength, true)
-      offset += 4
-      if (bytes === null) continue
-      out.set(bytes, offset)
-      offset += bytes.byteLength
+    for (let column = 0; column < columns; column++) {
+      const item = parts[part++] ?? null
+      if (item === null) {
+        writeU32(out, offset, absent)
+        offset += 4
+        continue
+      }
+      if (typeof item === 'string') {
+        const len = item.length
+        writeU32(out, offset, len)
+        offset += 4
+        if (len <= 256) {
+          for (let i = 0; i < len; i++) out[offset + i] = item.charCodeAt(i)
+        } else {
+          encoder.encodeInto(item, out.subarray(offset, offset + len))
+        }
+        offset += len
+      } else {
+        writeU32(out, offset, item.byteLength)
+        offset += 4
+        out.set(item, offset)
+        offset += item.byteLength
+      }
     }
   }
   return out
 }
 
 function decodeStatements(bytes: Uint8Array, decoder: TextDecoder): Contracts.Statement[] {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   let offset = 0
-  const word = () => {
-    const value = view.getUint32(offset, true)
+  const count = readU32(bytes, offset)
+  offset += 4
+  const statements: Contracts.Statement[] = new Array(count)
+  for (let i = 0; i < count; i++) {
+    const queryLen = readU32(bytes, offset)
     offset += 4
-    return value
-  }
-  const piece = () => {
-    const length = word()
-    const slice = bytes.subarray(offset, offset + length)
-    offset += length
-    return slice
-  }
-
-  const statements: Contracts.Statement[] = []
-  for (let count = word(); count > 0; count--) {
-    const statement: Contracts.Statement = [decoder.decode(piece())]
-    for (let params = word(); params > 0; params--) {
+    const query = decoder.decode(bytes.subarray(offset, offset + queryLen))
+    offset += queryLen
+    const params = readU32(bytes, offset)
+    offset += 4
+    const statement: Contracts.Statement = [query]
+    for (let p = 0; p < params; p++) {
       const tag = bytes[offset++]
-      const value = piece()
+      const len = readU32(bytes, offset)
+      offset += 4
+      const value = bytes.subarray(offset, offset + len)
+      offset += len
       statement.push(tag === 0 ? decoder.decode(value) : value.slice().buffer)
     }
-    statements.push(statement)
+    statements[i] = statement
   }
   return statements
 }
@@ -96,14 +139,12 @@ export function render(engine: Contracts.Engine, options: render.Options): rende
   if (status === 1) return { kind: 'declined', reason: decoder.decode(output.subarray(1)) }
   if (status !== 0) throw new Error(decoder.decode(output.subarray(1)))
 
-  const view = new DataView(output.buffer, output.byteOffset + 1, 4)
-  const headersLength = view.getUint32(0, true)
+  const headersLength = readU32(output, 1)
+  const headersJson = decoder.decode(output.subarray(5, 5 + headersLength))
   return {
-    body: output.slice(5 + headersLength),
-    headers: JSON.parse(decoder.decode(output.subarray(5, 5 + headersLength))) as [
-      string,
-      string,
-    ][],
+    body: output.subarray(5 + headersLength),
+    headers: JSON.parse(headersJson) as [string, string][],
+    headersJson,
     kind: 'rendered',
   }
 }
@@ -120,6 +161,6 @@ export declare namespace render {
     sql: Contracts.SqlHost
   }
   type ReturnType =
-    | { body: Uint8Array; headers: [string, string][]; kind: 'rendered' }
+    | { body: Uint8Array; headers: [string, string][]; headersJson: string; kind: 'rendered' }
     | { kind: 'declined'; reason: string }
 }

@@ -27,6 +27,7 @@ type Speculative = {
   body: Uint8Array
   controller: AbortController
   endpoint: string
+  headerPairs: [string, string][]
   headers: string
   response: Promise<Response>
 }
@@ -39,18 +40,92 @@ const maxTimerMs = 2 ** 31 - 1
 
 const noop = () => {}
 
+const HEX: readonly string[] = Array.from({ length: 256 }, (_, index) =>
+  index.toString(16).padStart(2, '0'),
+)
+
+const endpointOrigins = new Map<string, string | undefined>()
+
+function endpointOrigin(endpoint: string): string | undefined {
+  const cached = endpointOrigins.get(endpoint)
+  if (cached !== undefined || endpointOrigins.has(endpoint)) return cached
+  const origin = URL.parse(endpoint)?.origin
+  if (endpointOrigins.size >= 64) endpointOrigins.clear()
+  endpointOrigins.set(endpoint, origin)
+  return origin
+}
+
+function readU32(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset]! |
+      (bytes[offset + 1]! << 8) |
+      (bytes[offset + 2]! << 16) |
+      (bytes[offset + 3]! << 24)) >>>
+    0
+  )
+}
+
+function writeU32(bytes: Uint8Array, offset: number, value: number): void {
+  bytes[offset] = value & 0xff
+  bytes[offset + 1] = (value >>> 8) & 0xff
+  bytes[offset + 2] = (value >>> 16) & 0xff
+  bytes[offset + 3] = (value >>> 24) & 0xff
+}
+
+function bytesEqualAt(
+  left: Uint8Array,
+  leftOffset: number,
+  right: Uint8Array,
+  rightOffset: number,
+  length: number,
+): boolean {
+  if (length >= 256) {
+    const leftByte = left.byteOffset + leftOffset
+    const rightByte = right.byteOffset + rightOffset
+    if ((leftByte & 3) === (rightByte & 3)) {
+      const lead = (4 - (leftByte & 3)) & 3
+      for (let index = 0; index < lead; index++)
+        if (left[leftOffset + index] !== right[rightOffset + index]) return false
+      const words = (length - lead) >>> 2
+      const a = new Uint32Array(left.buffer, leftByte + lead, words)
+      const b = new Uint32Array(right.buffer, rightByte + lead, words)
+      for (let index = 0; index < words; index++) if (a[index] !== b[index]) return false
+      for (let index = lead + (words << 2); index < length; index++)
+        if (left[leftOffset + index] !== right[rightOffset + index]) return false
+      return true
+    }
+  }
+  let index = 0
+  const limit = length - 3
+  for (; index < limit; index += 4) {
+    if (
+      left[leftOffset + index] !== right[rightOffset + index] ||
+      left[leftOffset + index + 1] !== right[rightOffset + index + 1] ||
+      left[leftOffset + index + 2] !== right[rightOffset + index + 2] ||
+      left[leftOffset + index + 3] !== right[rightOffset + index + 3]
+    )
+      return false
+  }
+  for (; index < length; index++)
+    if (left[leftOffset + index] !== right[rightOffset + index]) return false
+  return true
+}
+
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   const length = left.byteLength
   if (length !== right.byteLength) return false
   if (left === right) return true
-  const aligned = (left.byteOffset & 3) === 0 && (right.byteOffset & 3) === 0 ? length >>> 2 : 0
-  if (aligned > 0) {
-    const a = new Uint32Array(left.buffer, left.byteOffset, aligned)
-    const b = new Uint32Array(right.buffer, right.byteOffset, aligned)
-    for (let index = 0; index < aligned; index++) if (a[index] !== b[index]) return false
+  return bytesEqualAt(left, 0, right, 0, length)
+}
+
+function headersEqual(
+  left: readonly [string, string][],
+  right: readonly [string, string][],
+): boolean {
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) {
+    if (left[index]![0] !== right[index]![0] || left[index]![1] !== right[index]![1]) return false
   }
-  for (let index = aligned << 2; index < length; index++)
-    if (left[index] !== right[index]) return false
   return true
 }
 
@@ -135,7 +210,7 @@ type BodyPusher = {
   clear(): void
 }
 
-function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8Array): BodyPusher {
+function createBodyPusher(getMem: () => Uint8Array<ArrayBuffer>): BodyPusher {
   const chunks = new Map<number, Uint8Array>()
   const maxPooledBytes = 64 * 1024
   let pool: Uint8Array | undefined
@@ -143,6 +218,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
   let prefixEnd = 0
   type Slot = {
     bytes: Uint8Array | undefined
+    limit: number
     flat: Uint8Array | undefined
     offset: number
     pooled: boolean
@@ -217,7 +293,8 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       if (pushed.size === 0 && length > 0 && length <= maxPooledBytes) {
         const backing = ensurePool(length)
         pushed.set(slot, {
-          bytes: new Uint8Array(backing.buffer, 0, length),
+          bytes: backing,
+          limit: length,
           flat: undefined,
           offset: 0,
           parts: [],
@@ -235,6 +312,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       }
       pushed.set(slot, {
         bytes: undefined,
+        limit: 0,
         flat: length > maxPooledBytes ? new Uint8Array(length) : undefined,
         offset: 0,
         parts: [],
@@ -250,16 +328,22 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
     push: (slot: number, pointer: number, length: number) => {
       const target = pushed.get(slot)
       if (!target || length === 0) return
-      const src = readBytes(pointer, length)
+      const mem = getMem()
       if (target.pooled && target.bytes) {
         const end = target.offset + length
-        if (end <= target.bytes.byteLength) {
-          if (end <= prefixEnd && bytesEqual(target.bytes.subarray(target.offset, end), src)) {
+        if (end <= target.limit) {
+          if (end <= prefixEnd && bytesEqualAt(target.bytes, target.offset, mem, pointer, length)) {
             target.offset = end
             return
           }
           invalidatePoolFrom(target.offset)
-          target.bytes.set(src, target.offset)
+          if (length <= 32) {
+            const dst = target.bytes
+            const off = target.offset
+            for (let i = 0; i < length; i++) dst[off + i] = mem[pointer + i]!
+          } else {
+            target.bytes.set(mem.subarray(pointer, pointer + length), target.offset)
+          }
           target.offset = end
           if (end > prefixEnd) prefixEnd = end
           return
@@ -269,7 +353,13 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       if (target.flat) {
         const end = target.offset + length
         if (end <= target.flat.byteLength) {
-          target.flat.set(src, target.offset)
+          if (length <= 32) {
+            const dst = target.flat
+            const off = target.offset
+            for (let i = 0; i < length; i++) dst[off + i] = mem[pointer + i]!
+          } else {
+            target.flat.set(mem.subarray(pointer, pointer + length), target.offset)
+          }
           target.offset = end
           return
         }
@@ -278,7 +368,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       target.total += length
       if (length >= tailBlockBytes) {
         flushTail(target)
-        target.parts.push(src.slice())
+        target.parts.push(mem.subarray(pointer, pointer + length).slice())
         return
       }
       if (!target.tail || target.tail.byteLength - target.tailLen < length) {
@@ -286,18 +376,24 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
         target.tail = new Uint8Array(tailBlockBytes)
         target.tailLen = 0
       }
-      target.tail.set(src, target.tailLen)
+      if (length <= 32) {
+        const dst = target.tail
+        const off = target.tailLen
+        for (let i = 0; i < length; i++) dst[off + i] = mem[pointer + i]!
+      } else {
+        target.tail.set(mem.subarray(pointer, pointer + length), target.tailLen)
+      }
       target.tailLen += length
     },
     pushCache: (slot: number, lo: number, hi: number, pointer: number, length: number) => {
       const target = pushed.get(slot)
       if (!target || length === 0) return
+      const mem = getMem()
       if (target.pooled && target.bytes) {
         const end = target.offset + length
-        if (end <= target.bytes.byteLength) {
-          const src = readBytes(pointer, length)
+        if (end <= target.limit) {
           invalidatePoolFrom(target.offset)
-          target.bytes.set(src, target.offset)
+          target.bytes.set(mem.subarray(pointer, pointer + length), target.offset)
           poolCached.set(key(lo, hi), { length, offset: target.offset })
           target.offset = end
           if (end > prefixEnd) prefixEnd = end
@@ -307,7 +403,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       }
       if (target.flat) spillFlat(target)
       flushTail(target)
-      const copy = readBytes(pointer, length).slice()
+      const copy = mem.subarray(pointer, pointer + length).slice()
       chunks.set(key(lo, hi), copy)
       target.parts.push(copy)
       target.total += length
@@ -320,7 +416,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
         if (
           entry &&
           entry.offset === target.offset &&
-          target.offset + entry.length <= target.bytes.byteLength
+          target.offset + entry.length <= target.limit
         ) {
           target.offset += entry.length
           return entry.length
@@ -400,7 +496,7 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
       })
     },
     chunkPut: (lo: number, hi: number, pointer: number, length: number) => {
-      chunks.set(key(lo, hi), readBytes(pointer, length).slice())
+      chunks.set(key(lo, hi), getMem().subarray(pointer, pointer + length).slice())
       return 1
     },
     chunkLength: (lo: number, hi: number) => {
@@ -410,13 +506,16 @@ function createBodyPusher(readBytes: (pointer: number, length: number) => Uint8A
     chunkGet: (lo: number, hi: number, pointer: number, length: number) => {
       const chunk = chunks.get(key(lo, hi))
       if (!chunk || chunk.byteLength !== length) return 0
-      readBytes(pointer, length).set(chunk)
+      getMem().set(chunk, pointer)
       return chunk.byteLength
     },
     chunkRead: (lo: number, hi: number, at: number, pointer: number, length: number) => {
       const chunk = chunks.get(key(lo, hi))
       if (!chunk || at + length > chunk.byteLength) return 0
-      readBytes(pointer, length).set(chunk.subarray(at, at + length))
+      getMem().set(
+        at === 0 && length === chunk.byteLength ? chunk : chunk.subarray(at, at + length),
+        pointer,
+      )
       return 1
     },
     chunkDrop: (lo: number, hi: number) => {
@@ -438,6 +537,8 @@ const sharedEncoder = new TextEncoder()
 
 const sharedDecoder = new TextDecoder()
 
+const fatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
+
 function instantiateModule(
   module: WebAssembly.Module,
   imports: WebAssembly.Imports,
@@ -457,26 +558,32 @@ async function localResumeEngine(module: WebAssembly.Module): Promise<Contracts.
     resume(pointer: number, length: number): number
   }
   let exports: ResumeExports | undefined
+  let cachedMem: Uint8Array<ArrayBuffer> = new Uint8Array(0)
   let sql: ((statements: Uint8Array) => Uint8Array) | undefined
   let reply: Uint8Array = new Uint8Array(0)
-  const bytes = (pointer: number, length: number) =>
-    new Uint8Array(exports!.memory.buffer, pointer, length)
+  const mem = (): Uint8Array<ArrayBuffer> => {
+    const buffer = exports!.memory.buffer
+    if (cachedMem.buffer !== buffer) cachedMem = new Uint8Array(buffer)
+    return cachedMem
+  }
   const resume = {
     sql: (pointer: number, length: number) => {
       if (!sql) throw new Error('the resume path reads SQL only while it renders')
-      reply = sql(bytes(pointer, length).slice())
+      reply = sql(mem().subarray(pointer, pointer + length).slice())
       return reply.byteLength
     },
     sql_read: (pointer: number) => {
-      bytes(pointer, reply.byteLength).set(reply)
+      mem().set(reply, pointer)
     },
   }
   const instance = await instantiateModule(module, { resume })
   const wasm = instance.exports as unknown as ResumeExports
   exports = wasm
+  cachedMem = new Uint8Array(wasm.memory.buffer)
   return {
     close() {
       exports = undefined
+      cachedMem = new Uint8Array(0)
       sql = undefined
       reply = new Uint8Array(0)
     },
@@ -490,10 +597,10 @@ async function localResumeEngine(module: WebAssembly.Module): Promise<Contracts.
       sql = read
       try {
         const pointer = wasm.allocate(input.byteLength)
-        new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)
+        mem().set(input, pointer)
         const at = wasm.resume(pointer, input.byteLength)
         const length = wasm.output_length()
-        return new Uint8Array(wasm.memory.buffer, at, length).slice()
+        return mem().subarray(at, at + length).slice()
       } finally {
         sql = undefined
         reply = new Uint8Array(0)
@@ -517,7 +624,7 @@ function moduleSnapshots(module: WebAssembly.Module): Map<bigint, Uint8Array> {
 }
 
 function engineHostImports(
-  bytes: (pointer: number, length: number) => Uint8Array<ArrayBuffer>,
+  getMem: () => Uint8Array<ArrayBuffer>,
   pusherOf: () => BodyPusher,
   storedOf: () => Map<bigint, Uint8Array>,
   hostOf: () => Contracts.EngineHost,
@@ -539,38 +646,46 @@ function engineHostImports(
       pusherOf().chunkRead(lo, hi, at, pointer, length),
     chunk_drop: (lo: number, hi: number) => pusherOf().chunkDrop(lo, hi),
     row_read: (key: number, keyLength: number, pointer: number, length: number) => {
-      const body = hostOf().rowRead?.(bytes(key, keyLength).slice(), length)
+      const body = hostOf().rowRead?.(getMem().subarray(key, key + keyLength).slice(), length)
       if (!body || body.byteLength !== length) return 0
-      bytes(pointer, length).set(body)
+      getMem().set(body, pointer)
       return 1
     },
     dispatch: (id: number, pointer: number, length: number) =>
-      hostOf().dispatch(id, bytes(pointer, length)),
+      hostOf().dispatch(id, getMem().subarray(pointer, pointer + length)),
     dispatch_body: (
       id: number,
       pointer: number,
       length: number,
       body: number,
       bodyLength: number,
-    ) => hostOf().dispatch(id, bytes(pointer, length), bytes(body, bodyLength).slice()),
+    ) => {
+      const mem = getMem()
+      hostOf().dispatch(
+        id,
+        mem.subarray(pointer, pointer + length),
+        mem.subarray(body, body + bodyLength).slice(),
+      )
+    },
     dispatch_pushed: (id: number, pointer: number, length: number, slot: number) =>
-      hostOf().dispatch(id, bytes(pointer, length), pusherOf().take(slot)),
+      hostOf().dispatch(id, getMem().subarray(pointer, pointer + length), pusherOf().take(slot)),
     cancel: (id: number) => hostOf().cancel(id),
     clock: (monotonic: number) => (monotonic ? performance.now() : Date.now()),
     calendar_date: (pointer: number, length: number) =>
-      calendarDate(sharedDecoder.decode(bytes(pointer, length))),
+      calendarDate(sharedDecoder.decode(getMem().subarray(pointer, pointer + length))),
     random: (pointer: number, length: number) => {
-      fillRandom(bytes(pointer, length))
+      fillRandom(getMem().subarray(pointer, pointer + length))
     },
     reply: (id: number, pointer: number, length: number) =>
-      hostOf().reply(id, bytes(pointer, length)),
-    panicked: (pointer: number, length: number) => hostOf().panicked(bytes(pointer, length)),
+      hostOf().reply(id, getMem().subarray(pointer, pointer + length)),
+    panicked: (pointer: number, length: number) =>
+      hostOf().panicked(getMem().subarray(pointer, pointer + length)),
     snapshot_length: (setup: bigint) => storedOf().get(setup)?.length ?? 0,
-    snapshot_read: (setup: bigint, pointer: number, length: number) => {
-      bytes(pointer, length).set(storedOf().get(setup)!)
+    snapshot_read: (setup: bigint, pointer: number, _length: number) => {
+      getMem().set(storedOf().get(setup)!, pointer)
     },
     snapshot_write: (setup: bigint, pointer: number, length: number) => {
-      storedOf().set(setup, bytes(pointer, length).slice())
+      storedOf().set(setup, getMem().subarray(pointer, pointer + length).slice())
     },
   }
 }
@@ -584,6 +699,8 @@ export async function localEngine(
     allocate(length: number): number
     output_length(): number
     poll(): void
+    complete_and_poll?(id: number, pointer: number, length: number): void
+    complete_bytes_and_poll?(id: number, pointer: number, length: number): void
     resume(pointer: number, length: number): number
     wire_decoder_decode?(handle: number, pointer: number, length: number): number
     wire_decoder_free?(handle: number): void
@@ -595,14 +712,18 @@ export async function localEngine(
     wire_output_ptr?(): number
   } & Record<Contracts.EngineCall, (id: number, pointer: number, length: number) => void>
   let exports: Exports | undefined
+  let cachedMem: Uint8Array<ArrayBuffer> = new Uint8Array(0)
   let sql: ((statements: Uint8Array) => Uint8Array) | undefined
   let reply: Uint8Array = new Uint8Array(0)
   const stored = moduleSnapshots(module)
-  const bytes = (pointer: number, length: number) =>
-    new Uint8Array(exports!.memory.buffer, pointer, length)
-  const pusher = createBodyPusher(bytes)
+  const mem = (): Uint8Array<ArrayBuffer> => {
+    const buffer = exports!.memory.buffer
+    if (cachedMem.buffer !== buffer) cachedMem = new Uint8Array(buffer)
+    return cachedMem
+  }
+  const pusher = createBodyPusher(mem)
   const imports = engineHostImports(
-    bytes,
+    mem,
     () => pusher,
     () => stored,
     () => host,
@@ -610,16 +731,21 @@ export async function localEngine(
   const resume = {
     sql: (pointer: number, length: number) => {
       if (!sql) throw new Error('the resume path reads SQL only while it renders')
-      reply = sql(bytes(pointer, length).slice())
+      reply = sql(mem().subarray(pointer, pointer + length).slice())
       return reply.byteLength
     },
     sql_read: (pointer: number) => {
-      bytes(pointer, reply.byteLength).set(reply)
+      mem().set(reply, pointer)
     },
   }
   const instance = await instantiateModule(module, { host: imports, resume })
   const wasm = instance.exports as unknown as Exports
   exports = wasm
+  cachedMem = new Uint8Array(wasm.memory.buffer)
+  const completeAndPoll =
+    typeof wasm.complete_and_poll === 'function' ? wasm.complete_and_poll : undefined
+  const completeBytesAndPoll =
+    typeof wasm.complete_bytes_and_poll === 'function' ? wasm.complete_bytes_and_poll : undefined
   const wire =
     typeof wasm.wire_encoder_new === 'function' &&
     typeof wasm.wire_encoder_encode === 'function' &&
@@ -631,32 +757,27 @@ export async function localEngine(
     typeof wasm.wire_output_len === 'function'
       ? {
           createEncoder() {
-            const wireEnc = new TextEncoder()
-            const wireDec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
             let handle = wasm.wire_encoder_new!()
             const encodeBatch = (frames: readonly string[]): Uint8Array<ArrayBuffer> => {
               if (handle === 0) throw new Error('wire encoder disposed')
-              const parts = frames.map((frame) => wireEnc.encode(frame))
+              const parts = frames.map((frame) => sharedEncoder.encode(frame))
               let total = 0
               for (const part of parts) total += 4 + part.length
               const packed = new Uint8Array(total)
-              const view = new DataView(packed.buffer)
               let offset = 0
               for (const part of parts) {
-                view.setUint32(offset, part.length, true)
+                writeU32(packed, offset, part.length)
                 offset += 4
                 packed.set(part, offset)
                 offset += part.length
               }
               const ptr = wasm.allocate(packed.length)
-              new Uint8Array(wasm.memory.buffer, ptr, packed.length).set(packed)
+              mem().set(packed, ptr)
               const written = wasm.wire_encoder_encode!(handle, ptr, packed.length)
-              const out = new Uint8Array(
-                wasm.memory.buffer,
-                wasm.wire_output_ptr!(),
-                wasm.wire_output_len!(),
-              ).slice()
-              if (written < 0) throw new Error(wireDec.decode(out))
+              const outPtr = wasm.wire_output_ptr!()
+              const outLen = wasm.wire_output_len!()
+              const out = mem().subarray(outPtr, outPtr + outLen).slice()
+              if (written < 0) throw new Error(fatalDecoder.decode(out))
               return out
             }
             return {
@@ -671,27 +792,23 @@ export async function localEngine(
             }
           },
           createDecoder(maxFrameBytes: number) {
-            const wireDec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
             let handle = wasm.wire_decoder_new!(maxFrameBytes)
             return {
               decode(input: Uint8Array): string[] {
                 if (handle === 0) throw new Error('wire decoder disposed')
                 const ptr = wasm.allocate(input.length)
-                new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input)
+                mem().set(input, ptr)
                 const written = wasm.wire_decoder_decode!(handle, ptr, input.length)
-                const out = new Uint8Array(
-                  wasm.memory.buffer,
-                  wasm.wire_output_ptr!(),
-                  wasm.wire_output_len!(),
-                ).slice()
-                if (written < 0) throw new Error(wireDec.decode(out))
-                const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
+                const outPtr = wasm.wire_output_ptr!()
+                const outLen = wasm.wire_output_len!()
+                const out = mem().subarray(outPtr, outPtr + outLen)
+                if (written < 0) throw new Error(fatalDecoder.decode(out))
                 const decoded: string[] = []
                 let offset = 0
                 while (offset < out.length) {
-                  const len = view.getUint32(offset, true)
+                  const len = readU32(out, offset)
                   offset += 4
-                  decoded.push(wireDec.decode(out.subarray(offset, offset + len)))
+                  decoded.push(fatalDecoder.decode(out.subarray(offset, offset + len)))
                   offset += len
                 }
                 return decoded
@@ -710,6 +827,7 @@ export async function localEngine(
     ...(wire ? { wire } : {}),
     close() {
       exports = undefined
+      cachedMem = new Uint8Array(0)
       sql = undefined
       reply = new Uint8Array(0)
       pusher.clear()
@@ -720,7 +838,15 @@ export async function localEngine(
     enter(call, id, length, fill) {
       if (call && fill) {
         const pointer = wasm.allocate(length)
-        fill(new Uint8Array(wasm.memory.buffer, pointer, length))
+        fill(mem().subarray(pointer, pointer + length))
+        if (call === 'complete' && completeAndPoll) {
+          completeAndPoll(id, pointer, length)
+          return
+        }
+        if (call === 'complete_bytes' && completeBytesAndPoll) {
+          completeBytesAndPoll(id, pointer, length)
+          return
+        }
         wasm[call](id, pointer, length)
       }
       wasm.poll()
@@ -729,9 +855,10 @@ export async function localEngine(
       sql = read
       try {
         const pointer = wasm.allocate(input.byteLength)
-        new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)
+        mem().set(input, pointer)
         const at = wasm.resume(pointer, input.byteLength)
-        return new Uint8Array(wasm.memory.buffer, at, wasm.output_length()).slice()
+        const length = wasm.output_length()
+        return mem().subarray(at, at + length).slice()
       } finally {
         sql = undefined
         reply = new Uint8Array(0)
@@ -754,21 +881,25 @@ async function create(
     type TxResult = Awaited<ReturnType<Contracts.SqlHost['transaction']>>
     type StmtRows = TxResult[number]
     let entries: Map<string, StmtRows> | undefined
-    const stmtKey = (s: Contracts.Statement) =>
-      s
-        .map((part) => {
-          if (part instanceof ArrayBuffer || ArrayBuffer.isView(part)) {
-            const view =
-              part instanceof ArrayBuffer
+    const stmtKey = (s: Contracts.Statement) => {
+      let out = 's:' + String(s[0])
+      for (let p = 1; p < s.length; p++) {
+        const part = s[p]
+        if (part instanceof ArrayBuffer || ArrayBuffer.isView(part)) {
+          const view =
+            part instanceof Uint8Array
+              ? part
+              : part instanceof ArrayBuffer
                 ? new Uint8Array(part)
                 : new Uint8Array(part.buffer, part.byteOffset, part.byteLength)
-            let hex = 'b:'
-            for (let i = 0; i < view.byteLength; i++) hex += view[i]!.toString(16).padStart(2, '0')
-            return hex
-          }
-          return 's:' + String(part)
-        })
-        .join('')
+          out += 'b:'
+          for (let i = 0; i < view.byteLength; i++) out += HEX[view[i]!]!
+        } else {
+          out += 's:' + String(part)
+        }
+      }
+      return out
+    }
     return {
       enable() {
         entries = new Map()
@@ -914,8 +1045,8 @@ async function create(
     modelCount: 0,
     engine: undefined as unknown as Contracts.Engine,
     resumeEngine: undefined as Contracts.Engine | undefined,
-    encoder: new TextEncoder(),
-    decoder: new TextDecoder(),
+    encoder: sharedEncoder,
+    decoder: sharedDecoder,
     inflight: new Map<number, () => void>(),
     sleeps: new Set<number>(),
     bodies: new Map<
@@ -1060,43 +1191,126 @@ async function create(
       void internal.dispatch(id, request, received)
     },
 
-    async dispatch(id: number, request: { op: string }, received: number): Promise<void> {
-      const names = state.opNames.get(request.op) ?? internal.cacheOp(request.op)
+    dispatch(id: number, request: { op: string; [key: string]: any }, received: number): void {
+      const op = request.op
+      const names = state.opNames.get(op) ?? internal.cacheOp(op)
       const started = performance.now()
       state.timings.record(names.queue, started - received)
-      try {
-        const result = await internal.execute(id, request)
-        internal.completeOk(id, result)
-      } catch (error) {
-        internal.completeError(id, error)
-      } finally {
-        state.timings.record(names.host, performance.now() - started)
+      if (op === 'log' || op === 'store') {
+        if (!internal.live(id)) {
+          state.timings.record(names.host, performance.now() - started)
+          if (state.depth > 0) queueMicrotask(() => internal.completeOk(id, null))
+          else internal.completeOk(id, null)
+          return
+        }
+        if (op === 'log') state.counters.log_calls++
+        else state.counters.store_calls++
+        const sqlStarted = op === 'store' ? performance.now() : 0
+        try {
+          const result = state.sql.transaction(
+            op,
+            request.operation,
+            internal.statements(request.statements, request.body),
+            request.access,
+          )
+          if (result instanceof Promise) {
+            result.then(
+              (rows) => {
+                if (op === 'store')
+                  state.checkpointTimings.record(request.operation, performance.now() - sqlStarted)
+                try {
+                  internal.completeOk(id, internal.rows(rows))
+                } catch (error) {
+                  internal.completeError(id, error)
+                } finally {
+                  state.timings.record(names.host, performance.now() - started)
+                }
+              },
+              (error) => {
+                if (op === 'store')
+                  state.checkpointTimings.record(request.operation, performance.now() - sqlStarted)
+                internal.completeError(id, error)
+                state.timings.record(names.host, performance.now() - started)
+              },
+            )
+            return
+          }
+          if (op === 'store')
+            state.checkpointTimings.record(request.operation, performance.now() - sqlStarted)
+          const encoded = internal.rows(result)
+          state.timings.record(names.host, performance.now() - started)
+          if (state.depth > 0) queueMicrotask(() => internal.completeOk(id, encoded))
+          else internal.completeOk(id, encoded)
+        } catch (error) {
+          if (op === 'store')
+            state.checkpointTimings.record(request.operation, performance.now() - sqlStarted)
+          state.timings.record(names.host, performance.now() - started)
+          if (state.depth > 0) queueMicrotask(() => internal.completeError(id, error))
+          else internal.completeError(id, error)
+        }
+        return
       }
+      internal.execute(id, request).then(
+        (result) => {
+          internal.completeOk(id, result)
+          state.timings.record(names.host, performance.now() - started)
+        },
+        (error) => {
+          internal.completeError(id, error)
+          state.timings.record(names.host, performance.now() - started)
+        },
+      )
     },
 
-    async dispatchBinary(
-      id: number,
-      tag: number,
-      raw: Uint8Array,
-      received: number,
-    ): Promise<void> {
+    dispatchBinary(id: number, tag: number, raw: Uint8Array, received: number): void {
       const op = binaryOpNames[tag]
       if (!op) {
         const request = JSON.parse(state.decoder.decode(raw.subarray(2)))
-        void internal.dispatch(id, request, received)
+        internal.dispatch(id, request, received)
         return
       }
       const names = state.opNames.get(op) ?? internal.cacheOp(op)
       const started = performance.now()
       state.timings.record(names.queue, started - received)
+      if (tag === 0 || tag === 2) {
+        try {
+          if (tag === 0) {
+            internal.notify()
+            state.options.wake?.()
+          } else {
+            const bodyId = raw[2]! | (raw[3]! << 8) | (raw[4]! << 16) | (raw[5]! << 24)
+            const body = state.bodies.get(bodyId)
+            if (body) {
+              state.bodies.delete(bodyId)
+              internal.finishModel(body.timing, 'closed')
+              void body.reader.cancel().catch(() => undefined)
+              body.controller?.abort()
+            }
+          }
+          state.timings.record(names.host, performance.now() - started)
+          if (state.depth > 0) queueMicrotask(() => internal.completeOk(id, null))
+          else internal.completeOk(id, null)
+        } catch (error) {
+          state.timings.record(names.host, performance.now() - started)
+          if (state.depth > 0) queueMicrotask(() => internal.completeError(id, error))
+          else internal.completeError(id, error)
+        }
+        return
+      }
+      void internal.dispatchBinaryAsync(id, tag, op, names, raw, started)
+    },
+
+    async dispatchBinaryAsync(
+      id: number,
+      tag: number,
+      op: string,
+      names: { queue: string; host: string },
+      raw: Uint8Array,
+      started: number,
+    ): Promise<void> {
       try {
         let result: unknown
         switch (tag) {
-          case 0:
-            internal.notify()
-            state.options.wake?.()
-            result = null
-            break
           case 1: {
             const bodyId = raw[2]! | (raw[3]! << 8) | (raw[4]! << 16) | (raw[5]! << 24)
             const body = state.bodies.get(bodyId)
@@ -1137,18 +1351,6 @@ async function create(
               timing.bytes += chunk.value.byteLength
               result = chunk.value
             }
-            break
-          }
-          case 2: {
-            const bodyId = raw[2]! | (raw[3]! << 8) | (raw[4]! << 16) | (raw[5]! << 24)
-            const body = state.bodies.get(bodyId)
-            if (body) {
-              state.bodies.delete(bodyId)
-              internal.finishModel(body.timing, 'closed')
-              void body.reader.cancel().catch(() => undefined)
-              body.controller?.abort()
-            }
-            result = null
             break
           }
           case 10: {
@@ -1321,7 +1523,7 @@ async function create(
           const timing = internal.allocateModel({
             runtime_id: state.runtimeId,
             dispatch_id: id,
-            origin: URL.parse(request.endpoint)?.origin,
+            origin: endpointOrigin(request.endpoint),
             provider: request.provider ?? null,
             started_ms: internal.elapsed(),
           })
@@ -2099,11 +2301,13 @@ async function create(
     },
 
     notify() {
+      if (state.watchers.size === 0) return
       for (const watcher of [...state.watchers]) watcher()
     },
 
     statements(statements: any[], body?: Uint8Array): Contracts.Statement[] {
-      for (const statement of statements) {
+      for (let s = 0; s < statements.length; s++) {
+        const statement = statements[s]
         const head = statement[0]
         if (typeof head === 'number') {
           const query = state.queries.get(head)
@@ -2119,7 +2323,16 @@ async function create(
           if (range === undefined) continue
           if (body === undefined)
             throw new Error('a SQL statement binds bytes the request does not carry')
-          statement[index] = body.slice(range[0], range[0] + range[1]).buffer
+          const start = range[0]
+          const len = range[1]
+          statement[index] =
+            start === 0 &&
+            len === body.byteLength &&
+            body.byteOffset === 0 &&
+            body.byteLength === body.buffer.byteLength &&
+            body.buffer instanceof ArrayBuffer
+              ? body.buffer
+              : body.slice(start, start + len).buffer
         }
       }
       return statements as Contracts.Statement[]
@@ -2128,48 +2341,67 @@ async function create(
     rows(statements: Contracts.SqlValue[][][]): Encoded {
       let length = 4
       const cells: (string | Uint8Array | null)[] = []
-      for (const rows of statements) {
+      for (let s = 0; s < statements.length; s++) {
+        const rows = statements[s]!
         length += 4
-        for (const row of rows) {
+        for (let r = 0; r < rows.length; r++) {
+          const row = rows[r]!
           length += 4 + 4 * row.length
-          for (const cell of row) {
-            const prepared = (() => {
-              if (cell === null) return cell
-              if (cell instanceof ArrayBuffer) return new Uint8Array(cell)
-              if (ArrayBuffer.isView(cell))
-                return new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
-              if (typeof cell !== 'string')
-                throw new Error('SQL host returned a value that is neither text, bytes nor null')
-              return Utf8.ascii(cell) ? cell : state.encoder.encode(cell)
-            })()
+          for (let c = 0; c < row.length; c++) {
+            const cell = row[c]
+            let prepared: string | Uint8Array | null
+            if (cell === null) {
+              prepared = null
+            } else if (cell instanceof Uint8Array) {
+              prepared = cell
+            } else if (cell instanceof ArrayBuffer) {
+              prepared = new Uint8Array(cell)
+            } else if (ArrayBuffer.isView(cell)) {
+              prepared = new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
+            } else if (typeof cell === 'string') {
+              prepared = Utf8.ascii(cell) ? cell : state.encoder.encode(cell)
+            } else {
+              throw new Error('SQL host returned a value that is neither text, bytes nor null')
+            }
             cells.push(prepared)
             if (prepared !== null) length += prepared.length
           }
         }
       }
       return encodedReply(length, (bytes) => {
-        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
         let offset = 0
         let next = 0
-        const count = (value: number) => {
-          view.setUint32(offset, value, true)
+        writeU32(bytes, offset, statements.length)
+        offset += 4
+        for (let s = 0; s < statements.length; s++) {
+          const rows = statements[s]!
+          writeU32(bytes, offset, rows.length)
           offset += 4
-        }
-        count(statements.length)
-        for (const rows of statements) {
-          count(rows.length)
-          for (const row of rows) {
-            count(row.length)
-            for (let column = 0; column < row.length; column++) {
+          for (let r = 0; r < rows.length; r++) {
+            const row = rows[r]!
+            const columns = row.length
+            writeU32(bytes, offset, columns)
+            offset += 4
+            for (let column = 0; column < columns; column++) {
               const cell = cells[next++] as string | Uint8Array | null
               if (cell === null) {
-                count(NULL_CELL)
+                writeU32(bytes, offset, NULL_CELL)
+                offset += 4
                 continue
               }
-              count(cell.length)
-              if (typeof cell === 'string') state.encoder.encodeInto(cell, bytes.subarray(offset))
-              else bytes.set(cell, offset)
-              offset += cell.length
+              const cellLength = cell.length
+              writeU32(bytes, offset, cellLength)
+              offset += 4
+              if (typeof cell === 'string') {
+                if (cellLength <= 256) {
+                  for (let i = 0; i < cellLength; i++) bytes[offset + i] = cell.charCodeAt(i)
+                } else {
+                  state.encoder.encodeInto(cell, bytes.subarray(offset, offset + cellLength))
+                }
+              } else {
+                bytes.set(cell, offset)
+              }
+              offset += cellLength
             }
           }
         }
@@ -2333,7 +2565,7 @@ async function create(
       const timing: Contracts.RuntimeTiming = {
         runtime_id: state.runtimeId,
         dispatch_id: 0,
-        origin: URL.parse(cold.endpoint)?.origin,
+        origin: endpointOrigin(cold.endpoint),
         provider: 'claude',
         started_ms: internal.elapsed(),
         body_read_wait_ms: 0,
@@ -2360,12 +2592,12 @@ async function create(
         body: rendered.body,
         controller,
         endpoint: cold.endpoint,
-        headers: JSON.stringify(rendered.headers),
+        headerPairs: rendered.headers,
+        headers: rendered.headersJson,
         response,
       }
-      // The agent's open runs next and holds the isolate until it finishes, so give the event loop a few
-      // turns to put this request on the wire first. A cold isolate needs more than one: its connection
-      // is not open yet.
+      // Kick off main WASM module resolution while yielding a single event-loop turn so the
+      // speculative request hits the wire before instantiate/init runs synchronously.
       void WasmModule.resolve(module).catch(() => undefined)
       for (let turn = 0; turn < 4; turn++) await new Promise((resolve) => setTimeout(resolve, 0))
     },
@@ -2385,7 +2617,7 @@ async function create(
         request.provider === 'claude' &&
         (request.method ?? 'POST') === 'POST' &&
         request.endpoint === speculative.endpoint &&
-        JSON.stringify(request.headers) === speculative.headers &&
+        headersEqual(request.headers, speculative.headerPairs) &&
         bytesEqual(body, speculative.body)
       if (!same) {
         speculative.controller.abort()
@@ -2454,7 +2686,12 @@ async function create(
         state.warming = Promise.resolve()
         await internal.init(
           state.lastInit,
-          configureFields(sql, { ...hostOptions, resume: true }, state.reads),
+          configureFields(
+            sql,
+            { ...hostOptions, resume: true },
+            state.reads,
+            state.options.finishing !== undefined,
+          ),
         )
         state.recycleFloor = Math.max(threshold, state.engine.memoryBytes + 4 * 1024 * 1024)
       } finally {
@@ -2503,7 +2740,12 @@ async function create(
                 )
               : Promise.resolve(undefined),
           ])
-          await internal.send('configure', configureFields(sql, hostOptions, state.reads))
+          const fields = configureFields(
+            sql,
+            hostOptions,
+            state.reads,
+            state.options.finishing !== undefined,
+          )
           if (cold) {
             if (cold.pendingInstructions) {
               const merged = mergeProjectInstructions(
@@ -2515,7 +2757,9 @@ async function create(
               state.lastInit = merged
               cold.pendingInstructions = undefined
             }
-            await internal.init(cold.config)
+            await internal.init(cold.config, fields)
+          } else {
+            await internal.send('configure', fields)
           }
           state.cold = undefined
           state.resumeEngine?.close?.()
@@ -2640,11 +2884,7 @@ async function create(
           const started = performance.now()
           target.set(reply.body)
           target.set(head, reply.body.byteLength)
-          new DataView(target.buffer, target.byteOffset + length - 4, 4).setUint32(
-            0,
-            head.byteLength,
-            true,
-          )
+          writeU32(target, length - 4, head.byteLength)
           state.timings.record('bridge.copy', performance.now() - started)
         },
       ] as const
@@ -2900,7 +3140,10 @@ async function create(
         const init = buildInit(mergeProjectInstructions(config, project, host))
         state.lastInit = init
         state.warming = Promise.resolve()
-        await internal.init(init, configureFields(sql, hostOptions, state.reads))
+        await internal.init(
+          init,
+          configureFields(sql, hostOptions, state.reads, state.options.finishing !== undefined),
+        )
         return
       }
       const [project] = await Promise.all([
@@ -2916,7 +3159,10 @@ async function create(
       ])
       const init = buildInit(mergeProjectInstructions(config, project, host))
       state.lastInit = init
-      await internal.init(init)
+      await internal.init(
+        init,
+        configureFields(sql, hostOptions, state.reads, state.options.finishing !== undefined),
+      )
     },
 
     get metrics(): Readonly<Metrics> {
@@ -3414,12 +3660,14 @@ function configureFields(
   sql: Contracts.SqlHost,
   options: Contracts.HostOptions,
   reads: readonly string[] | 'all',
+  finishing = false,
 ) {
   return {
     at_risk: options.log_at_risk,
     blob_threshold: options.blobs
       ? (options.blobs.threshold ?? sql.value_limit ?? Number.MAX_SAFE_INTEGER)
       : undefined,
+    finishing,
     gate_shard: options.gate_shard !== undefined,
     live: options.live !== undefined,
     memory_budget: options.memory_budget,
@@ -3496,24 +3744,26 @@ function isFramed(value: unknown): value is Framed {
 }
 
 function prefixed(parts: readonly Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(parts.reduce((total, part) => total + 4 + part.byteLength, 0))
-  const view = new DataView(out.buffer)
+  let total = 0
+  for (let i = 0; i < parts.length; i++) total += 4 + parts[i]!.byteLength
+  const out = new Uint8Array(total)
   let offset = 0
-  for (const part of parts) {
-    view.setUint32(offset, part.byteLength, true)
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!
+    writeU32(out, offset, part.byteLength)
     out.set(part, offset + 4)
     offset += 4 + part.byteLength
   }
   return out
 }
 
-const snapshotPrefixBytes = new TextEncoder().encode('\0nanocode-snapshot\0')
+const snapshotPrefixBytes = sharedEncoder.encode('\0nanocode-snapshot\0')
 
 async function fallbackSnapshotRows(
   shard: Contracts.GateShard,
   sessionId: string,
 ): Promise<readonly Contracts.GateSnapshotRow[]> {
-  const encoded = new TextEncoder().encode(sessionId)
+  const encoded = sharedEncoder.encode(sessionId)
   const digest = new Uint8Array(snapshotPrefixBytes.length + encoded.length)
   digest.set(snapshotPrefixBytes, 0)
   digest.set(encoded, snapshotPrefixBytes.length)
@@ -3693,6 +3943,8 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
     allocate(length: number): number
     output_length(): number
     poll(): void
+    complete_and_poll?(id: number, pointer: number, length: number): void
+    complete_bytes_and_poll?(id: number, pointer: number, length: number): void
     resume(pointer: number, length: number): number
     activate(pointer: number, length: number): void
     deactivate(): void
@@ -3707,19 +3959,23 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
 
   let nextId = 0
   let stored = new Map<bigint, Uint8Array>()
+  let cachedMem: Uint8Array<ArrayBuffer> = new Uint8Array(0)
 
-  const bytes = (pointer: number, length: number) =>
-    new Uint8Array(wasm.memory.buffer, pointer, length)
+  const mem = (): Uint8Array<ArrayBuffer> => {
+    const buffer = wasm.memory.buffer
+    if (cachedMem.buffer !== buffer) cachedMem = new Uint8Array(buffer)
+    return cachedMem
+  }
 
   function setObject(id: string) {
     const encoded = sharedEncoder.encode(id)
     const pointer = wasm.allocate(encoded.byteLength)
-    new Uint8Array(wasm.memory.buffer, pointer, encoded.byteLength).set(encoded)
+    mem().set(encoded, pointer)
     wasm.activate(pointer, encoded.byteLength)
   }
 
   const imports = engineHostImports(
-    bytes,
+    mem,
     () => active.pusher,
     () => stored,
     () => active.host,
@@ -3727,16 +3983,18 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
   const resumeImports = {
     sql: (pointer: number, length: number) => {
       if (!active.sql) throw new Error('the resume path reads SQL only while it renders')
-      active.reply = active.sql(bytes(pointer, length).slice())
+      active.reply = active.sql(mem().subarray(pointer, pointer + length).slice())
       return active.reply.byteLength
     },
     sql_read: (pointer: number) => {
-      bytes(pointer, active.reply.byteLength).set(active.reply)
+      mem().set(active.reply, pointer)
     },
   }
 
   let loading: Promise<WebAssembly.Instance> | WebAssembly.Instance | undefined
   let wasm: Exports
+  let completeAndPoll: ((id: number, pointer: number, length: number) => void) | undefined
+  let completeBytesAndPoll: ((id: number, pointer: number, length: number) => void) | undefined
 
   return async (
     _module: WebAssembly.Module,
@@ -3768,8 +4026,15 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
         }
       }
       wasm = (await loading).exports as unknown as Exports
+      cachedMem = new Uint8Array(wasm.memory.buffer)
+      completeAndPoll =
+        typeof wasm.complete_and_poll === 'function' ? wasm.complete_and_poll : undefined
+      completeBytesAndPoll =
+        typeof wasm.complete_bytes_and_poll === 'function'
+          ? wasm.complete_bytes_and_poll
+          : undefined
     }
-    const pusher = createBodyPusher(bytes)
+    const pusher = createBodyPusher(mem)
     const objectId = String(nextId++)
     return {
       get memoryBytes() {
@@ -3780,7 +4045,15 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
         setObject(objectId)
         if (call && fill) {
           const pointer = wasm.allocate(length)
-          fill(new Uint8Array(wasm.memory.buffer, pointer, length))
+          fill(mem().subarray(pointer, pointer + length))
+          if (call === 'complete' && completeAndPoll) {
+            completeAndPoll(id, pointer, length)
+            return
+          }
+          if (call === 'complete_bytes' && completeBytesAndPoll) {
+            completeBytesAndPoll(id, pointer, length)
+            return
+          }
           wasm[call](id, pointer, length)
         }
         wasm.poll()
@@ -3790,9 +4063,10 @@ export function sharedEngineFactory(module: WasmModule.Source): Contracts.Engine
         setObject(objectId)
         try {
           const pointer = wasm.allocate(input.byteLength)
-          new Uint8Array(wasm.memory.buffer, pointer, input.byteLength).set(input)
+          mem().set(input, pointer)
           const at = wasm.resume(pointer, input.byteLength)
-          return new Uint8Array(wasm.memory.buffer, at, wasm.output_length()).slice()
+          const length = wasm.output_length()
+          return mem().subarray(at, at + length).slice()
         } finally {
           active.sql = undefined
           active.reply = new Uint8Array(0)

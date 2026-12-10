@@ -56,22 +56,29 @@ export function create(storage: Storage, options: create.Options = {}): Host {
   return {
     storage,
     transaction(kind, operation, statements, access = 'write') {
-      for (const [query, ...values] of statements) {
-        let most = 0
-        for (const value of values)
-          most +=
-            typeof value === 'string'
-              ? value.length * 3
-              : value instanceof ArrayBuffer
-                ? value.byteLength
-                : integerBytes
-        if (most <= valueLimit) continue
+      if (access !== 'read') {
+        for (let s = 0; s < statements.length; s++) {
+          const statement = statements[s]!
+          let most = 0
+          for (let i = 1; i < statement.length; i++) {
+            const value = statement[i]
+            most +=
+              typeof value === 'string'
+                ? value.length * 3
+                : value instanceof ArrayBuffer
+                  ? value.byteLength
+                  : integerBytes
+          }
+          if (most <= valueLimit) continue
 
-        const bound = bytes(values)
-        if (bound > valueLimit) throw new TooLargeError({ bytes: bound, max: valueLimit, query })
+          const bound = bytes(statement.slice(1) as Contracts.SqlValue[])
+          if (bound > valueLimit)
+            throw new TooLargeError({ bytes: bound, max: valueLimit, query: statement[0] })
+        }
       }
 
-      const started = performance.now()
+      const observe = options.observe
+      const started = observe ? performance.now() : 0
       let rows_read = 0
       let rows_written = 0
       const run = () =>
@@ -85,7 +92,7 @@ export function create(storage: Storage, options: create.Options = {}): Host {
       try {
         return access === 'read' ? run() : storage.transactionSync(run)
       } finally {
-        options.observe?.({
+        observe?.({
           kind,
           access,
           operation,

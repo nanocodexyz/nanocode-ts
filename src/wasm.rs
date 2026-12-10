@@ -175,7 +175,6 @@ impl CodexOptions {
 
 #[derive(Clone, Copy)]
 struct FinishLevers {
-    async_tools: bool,
     brief_final: bool,
     brief_finish: bool,
     finish_ambiguity: bool,
@@ -378,8 +377,6 @@ struct Configuration {
     omit_media_on_empty_cut: bool,
     #[serde(default = "enabled")]
     codesign: bool,
-    #[serde(default)]
-    async_tools: bool,
     #[serde(default)]
     finish_ambiguity: bool,
     #[serde(default)]
@@ -1140,7 +1137,6 @@ fn claude_harness(
             RefusalFallback::ReturnOnce => nanocode::claude::RefusalFallbackScope::ReturnOnce,
             RefusalFallback::Session => nanocode::claude::RefusalFallbackScope::Session,
         })
-        .async_tools(levers.async_tools)
         .brief_final(levers.brief_final)
         .brief_finish(levers.brief_finish)
         .finish_ambiguity(levers.finish_ambiguity)
@@ -1738,7 +1734,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             config.claude_orchestration,
             config.refusal_fallback,
             FinishLevers {
-                async_tools: config.async_tools,
                 brief_final: config.brief_final,
                 brief_finish: config.brief_finish,
                 finish_ambiguity: config.finish_ambiguity,
@@ -3987,6 +3982,8 @@ struct ConfigureArgs {
     #[serde(default)]
     blob_threshold: Option<usize>,
     #[serde(default)]
+    finishing: Option<bool>,
+    #[serde(default)]
     gate_shard: bool,
     #[serde(default)]
     live: Option<bool>,
@@ -4026,6 +4023,7 @@ fn apply_configure(args: ConfigureArgs) {
     events::configure(
         args.live.unwrap_or(true),
         args.published.unwrap_or(true),
+        args.finishing.unwrap_or(true),
         args.reads,
     );
     MEMORY_BUDGET.set(args.memory_budget.map(nanocode_sync::Budget::bounded));
