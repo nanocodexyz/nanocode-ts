@@ -7,7 +7,7 @@ import { mkdirs } from './files.ts'
 import * as Journal from './journal.ts'
 import { pip, shippedModules, sitePackages, unsupportedImport } from './pip.ts'
 import * as RustPython from './rustpython.ts'
-import { embeddedOverlay } from '../python/index.ts'
+import { embeddedOverlay, embeddedRootNames, preloadEmbedded } from '../python/index.ts'
 import * as PythonWheels from '../../PythonWheels.ts'
 import type { Options as PythonOptions, Sci, Spawn, SpawnResult } from '../../Python.ts'
 
@@ -55,7 +55,6 @@ function shellQuote(word: string): string {
 
 async function createVenv(ctx: CommandContext, target: string): Promise<number> {
   const base = ctx.resolve(target)
-  await mkdirs(ctx.fs, base + '/bin')
   const py = encode('#!/bin/sh\nexec python3 "$@"\n')
   const pipBin = encode('#!/bin/sh\nexec pip "$@"\n')
   const pytestBin = encode('#!/bin/sh\nexec python3 -m pytest "$@"\n')
@@ -64,22 +63,40 @@ async function createVenv(ctx: CommandContext, target: string): Promise<number> 
       shellQuote(base) +
       '\nexport VIRTUAL_ENV\nPATH="$VIRTUAL_ENV/bin:$PATH"\nexport PATH\n',
   )
-  for (const [name, data] of [
+  const cfg = encode('home = /usr/bin\ninclude-system-site-packages = true\nversion = 3.14.0\n')
+  const bins = [
     ['python', py],
     ['python3', py],
     ['pip', pipBin],
     ['pip3', pipBin],
     ['pytest', pytestBin],
     ['activate', activate],
-  ] as const) {
+  ] as const
+  if (ctx.fs.writeMany) {
+    const dirs = new Set<string>()
+    let cur = base + '/bin'
+    while (cur && cur !== '/') {
+      dirs.add(cur)
+      cur = parentOf(cur)
+    }
+    const now = Date.now()
+    const files = [
+      ...bins.map(([name, data]) => ({ data, mtime: now, path: base + '/bin/' + name })),
+      { data: cfg, mtime: now, path: base + '/pyvenv.cfg' },
+    ]
+    await ctx.fs.writeMany([...dirs].sort(), files)
+    if (ctx.fs.chmod) {
+      for (const [name] of bins) await ctx.fs.chmod(base + '/bin/' + name, 0o755).catch(() => {})
+    }
+    return 0
+  }
+  await mkdirs(ctx.fs, base + '/bin')
+  for (const [name, data] of bins) {
     const full = base + '/bin/' + name
     await ctx.fs.write(full, data)
     if (ctx.fs.chmod) await ctx.fs.chmod(full, 0o755).catch(() => {})
   }
-  await ctx.fs.write(
-    base + '/pyvenv.cfg',
-    encode('home = /usr/bin\ninclude-system-site-packages = true\nversion = 3.14.0\n'),
-  )
+  await ctx.fs.write(base + '/pyvenv.cfg', cfg)
   return 0
 }
 
@@ -88,6 +105,7 @@ async function runUvCommand(
   mode: 'uv' | 'uvx',
   runPython: CommandHandler,
   extra?: PythonOptions['packages'],
+  carriedKey?: object,
 ): Promise<number> {
   const args = ctx.args.slice()
   if (mode === 'uv') {
@@ -97,15 +115,15 @@ async function runUvCommand(
     }
     if (args[0] === 'pip') {
       const rest = args.slice(1).filter((arg) => arg !== '--system')
-      return pip(ctx, rest, extra)
+      return pip(ctx, rest, extra, carriedKey)
     }
     if (args[0] === 'add') {
       const rest = args.slice(1).filter((arg) => arg !== '--system')
-      return pip(ctx, ['install', ...rest], extra)
+      return pip(ctx, ['install', ...rest], extra, carriedKey)
     }
     if (args[0] === 'remove') {
       const rest = args.slice(1).filter((arg) => arg !== '--system')
-      return pip(ctx, ['uninstall', '-y', ...rest], extra)
+      return pip(ctx, ['uninstall', '-y', ...rest], extra, carriedKey)
     }
     if (args[0] === 'venv') {
       let target = '.venv'
@@ -137,7 +155,7 @@ async function runUvCommand(
       const reqs = PythonWheels.parsePyproject(text)
       const specs = reqs.map((req) => (req.version ? req.name + '==' + req.version : req.name))
       if (!specs.length) return 0
-      return pip(ctx, ['install', '-q', ...specs])
+      return pip(ctx, ['install', '-q', ...specs], extra, carriedKey)
     }
     if (args[0] !== 'run')
       throw new CommandError(
@@ -197,7 +215,7 @@ async function runUvCommand(
       ),
   )
   if (missing.length) {
-    const status = await pip(ctx, ['install', '-q', ...missing], extra)
+    const status = await pip(ctx, ['install', '-q', ...missing], extra, carriedKey)
     if (status !== 0) return status
   }
   const cmd = args.slice(i)
@@ -282,16 +300,21 @@ function parse(ctx: CommandContext, args: string[]): Mode | 'help' | 'version' {
   return { kind: 'file', target: '', argv: args.slice(i), filename: ctx.resolve(file) }
 }
 
+const defaultCarriedKey = {}
+
 export function pythonCommands(
   options: PythonOptions = {},
   psh?: WasmModule.Source,
   host?: Host,
 ): Record<string, CommandHandler> {
   const maxBytes = options.maxBytes ?? 64 * 1024 * 1024
+  const carriedKey: object =
+    options.module && typeof options.module !== 'boolean' ? options.module : defaultCarriedKey
   const handler: CommandHandler = async (given) => {
     if (options.unavailable) throw new CommandError(options.unavailable, 126)
-    if (given.name === 'uv') return runUvCommand(given, 'uv', handler, options.packages)
-    if (given.name === 'uvx') return runUvCommand(given, 'uvx', handler, options.packages)
+    if (given.name === 'uv') return runUvCommand(given, 'uv', handler, options.packages, carriedKey)
+    if (given.name === 'uvx')
+      return runUvCommand(given, 'uvx', handler, options.packages, carriedKey)
     if (given.name === 'pytest')
       return handler({ ...given, name: 'python3', args: ['-m', 'pytest', ...given.args] })
     const ctx = given
@@ -305,7 +328,8 @@ export function pythonCommands(
       )
       return 0
     }
-    if (mode !== 'version' && mode.kind === 'pip') return pip(ctx, mode.argv, options.packages)
+    if (mode !== 'version' && mode.kind === 'pip')
+      return pip(ctx, mode.argv, options.packages, carriedKey)
     if (mode !== 'version' && mode.kind === 'venv') return createVenv(ctx, mode.target)
     const stdin = ctx.stdin.read()
     const sci = options.sci
@@ -369,6 +393,27 @@ async function apply(fs: FileSystem, changes: RustPython.Changes): Promise<void>
     await erase(fs, path).catch((error) => {
       if (!(error instanceof FsError)) throw error
     })
+  }
+  const allDirs = new Set<string>()
+  const addDirTree = (dir: string) => {
+    let cur = dir
+    while (cur && cur !== '/' && !allDirs.has(cur)) {
+      allDirs.add(cur)
+      cur = parentOf(cur)
+    }
+  }
+  for (const dir of changes.dirs) addDirTree(dir)
+  for (const path of changes.files.keys()) addDirTree(parentOf(path))
+  if (fs.writeMany && (changes.files.size > 1 || allDirs.size > 1)) {
+    const now = Date.now()
+    const newFiles = [...changes.files.entries()].map(([path, data]) => ({
+      data,
+      mtime: now,
+      path,
+    }))
+    const refused = await fs.writeMany([...allDirs].sort(), newFiles)
+    if (refused.length) throw new FsError('EFBIG', refused[0]!)
+    return
   }
   for (const dir of [...changes.dirs].sort()) await mkdirs(fs, dir)
   for (const [path, data] of changes.files) {
@@ -790,7 +835,8 @@ async function executeRust(
   const cache = ctx.fs.sync
     ? undefined
     : RustPython.layered(ctx.fs, { limits: ctx.limits, maxFileBytes: limit })
-  const journal = Journal.create(embeddedOverlay(ctx.fs.sync ?? cache!.files, options.packages), {
+  const overlay = embeddedOverlay(ctx.fs.sync ?? cache!.files, options.packages)
+  const journal = Journal.create(overlay, {
     bytes: ctx.limits.maxMemoryBytes,
   })
   const files = journal.files
@@ -920,7 +966,7 @@ async function executeRust(
     const mark = journal.mark()
     const ran = now(child)
     if (typeof ran === 'object') {
-      if (!cache?.missed())
+      if (!cache?.missed() && !overlay.missed())
         known.push({
           effects: journal.capture(journal.touched(mark)),
           exited: ran,
@@ -962,7 +1008,8 @@ async function executeRust(
         : Math.ceil(cpuMs * options.stepsPerMs),
     timeMs: deadline - Date.now(),
   })
-  const stopped = () => ctx.signal.aborted || pending !== undefined || (cache?.missed() ?? false)
+  const stopped = () =>
+    ctx.signal.aborted || pending !== undefined || (cache?.missed() ?? false) || overlay.missed()
   const attempt = (): Promise<RustPython.Ran> =>
     RustPython.suspends
       ? RustPython.runAsync(module, {
@@ -1000,18 +1047,20 @@ async function executeRust(
             tape,
           }),
         )
-  const retry = cache
-    ? async () => {
-        if (!cache.missed()) return false
-        await cache.fetch()
-        cache.settle()
-        return true
-      }
-    : undefined
+  const retry = async () => {
+    const needCache = cache?.missed() ?? false
+    const needOverlay = overlay.missed()
+    if (!needCache && !needOverlay) return false
+    await Promise.all([
+      needCache ? cache!.fetch().then(() => cache!.settle()) : undefined,
+      needOverlay ? overlay.fetch() : undefined,
+    ])
+    return true
+  }
   const hosted = async (at: number, child: RustPython.Child, key: string) => {
     const started = journal.mark()
     const script = shellScript(child.argv) ?? words(child.argv)
-    const view = Journal.view(files, { retry })
+    const view = Journal.view(files, { retry, sync: !cache })
     sessionRoots.set(view, sessionRoot)
     const exited = await host!.run({
       cwd: child.cwd,
@@ -1048,7 +1097,7 @@ async function executeRust(
       pending = undefined
       await retry!()
       const ran = spawn!(child)
-      if (!cache!.missed()) return onward(child, at, ran)
+      if (!(cache?.missed() ?? false) && !overlay.missed()) return onward(child, at, ran)
     }
   }
   const onward = (
@@ -1070,15 +1119,19 @@ async function executeRust(
       const at = spawned
       const mark = journal.mark()
       const ran = spawn(child)
-      return cache?.missed() ? resumed(child, at, mark) : onward(child, at, ran)
+      return cache?.missed() || overlay.missed() ? resumed(child, at, mark) : onward(child, at, ran)
     })
-  await cache?.probe([
-    ctx.cwd,
-    '/usr',
-    '/usr/local',
-    '/usr/local/lib',
-    '/usr/local/lib/python3.14',
-    sitePackages,
+  const hints = hintEmbedded(ctx.args, options.stdin, options.packages)
+  await Promise.all([
+    cache?.probe([
+      ctx.cwd,
+      '/usr',
+      '/usr/local',
+      '/usr/local/lib',
+      '/usr/local/lib/python3.14',
+      sitePackages,
+    ]),
+    hints.length ? preloadEmbedded(hints) : undefined,
   ])
   const siteCustomizePath = sitePackages + '/sitecustomize.py'
   const cachedSite = cache?.hasFile(siteCustomizePath)
@@ -1089,6 +1142,7 @@ async function executeRust(
       : (await ctx.fs.stat(siteCustomizePath).catch(() => undefined))?.kind === 'file'
   const forceSite =
     hasSitecustomize || (ctx.env['VIRTUAL_UID'] !== undefined && ctx.env['VIRTUAL_UID'] !== '0')
+  if (forceSite) await preloadEmbedded(['sitecustomize'])
   let effectiveArgv: readonly string[] =
     (forceSite ? wrapWithSitecustomize(ctx.args) : undefined) ?? ctx.args
   let retriedStdlib = forceSite && effectiveArgv !== ctx.args
@@ -1103,28 +1157,42 @@ async function executeRust(
     tape.timeAt = 0
     return attempt()
   }
-  let ran = await attempt()
-  for (;;) {
-    if (cache?.missed()) {
-      await cache.fetch()
-      ran = await again()
-      continue
+  const runToSettle = async () => {
+    let result = await attempt()
+    for (;;) {
+      if (cache?.missed() || overlay.missed()) {
+        await Promise.all([
+          cache?.missed() ? cache.fetch() : undefined,
+          overlay.missed() ? overlay.fetch() : undefined,
+        ])
+        result = await again()
+        continue
+      }
+      if (!pending || !host || ctx.signal.aborted) return result
+      const { at, child, key, mark } = pending
+      tape.clock.length = pending.clock
+      tape.random.length = pending.random
+      tape.time.length = pending.time
+      journal.rollback(mark)
+      await hosted(at, child, key)
+      result = await again()
     }
-    if (!pending || !host || ctx.signal.aborted) break
-    const { at, child, key, mark } = pending
-    tape.clock.length = pending.clock
-    tape.random.length = pending.random
-    tape.time.length = pending.time
-    journal.rollback(mark)
-    await hosted(at, child, key)
-    ran = await again()
   }
+  let ran = await runToSettle()
   if (!retriedStdlib && !ctx.signal.aborted && needsStdlibUnlock(ran)) {
     const wrapped = wrapWithSitecustomize(ctx.args)
     if (wrapped) {
+      await preloadEmbedded(['sitecustomize'])
       retriedStdlib = true
       effectiveArgv = wrapped
       ran = await again()
+      while (cache?.missed() || overlay.missed()) {
+        await Promise.all([
+          cache?.missed() ? cache.fetch() : undefined,
+          overlay.missed() ? overlay.fetch() : undefined,
+        ])
+        ran = await again()
+      }
     }
   }
   const notImported =
@@ -1154,6 +1222,25 @@ async function executeRust(
   }
   for (const missing of ran.missing) ctx.stderr.write(absent(missing) + '\n')
   return 127
+}
+
+const embeddedHintPattern = new RegExp('\\b(' + embeddedRootNames().join('|') + ')\\b', 'g')
+
+function hintEmbedded(
+  args: readonly string[],
+  stdin: string,
+  extra?: PythonOptions['packages'],
+): string[] {
+  const found = new Set<string>()
+  if (extra?.length) found.add('sitecustomize')
+  const scan = (text: string) => {
+    embeddedHintPattern.lastIndex = 0
+    for (let match = embeddedHintPattern.exec(text); match; match = embeddedHintPattern.exec(text))
+      found.add(match[1]!)
+  }
+  for (const arg of args) scan(arg)
+  if (stdin.length > 0) scan(stdin.length > 65536 ? stdin.slice(0, 65536) : stdin)
+  return [...found]
 }
 
 const stdlibShims = new Set([
