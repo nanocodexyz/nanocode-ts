@@ -101,6 +101,115 @@ export function create(base: FileSystem, options: create.Options): FileSystem {
       const extra = points(path)
       return extra.length ? [...new Set([...own, ...extra])].sort() : own
     },
+    ...(base.listMany || table.some((mount) => mount.fs.listMany)
+      ? {
+          listMany: async (paths: readonly string[]) => {
+            const out: (string[] | null)[] = Array.from({ length: paths.length }, () => null)
+            const groups = new Map<FileSystem, { indices: number[]; inner: string[] }>()
+            for (let i = 0; i < paths.length; i++) {
+              const target = route(paths[i]!)
+              let group = groups.get(target.fs)
+              if (!group) groups.set(target.fs, (group = { indices: [], inner: [] }))
+              group.indices.push(i)
+              group.inner.push(target.path)
+            }
+            await Promise.all(
+              [...groups].map(async ([fs, group]) => {
+                const lists = fs.listMany
+                  ? await fs.listMany(group.inner)
+                  : await Promise.all(
+                      group.inner.map((inner) =>
+                        fs.list(inner).catch((error) => {
+                          if (
+                            error instanceof FsError &&
+                            (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+                          )
+                            return null
+                          throw error
+                        }),
+                      ),
+                    )
+                for (let j = 0; j < group.indices.length; j++) {
+                  const index = group.indices[j]!
+                  const own = lists[j] ?? null
+                  const extra = points(paths[index]!)
+                  if (own === null) out[index] = extra.length ? [...new Set(extra)].sort() : null
+                  else out[index] = extra.length ? [...new Set([...own, ...extra])].sort() : own
+                }
+              }),
+            )
+            return out
+          },
+        }
+      : {}),
+    ...(base.readMany || table.some((mount) => mount.fs.readMany)
+      ? {
+          readMany: async (paths: readonly string[]) => {
+            const out: (Uint8Array | null)[] = Array.from({ length: paths.length }, () => null)
+            const groups = new Map<FileSystem, { indices: number[]; inner: string[] }>()
+            for (let i = 0; i < paths.length; i++) {
+              const target = route(paths[i]!)
+              let group = groups.get(target.fs)
+              if (!group) groups.set(target.fs, (group = { indices: [], inner: [] }))
+              group.indices.push(i)
+              group.inner.push(target.path)
+            }
+            await Promise.all(
+              [...groups].map(async ([fs, group]) => {
+                const values = fs.readMany
+                  ? await fs.readMany(group.inner)
+                  : await Promise.all(
+                      group.inner.map((inner) =>
+                        fs.read(inner).catch((error) => {
+                          if (
+                            error instanceof FsError &&
+                            (error.code === 'ENOENT' || error.code === 'EISDIR')
+                          )
+                            return null
+                          throw error
+                        }),
+                      ),
+                    )
+                for (let j = 0; j < group.indices.length; j++)
+                  out[group.indices[j]!] = values[j] ?? null
+              }),
+            )
+            return out
+          },
+        }
+      : {}),
+    ...(base.statMany || table.some((mount) => mount.fs.statMany)
+      ? {
+          statMany: async (paths: readonly string[]) => {
+            const out: (FileStat | null)[] = Array.from({ length: paths.length }, () => null)
+            const groups = new Map<FileSystem, { indices: number[]; inner: string[] }>()
+            for (let i = 0; i < paths.length; i++) {
+              const target = route(paths[i]!)
+              let group = groups.get(target.fs)
+              if (!group) groups.set(target.fs, (group = { indices: [], inner: [] }))
+              group.indices.push(i)
+              group.inner.push(target.path)
+            }
+            await Promise.all(
+              [...groups].map(async ([fs, group]) => {
+                const values = fs.statMany
+                  ? await fs.statMany(group.inner)
+                  : await Promise.all(group.inner.map((inner) => fs.stat(inner)))
+                for (let j = 0; j < group.indices.length; j++) {
+                  const index = group.indices[j]!
+                  const path = paths[index]!
+                  out[index] =
+                    values[j] ??
+                    (table.some((mount) => inside(mount.point, path === '/' ? '' : path))
+                      ? directory
+                      : null)
+                }
+              }),
+            )
+            return out
+          },
+        }
+      : {}),
     mkdir: (path) => change(path, (fs, inner) => fs.mkdir(inner)),
     writeMany: async (dirs, files) => {
       for (const path of [...dirs, ...files.map((file) => file.path)]) await parents(path)

@@ -1127,6 +1127,68 @@ function budgeted(
         }
       : {}),
     ...(fs.scanLimit ? { scanLimit: (dir: string) => fs.scanLimit!(dir) } : {}),
+    ...(fs.listMany
+      ? {
+          listMany: async (paths: readonly string[]) => {
+            for (let index = 0; index < paths.length; index++) charge()
+            const lists = await fs.listMany!(paths)
+            return lists.map((names, index) => {
+              if (paths[index] !== '/dev') return names
+              const devNames = [...devices].map((name) => name.slice(5))
+              return [...new Set([...(names ?? []), ...devNames])].sort()
+            })
+          },
+        }
+      : {}),
+    ...(fs.readMany
+      ? {
+          readMany: async (paths: readonly string[]) => {
+            for (let index = 0; index < paths.length; index++) charge()
+            const out: (Uint8Array | null)[] = Array.from({ length: paths.length }, () => null)
+            const query: string[] = []
+            const indices: number[] = []
+            for (let i = 0; i < paths.length; i++) {
+              const path = paths[i]!
+              if (devices.has(path)) out[i] = device(path)
+              else {
+                query.push(path)
+                indices.push(i)
+              }
+            }
+            if (query.length) {
+              const values = await fs.readMany!(query)
+              for (let i = 0; i < indices.length; i++) out[indices[i]!] = values[i] ?? null
+            }
+            return out
+          },
+        }
+      : {}),
+    ...(fs.statMany
+      ? {
+          statMany: async (paths: readonly string[]) => {
+            for (let index = 0; index < paths.length; index++) charge()
+            const out: (FileSystem.FileStat | null)[] = Array.from(
+              { length: paths.length },
+              () => null,
+            )
+            const query: string[] = []
+            const indices: number[] = []
+            for (let i = 0; i < paths.length; i++) {
+              const path = paths[i]!
+              if (devices.has(path)) out[i] = { kind: 'file', mode: 0o666, mtime: 0, size: 0 }
+              else {
+                query.push(path)
+                indices.push(i)
+              }
+            }
+            if (query.length) {
+              const values = await fs.statMany!(query)
+              for (let i = 0; i < indices.length; i++) out[indices[i]!] = values[i] ?? null
+            }
+            return out
+          },
+        }
+      : {}),
     ...(fs.writeMany
       ? {
           writeMany: (dirs: string[], files: FileSystem.NewFile[]) => {

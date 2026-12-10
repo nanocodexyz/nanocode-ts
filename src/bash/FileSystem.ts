@@ -34,6 +34,9 @@ export type FileSystem = {
   excerpt?(path: string, literals: string[], every?: Conjunction): Promise<Uint8Array | null>
   matches?(dir: string, literals: string[], ignoreCase: boolean): Promise<string[] | null>
   scanLimit?(dir: string): Promise<number | null>
+  listMany?(paths: readonly string[]): Promise<(string[] | null)[]>
+  readMany?(paths: readonly string[]): Promise<(Uint8Array | null)[]>
+  statMany?(paths: readonly string[]): Promise<(FileStat | null)[]>
   sync?: SyncFileSystem
   writeMany?(dirs: string[], files: NewFile[]): Promise<string[]>
 }

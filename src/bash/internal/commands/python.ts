@@ -1374,37 +1374,89 @@ async function gather(
   const seen = new Set<string>()
   let bytes = 0
   let left = 0
-  const visit = async (rawPath: string): Promise<void> => {
-    const path = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
-    if (seen.has(path)) return
-    seen.add(path)
-    const stat = await (ctx.fs.lstat ? ctx.fs.lstat(path) : ctx.fs.stat(path)).catch(() => null)
-    if (!stat) return
-    if (stat.kind === 'symlink') {
-      const target = stat.target ?? (await ctx.fs.readlink?.(path).catch(() => null))
-      if (target) links.set(path, target)
-      return
-    }
-    if (stat.kind === 'directory') {
-      if (path !== '/') dirs.add(path)
-      const names = await ctx.fs.list(path).catch(() => [] as string[])
-      const children = names
-        .sort()
-        .filter((name) => !skipped.has(name) && !(path === '/' && skippedRoot.has(name)))
-      await Promise.all(children.map((name) => visit(join(path, name))))
-      return
-    }
-    if (stat.kind !== 'file') return
-    if (bytes + stat.size > cap) {
-      left++
-      return
-    }
+  const statOne = (path: string) =>
+    (ctx.fs.lstat ? ctx.fs.lstat(path) : ctx.fs.stat(path)).catch(() => null)
+  const readQueued = async (
+    pending: { mode: number | undefined; path: string }[],
+  ): Promise<void> => {
+    if (!pending.length) return
     await breathe()
-    const data = await ctx.fs.read(path).catch(() => undefined)
-    if (!data) return
-    files.set(path, data)
-    bytes += data.length
-    if (stat.mode !== undefined) modes[path] = stat.mode & 0o777
+    const paths = pending.map((item) => item.path)
+    const values = ctx.fs.readMany
+      ? await ctx.fs.readMany(paths).catch(() => paths.map(() => null))
+      : await Promise.all(paths.map((path) => ctx.fs.read(path).catch(() => null)))
+    for (let i = 0; i < pending.length; i++) {
+      const data = values[i]
+      if (!data) continue
+      const item = pending[i]!
+      files.set(item.path, data)
+      bytes += data.length
+      if (item.mode !== undefined) modes[item.path] = item.mode & 0o777
+    }
+  }
+  const visit = async (
+    rawPaths: readonly string[],
+    flush = true,
+    sharedPending?: { mode: number | undefined; path: string }[],
+    sharedReserved?: { bytes: number },
+  ): Promise<void> => {
+    const pending = sharedPending ?? []
+    const reserved = sharedReserved ?? { bytes }
+    let frontier: string[] = []
+    for (const rawPath of rawPaths) {
+      const path = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
+      if (seen.has(path)) continue
+      seen.add(path)
+      frontier.push(path)
+    }
+    while (frontier.length) {
+      const stats = await Promise.all(frontier.map((path) => statOne(path)))
+      const dirPaths: string[] = []
+      for (let i = 0; i < frontier.length; i++) {
+        const path = frontier[i]!
+        const stat = stats[i]
+        if (!stat) continue
+        if (stat.kind === 'symlink') {
+          const target = stat.target ?? (await ctx.fs.readlink?.(path).catch(() => null))
+          if (target) links.set(path, target)
+          continue
+        }
+        if (stat.kind === 'directory') {
+          if (path !== '/') dirs.add(path)
+          dirPaths.push(path)
+          continue
+        }
+        if (stat.kind !== 'file') continue
+        if (reserved.bytes + stat.size > cap) {
+          left++
+          continue
+        }
+        reserved.bytes += stat.size
+        pending.push({ mode: stat.mode, path })
+      }
+      if (!dirPaths.length) break
+      const lists = ctx.fs.listMany
+        ? await ctx.fs.listMany(dirPaths).catch(() => dirPaths.map(() => null))
+        : await Promise.all(dirPaths.map((dir) => ctx.fs.list(dir).catch(() => null)))
+      const next: string[] = []
+      for (let i = 0; i < dirPaths.length; i++) {
+        const dir = dirPaths[i]!
+        const names = lists[i]
+        if (!names) continue
+        const children = names
+          .slice()
+          .sort()
+          .filter((name) => !skipped.has(name) && !(dir === '/' && skippedRoot.has(name)))
+        for (const name of children) {
+          const child = join(dir, name)
+          if (seen.has(child)) continue
+          seen.add(child)
+          next.push(child)
+        }
+      }
+      frontier = next
+    }
+    if (flush) await readQueued(pending)
   }
   const sources = [...ctx.args, ...(stdin ? [stdin] : [])]
   for (const arg of ctx.args)
@@ -1412,19 +1464,24 @@ async function gather(
       const path = ctx.resolve(arg)
       const stat = await ctx.fs.stat(path).catch(() => null)
       if (!stat) continue
-      await visit(path)
+      await visit([path])
       if (stat.kind === 'file' && path.endsWith('.py')) {
         const cached = files.get(path)
         sources.push(cached ? decode(cached) : ((await readText(ctx.fs, path)) ?? ''))
       }
     }
+  const pending: { mode: number | undefined; path: string }[] = []
+  const reserved = { bytes }
+  const literals: string[] = []
   for (const source of sources)
     for (const match of source.matchAll(/["'](\/[^"'\n*?]+)["']/g))
       if (match[1] !== '/' && !match[1]!.startsWith('/dev/') && !match[1]!.startsWith('/proc/'))
-        await visit(match[1]!.replace(/\/+$/, ''))
-  if (ctx.cwd !== '/') await visit(ctx.cwd)
-  await visit(sitePackages)
-  await visit('/')
+        literals.push(match[1]!.replace(/\/+$/, ''))
+  if (literals.length) await visit(literals, false, pending, reserved)
+  if (ctx.cwd !== '/') await visit([ctx.cwd], false, pending, reserved)
+  await visit([sitePackages], false, pending, reserved)
+  await visit(['/'], false, pending, reserved)
+  await readQueued(pending)
   return { dirs, files, left, links, modes }
 }
 

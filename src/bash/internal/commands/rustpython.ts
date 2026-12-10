@@ -745,32 +745,71 @@ export function layered(
     if (!stats.has(path) && !absent(path)) throw miss(wanted.stat, path)
     return stats.get(path)?.kind
   }
+  const batchStat = (paths: readonly string[]) =>
+    paths.length === 0
+      ? Promise.resolve<readonly (FileStat | null)[]>([])
+      : fs.statMany
+        ? fs.statMany(paths)
+        : Promise.all(paths.map((path) => fs.stat(path)))
+  const batchList = (dirs: readonly string[]) =>
+    dirs.length === 0
+      ? Promise.resolve<readonly (string[] | null)[]>([])
+      : fs.listMany
+        ? fs.listMany(dirs)
+        : Promise.all(dirs.map((dir) => fs.list(dir)))
+  const batchRead = (paths: readonly string[]) =>
+    paths.length === 0
+      ? Promise.resolve<readonly (Uint8Array | null)[]>([])
+      : fs.readMany
+        ? fs.readMany(paths)
+        : Promise.all(paths.map((path) => fs.read(path)))
   const listing = async (dirs: readonly string[]) => {
     const unique = [...new Set(dirs)].sort((a, b) => a.length - b.length)
-    const levels = new Map<number, string[]>()
-    for (const dir of unique) {
-      const depth = dir === '/' ? 0 : dir.split('/').length - 1
-      let bucket = levels.get(depth)
-      if (!bucket) {
-        bucket = []
-        levels.set(depth, bucket)
+    if (fs.statMany) {
+      const needStat = unique.filter((dir) => !stats.has(dir) && !absent(dir))
+      if (needStat.length) {
+        const found = await fs.statMany(needStat)
+        for (let i = 0; i < needStat.length; i++) keepStat(needStat[i]!, found[i] ?? null)
       }
-      bucket.push(dir)
-    }
-    for (const depth of [...levels.keys()].sort((a, b) => a - b)) {
-      const needStat = levels.get(depth)!.filter((dir) => !stats.has(dir) && !absent(dir))
-      if (!needStat.length) continue
-      const found = await Promise.all(needStat.map((dir) => fs.stat(dir)))
-      for (let i = 0; i < needStat.length; i++) keepStat(needStat[i]!, found[i]!)
+    } else {
+      const levels = new Map<number, string[]>()
+      for (const dir of unique) {
+        const depth = dir === '/' ? 0 : dir.split('/').length - 1
+        let bucket = levels.get(depth)
+        if (!bucket) {
+          bucket = []
+          levels.set(depth, bucket)
+        }
+        bucket.push(dir)
+      }
+      for (const depth of [...levels.keys()].sort((a, b) => a - b)) {
+        const needStat = levels.get(depth)!.filter((dir) => !stats.has(dir) && !absent(dir))
+        if (!needStat.length) continue
+        const found = await Promise.all(needStat.map((dir) => fs.stat(dir)))
+        for (let i = 0; i < needStat.length; i++) keepStat(needStat[i]!, found[i]!)
+      }
     }
     const needList = unique.filter(
       (dir) => !names.has(dir) && !absent(dir) && stats.get(dir)?.kind === 'directory',
     )
     if (needList.length) {
-      const lists = await Promise.all(needList.map((dir) => fs.list(dir)))
+      const lists = await batchList(needList)
+      const missing: string[] = []
       for (let i = 0; i < needList.length; i++) {
-        const children = lists[i]!
-        if (fits(weight(children))) keepNames(needList[i]!, children)
+        const dir = needList[i]!
+        const children = lists[i]
+        if (children && fits(weight(children))) {
+          keepNames(dir, children)
+          if (fs.statMany)
+            for (const name of children) {
+              const child = join(dir, name)
+              if (!stats.has(child)) missing.push(child)
+            }
+        }
+      }
+      if (missing.length && missing.length <= 512 && fits(weight(missing))) {
+        const found = await batchStat(missing)
+        for (let i = 0; i < missing.length; i++) keepStat(missing[i]!, found[i] ?? null)
       }
     }
   }
@@ -859,14 +898,15 @@ export function layered(
     let level = [root]
     while (level.length) {
       const fresh = level.filter((path) => !names.has(path))
-      const lists = await Promise.all(fresh.map((path) => fs.list(path)))
+      const lists = await batchList(fresh)
       const listed = new Map(fresh.map((path, index) => [path, lists[index] ?? []] as const))
       const children = level.flatMap((path) =>
         (listed.get(path) ?? names.get(path) ?? []).map((name) => join(path, name)),
       )
       const unknown = children.filter((path) => !stats.has(path))
-      const found = await Promise.all(unknown.map((path) => fs.stat(path)))
-      if (!fits(weight(lists.flat()) + weight(unknown))) return
+      const found = await batchStat(unknown)
+      const flatLists = lists.flatMap((entry) => entry ?? [])
+      if (!fits(weight(flatLists) + weight(unknown))) return
       for (const [path, entries] of listed) keepNames(path, entries)
       unknown.forEach((path, index) => keepStat(path, found[index] ?? null))
       const below = children.filter((path) => stats.get(path)?.kind === 'directory')
@@ -921,8 +961,12 @@ export function layered(
     for (const name of children) await fetchTree(join(path, name))
   }
   const fetchAll = async (paths: readonly string[]) => {
-    const data = await Promise.all(paths.map((path) => fs.read(path)))
-    paths.forEach((path, index) => keepBytes(path, data[index] ?? new Uint8Array()))
+    if (!paths.length) return
+    const data = await batchRead(paths)
+    for (let i = 0; i < paths.length; i++) {
+      const entry = data[i]
+      if (entry !== null && entry !== undefined) keepBytes(paths[i]!, entry)
+    }
   }
   const checked = () =>
     budget(
@@ -944,25 +988,34 @@ export function layered(
     async fetch() {
       const statPaths = [...wanted.stat]
       if (statPaths.length) {
-        const found = await Promise.all(statPaths.map((path) => fs.stat(path)))
-        for (let i = 0; i < statPaths.length; i++) keepStat(statPaths[i]!, found[i]!)
+        const found = await batchStat(statPaths)
+        for (let i = 0; i < statPaths.length; i++) keepStat(statPaths[i]!, found[i] ?? null)
       }
       await listing(statPaths.map(parentOf))
+      const uncachedLists: string[] = []
       for (const path of wanted.list) {
         const up = parentOf(path)
         const siblings = path === '/' ? undefined : names.get(up)
         if (siblings?.some((name) => join(up, name) !== path && names.has(join(up, name))))
           await prefetch(up)
         else if (siblings) await prefetch(path)
-        if (names.has(path)) continue
-        const children = await fs.list(path)
-        keepNames(path, children)
-        const missing = children
-          .map((name) => join(path, name))
-          .filter((child) => !stats.has(child))
+        if (!names.has(path)) uncachedLists.push(path)
+      }
+      if (uncachedLists.length) {
+        const lists = await batchList(uncachedLists)
+        const missing: string[] = []
+        for (let i = 0; i < uncachedLists.length; i++) {
+          const path = uncachedLists[i]!
+          const children = lists[i] ?? []
+          keepNames(path, children)
+          for (const name of children) {
+            const child = join(path, name)
+            if (!stats.has(child)) missing.push(child)
+          }
+        }
         if (missing.length) {
-          const childStats = await Promise.all(missing.map((child) => fs.stat(child)))
-          for (let i = 0; i < missing.length; i++) keepStat(missing[i]!, childStats[i]!)
+          const childStats = await batchStat(missing)
+          for (let i = 0; i < missing.length; i++) keepStat(missing[i]!, childStats[i] ?? null)
         }
       }
       for (const path of wanted.read) asked.add(suffixOf(path))
