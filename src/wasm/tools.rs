@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use super::bridge::HostFuture;
 use nanocode::{
-    FunctionHandler, FunctionTool,
-    tool_contract::{Tool, ToolContext},
+    FunctionHandler, FunctionTool, ToolRecovery,
+    tool_contract::{Tool, ToolContext, ToolOutput},
 };
 use nanocode_turnlog::EffectClass;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,47 @@ pub struct HostTool {
 
 struct Bridge;
 
+pub struct Recovery;
+
+#[derive(Serialize)]
+struct CallContext<'a> {
+    session_id: &'a str,
+    call_id: &'a str,
+    turn_id: Option<&'a str>,
+    model: &'a str,
+    instruction_revision: Option<u64>,
+    origin: Option<&'a str>,
+    subagent: Option<Value>,
+}
+
+#[derive(Serialize)]
+struct ToolCall<'a> {
+    op: &'static str,
+    name: &'a str,
+    input: Option<&'a Value>,
+    context: CallContext<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "outcome")]
+enum Recovered {
+    Error { message: String },
+    Output { output: Value },
+    Unknown,
+}
+
+async fn call_context<'a>(context: &'a ToolContext<'a>) -> CallContext<'a> {
+    CallContext {
+        session_id: context.session_id(),
+        call_id: context.call_id(),
+        turn_id: context.turn_id(),
+        model: context.model(),
+        instruction_revision: context.instruction_revision(),
+        origin: context.host_context(),
+        subagent: super::subagent(context.session_id()).await,
+    }
+}
+
 impl FunctionHandler for Bridge {
     fn call<'a>(
         &'a self,
@@ -34,40 +75,13 @@ impl FunctionHandler for Bridge {
         context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            #[derive(Serialize)]
-            struct ToolCallContext<'a> {
-                session_id: &'a str,
-                call_id: &'a str,
-                turn_id: Option<&'a str>,
-                model: &'a str,
-                instruction_revision: Option<u64>,
-                origin: Option<&'a str>,
-                subagent: Option<Value>,
-            }
-            #[derive(Serialize)]
-            struct ToolCall<'a> {
-                op: &'static str,
-                name: &'a str,
-                input: &'a Value,
-                context: ToolCallContext<'a>,
-            }
-            let subagent = super::subagent(context.session_id()).await;
             let call = ToolCall {
                 op: "tool_call",
                 name,
-                input: &input,
-                context: ToolCallContext {
-                    session_id: context.session_id(),
-                    call_id: context.call_id(),
-                    turn_id: context.turn_id(),
-                    model: context.model(),
-                    instruction_revision: context.instruction_revision(),
-                    origin: context.host_context(),
-                    subagent,
-                },
+                input: Some(&input),
+                context: call_context(&context).await,
             };
-            match request_with(&call).await
-            {
+            match request_with(&call).await {
                 Reply::Bytes(bytes) => String::from_utf8(bytes)
                     .map(Value::String)
                     .map_err(|error| format!("invalid UTF-8 tool output: {error}")),
@@ -77,6 +91,32 @@ impl FunctionHandler for Bridge {
                         .and_then(Value::as_str)
                         .map_or_else(|| error.to_string(), str::to_owned)
                 }),
+            }
+        })
+    }
+}
+
+impl ToolRecovery for Recovery {
+    fn recover<'a>(
+        &'a self,
+        name: &'a str,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, Option<ToolOutput>> {
+        Box::pin(async move {
+            let call = ToolCall {
+                op: "tool_recover",
+                name,
+                input: None,
+                context: call_context(&context).await,
+            };
+            let reply = settle(request_with(&call).await).ok()?;
+            match serde_json::from_value(reply).ok()? {
+                Recovered::Error { message } => Some(ToolOutput::error(message)),
+                Recovered::Output {
+                    output: Value::String(text),
+                } => Some(ToolOutput::text(text)),
+                Recovered::Output { output } => Some(ToolOutput::from_json(output, true)),
+                Recovered::Unknown => None,
             }
         })
     }

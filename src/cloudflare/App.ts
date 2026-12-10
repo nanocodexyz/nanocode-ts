@@ -3884,6 +3884,7 @@ export declare namespace create {
     tools?: {
       call(call: HostToolCall, env: E, signal: AbortSignal): Promise<unknown>
       definitions: Contracts.HostTool[]
+      recover?(call: Omit<HostToolCall, 'input'>, env: E, signal: AbortSignal): Promise<unknown>
     }
     valueLimit?: number
     version?(env: E): string | undefined
