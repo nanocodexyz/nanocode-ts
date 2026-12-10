@@ -43,6 +43,7 @@ const breathOperations = 64
 const listedMs = 1000
 
 const scopeAnchors = new WeakMap<Contracts.SqlHost, Map<string, object>>()
+const schemaReady = new WeakMap<Contracts.SqlHost, Promise<void>>()
 
 function anchorFor(sql: Contracts.SqlHost, scope: string): object {
   let map = scopeAnchors.get(sql)
@@ -96,7 +97,7 @@ function bytes(value: Contracts.SqlValue): Uint8Array {
       (value as ArrayBufferView).byteOffset,
       (value as ArrayBufferView).byteLength,
     )
-  if (typeof value === 'string') return new TextEncoder().encode(value)
+  if (typeof value === 'string') return encode(value)
   return new Uint8Array()
 }
 
@@ -158,19 +159,27 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     operation: string,
     statements: Contracts.Statement[],
   ): Promise<Contracts.SqlValue[][][]> {
-    ready ??= Promise.resolve(
-      sql.transaction(
-        'store',
-        'files.schema',
-        [[filesSchema], [parentIndex], [linksIndex], [chunksSchema], [sourcesSchema]],
-        'schema',
-      ),
-    )
-      .then(() => undefined)
-      .catch((error: unknown) => {
-        ready = undefined
-        throw error
-      })
+    ready ??= (() => {
+      let pending = schemaReady.get(sql)
+      if (!pending) {
+        pending = Promise.resolve(
+          sql.transaction(
+            'store',
+            'files.schema',
+            [[filesSchema], [parentIndex], [linksIndex], [chunksSchema], [sourcesSchema]],
+            'schema',
+          ),
+        )
+          .then(() => undefined)
+          .catch((error: unknown) => {
+            if (schemaReady.get(sql) === pending) schemaReady.delete(sql)
+            ready = undefined
+            throw error
+          })
+        schemaReady.set(sql, pending)
+      }
+      return pending
+    })()
     await ready
     const read = reads.has(operation)
     if (!read) {

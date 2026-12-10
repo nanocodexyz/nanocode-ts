@@ -1,4 +1,22 @@
-import { FsError, type FileSystem, type NewFile } from '../FileSystem.ts'
+import { FsError, normalize, type FileSystem, type NewFile } from '../FileSystem.ts'
+
+export async function mkdirs(fs: FileSystem, path: string): Promise<void> {
+  const parts = normalize(path).split('/').filter(Boolean)
+  let current = ''
+  for (const part of parts) {
+    current += '/' + part
+    const stat = await fs.stat(current)
+    if (!stat) {
+      try {
+        await fs.mkdir(current)
+      } catch (error) {
+        if (!(error instanceof FsError) || error.code !== 'EEXIST') throw error
+        const existing = await fs.stat(current)
+        if (existing?.kind !== 'directory') throw new FsError('ENOTDIR', current)
+      }
+    } else if (stat.kind !== 'directory') throw new FsError('ENOTDIR', current)
+  }
+}
 
 export function writeMany(fs: FileSystem, dirs: string[], files: NewFile[]): Promise<string[]> {
   return fs.writeMany ? fs.writeMany(dirs, files) : writeEach(fs, dirs, files)

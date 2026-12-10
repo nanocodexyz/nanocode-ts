@@ -119,20 +119,32 @@ function distDirName(name: string, version: string): string {
 type VirtualTree = {
   dirs: Map<string, string[]>
   dists: Map<string, { name: string; summary: string; version: string }>
-  files: Map<string, Uint8Array>
+  encoded: Map<string, Uint8Array>
+  files: Map<string, string>
 }
 
 let cachedTree: VirtualTree | undefined
 const cachedExtraTrees = new WeakMap<readonly EmbeddedPackage[], VirtualTree>()
 
+function readVirtual(vt: VirtualTree, path: string): Uint8Array | undefined {
+  let data = vt.encoded.get(path)
+  if (data !== undefined) return data
+  const body = vt.files.get(path)
+  if (body === undefined) return undefined
+  data = encode(body)
+  vt.encoded.set(path, data)
+  return data
+}
+
 function buildTree(packages: readonly EmbeddedPackage[]): VirtualTree {
-  const files = new Map<string, Uint8Array>()
+  const files = new Map<string, string>()
+  const encoded = new Map<string, Uint8Array>()
   const dirSets = new Map<string, Set<string>>()
   const dists = new Map<string, { name: string; summary: string; version: string }>()
 
-  const registerFile = (fullPath: string, bytes: Uint8Array) => {
+  const registerFile = (fullPath: string, body: string) => {
     const clean = normalize(fullPath)
-    files.set(clean, bytes)
+    files.set(clean, body)
     let cur = clean
     for (;;) {
       const parent = parentOf(cur)
@@ -154,42 +166,38 @@ function buildTree(packages: readonly EmbeddedPackage[]): VirtualTree {
     const distDir = sitePackages + '/' + distDirName(pkg.name, pkg.version)
     registerFile(
       distDir + '/METADATA',
-      encode(
-        'Metadata-Version: 2.1\nName: ' +
-          pkg.name +
-          '\nVersion: ' +
-          pkg.version +
-          '\nSummary: ' +
-          pkg.summary +
-          '\n',
-      ),
+      'Metadata-Version: 2.1\nName: ' +
+        pkg.name +
+        '\nVersion: ' +
+        pkg.version +
+        '\nSummary: ' +
+        pkg.summary +
+        '\n',
     )
-    registerFile(distDir + '/INSTALLER', encode('nanocode\n'))
+    registerFile(distDir + '/INSTALLER', 'nanocode\n')
     for (const alias of pkg.aliases ?? []) {
       dists.set(normalizeDist(alias), { name: alias, summary: pkg.summary, version: pkg.version })
       const aliasDir = sitePackages + '/' + distDirName(alias, pkg.version)
       registerFile(
         aliasDir + '/METADATA',
-        encode(
-          'Metadata-Version: 2.1\nName: ' +
-            alias +
-            '\nVersion: ' +
-            pkg.version +
-            '\nSummary: ' +
-            pkg.summary +
-            '\n',
-        ),
+        'Metadata-Version: 2.1\nName: ' +
+          alias +
+          '\nVersion: ' +
+          pkg.version +
+          '\nSummary: ' +
+          pkg.summary +
+          '\n',
       )
-      registerFile(aliasDir + '/INSTALLER', encode('nanocode\n'))
+      registerFile(aliasDir + '/INSTALLER', 'nanocode\n')
     }
     for (const [rel, body] of Object.entries(pkg.files)) {
-      registerFile(sitePackages + '/' + rel, encode(body))
+      registerFile(sitePackages + '/' + rel, body)
     }
   }
 
   const dirs = new Map<string, string[]>()
   for (const [dir, entries] of dirSets) dirs.set(dir, [...entries].sort())
-  return { dirs, dists, files }
+  return { dirs, dists, encoded, files }
 }
 
 function tree(extra?: readonly EmbeddedPackage[]): VirtualTree {
@@ -221,7 +229,11 @@ export function embeddedDistList(extra?: readonly EmbeddedPackage[]): readonly {
 }
 
 export function embeddedFileMap(): ReadonlyMap<string, Uint8Array> {
-  return tree().files
+  const vt = tree()
+  if (vt.encoded.size < vt.files.size) {
+    for (const path of vt.files.keys()) readVirtual(vt, path)
+  }
+  return vt.encoded
 }
 
 function ensureParents(base: SyncFileSystem, path: string): void {
@@ -248,7 +260,7 @@ export function embeddedOverlay(
   }
   const vstat = (path: string): FileStat | null => {
     if (isDeleted(path)) return null
-    const data = vt.files.get(path)
+    const data = readVirtual(vt, path)
     if (data) return { kind: 'file', size: data.length, mtime: 0, mode: 0o644 }
     if (vt.dirs.has(path)) return { kind: 'directory', size: 0, mtime: 0, mode: 0o755 }
     return null
@@ -272,7 +284,7 @@ export function embeddedOverlay(
         return base.read(clean)
       } catch (error) {
         if (!isDeleted(clean)) {
-          const data = vt.files.get(clean)
+          const data = readVirtual(vt, clean)
           if (data) return data
         }
         throw error
@@ -306,7 +318,7 @@ export function embeddedOverlay(
       deleted.delete(clean)
       ensureParents(base, clean)
       if (append && !base.stat(clean) && vt.files.has(clean)) {
-        const existing = vt.files.get(clean)!
+        const existing = readVirtual(vt, clean)!
         const joined = new Uint8Array(existing.length + data.length)
         joined.set(existing, 0)
         joined.set(data, existing.length)
@@ -330,7 +342,7 @@ export function embeddedOverlay(
       deleted.delete(dst)
       if (!base.stat(src) && vt.files.has(src) && !isDeleted(src)) {
         ensureParents(base, dst)
-        base.write(dst, vt.files.get(src)!)
+        base.write(dst, readVirtual(vt, src)!)
         deleted.add(src)
         return
       }
