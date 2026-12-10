@@ -1,6 +1,6 @@
 //
 import * as Bash from './Bash.ts'
-import type { SyncFileSystem } from './FileSystem.ts'
+import type { FileSystem, SyncFileSystem } from './FileSystem.ts'
 import * as Fs from './internal/Fs.ts'
 import * as MemoryFileSystem from './MemoryFileSystem.ts'
 import * as Node from './Node.ts'
@@ -116,42 +116,24 @@ function quote(word: string): string {
   return /^[\w@%+=:,./-]+$/.test(word) ? word : "'" + word.replaceAll("'", "'\\''") + "'"
 }
 
-function mkdirpSync(fs: SyncFileSystem, dir: string) {
+function cleanPath(path: string): string {
+  return path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
+}
+
+function mkdirpSync(fs: SyncFileSystem, dir: string, created?: Set<string>) {
   const parts = dir.split('/').filter(Boolean)
   for (let i = 1; i <= parts.length; i++) {
     const cur = '/' + parts.slice(0, i).join('/')
-    if (!fs.stat(cur)) fs.mkdir(cur)
+    if (!fs.stat(cur)) {
+      fs.mkdir(cur)
+      created?.add(cur)
+    }
   }
 }
 
 function parentDir(path: string): string {
   const slash = path.lastIndexOf('/')
   return slash <= 0 ? '/' : path.slice(0, slash)
-}
-
-function walk(
-  fs: SyncFileSystem,
-  dir: string,
-  files: Map<string, Uint8Array>,
-  dirs: Set<string>,
-  modes: Map<string, number>,
-  links: Map<string, string>,
-) {
-  for (const name of fs.list(dir)) {
-    const path = (dir === '/' ? '' : dir) + '/' + name
-    const stat = fs.lstat ? fs.lstat(path) : fs.stat(path)
-    if (!stat) continue
-    if (stat.kind === 'directory') {
-      dirs.add(path)
-      walk(fs, path, files, dirs, modes, links)
-    } else if (stat.kind === 'symlink') {
-      const target = stat.target ?? fs.readlink?.(path)
-      if (target) links.set(path, target)
-    } else {
-      files.set(path, fs.read(path))
-      if (stat.mode !== undefined) modes.set(path, stat.mode & 0o777)
-    }
-  }
 }
 
 function same(a: Uint8Array, b: Uint8Array): boolean {
@@ -176,37 +158,220 @@ type Snapshot = {
   modes: Map<string, number>
 }
 
-function snapshot(fs: SyncFileSystem): Snapshot {
-  const now: Snapshot = { dirs: new Set(), files: new Map(), links: new Map(), modes: new Map() }
-  walk(fs, '/', now.files, now.dirs, now.modes, now.links)
-  return now
+type DirtyLog = {
+  readonly paths: Set<string>
+  readonly trees: Set<string>
 }
 
-function diff(
-  before: Snapshot,
-  after: Snapshot,
+type MuteState = { active: boolean }
+
+function markPath(logs: readonly DirtyLog[], mute: MuteState, path: string) {
+  if (mute.active) return
+  const clean = cleanPath(path)
+  if (!clean || clean === '/') return
+  for (const log of logs) log.paths.add(clean)
+}
+
+function markTree(logs: readonly DirtyLog[], mute: MuteState, path: string) {
+  if (mute.active) return
+  const clean = cleanPath(path)
+  if (!clean || clean === '/') return
+  for (const log of logs) log.trees.add(clean)
+}
+
+function trackFileSystem(
+  memory: FileSystem,
+  logs: readonly DirtyLog[],
+  mute: MuteState,
+): FileSystem {
+  const base = memory.sync!
+  const sync: SyncFileSystem = {
+    list: (path) => base.list(path),
+    mkdir: (path) => {
+      base.mkdir(path)
+      markPath(logs, mute, path)
+    },
+    read: (path) => base.read(path),
+    remove: (path) => {
+      const stat = base.lstat ? base.lstat(path) : base.stat(path)
+      base.remove(path)
+      if (stat?.kind === 'directory') markTree(logs, mute, path)
+      else markPath(logs, mute, path)
+    },
+    rename: (from, to) => {
+      base.rename(from, to)
+      markTree(logs, mute, from)
+      markTree(logs, mute, to)
+    },
+    stat: (path) => base.stat(path),
+    write: (path, data, append) => {
+      base.write(path, data, append)
+      markPath(logs, mute, path)
+    },
+  }
+  if (base.chmod)
+    sync.chmod = (path, mode) => {
+      base.chmod!(path, mode)
+      markPath(logs, mute, path)
+    }
+  if (base.utimes) sync.utimes = (path, mtime) => base.utimes!(path, mtime)
+  if (base.lstat) sync.lstat = (path) => base.lstat!(path)
+  if (base.symlink)
+    sync.symlink = (target, path) => {
+      base.symlink!(target, path)
+      markPath(logs, mute, path)
+    }
+  if (base.readlink) sync.readlink = (path) => base.readlink!(path)
+  if (base.link)
+    sync.link = (existing, path) => {
+      base.link!(existing, path)
+      markPath(logs, mute, path)
+    }
+  if (base.links) sync.links = (path, follow) => base.links!(path, follow)
+  const wrapped: FileSystem = {
+    list: (path) => memory.list(path),
+    mkdir: async (path) => {
+      await memory.mkdir(path)
+      markPath(logs, mute, path)
+    },
+    read: (path) => memory.read(path),
+    remove: async (path) => {
+      const stat = memory.lstat ? await memory.lstat(path) : await memory.stat(path)
+      await memory.remove(path)
+      if (stat?.kind === 'directory') markTree(logs, mute, path)
+      else markPath(logs, mute, path)
+    },
+    rename: async (from, to) => {
+      await memory.rename(from, to)
+      markTree(logs, mute, from)
+      markTree(logs, mute, to)
+    },
+    stat: (path) => memory.stat(path),
+    sync,
+    write: async (path, data, append) => {
+      await memory.write(path, data, append)
+      markPath(logs, mute, path)
+    },
+  }
+  if (memory.chmod)
+    wrapped.chmod = async (path, mode) => {
+      await memory.chmod!(path, mode)
+      markPath(logs, mute, path)
+    }
+  if (memory.utimes) wrapped.utimes = (path, mtime) => memory.utimes!(path, mtime)
+  if (memory.lstat) wrapped.lstat = (path) => memory.lstat!(path)
+  if (memory.symlink)
+    wrapped.symlink = async (target, path) => {
+      await memory.symlink!(target, path)
+      markPath(logs, mute, path)
+    }
+  if (memory.readlink) wrapped.readlink = (path) => memory.readlink!(path)
+  if (memory.link)
+    wrapped.link = async (existing, path) => {
+      await memory.link!(existing, path)
+      markPath(logs, mute, path)
+    }
+  if (memory.links) wrapped.links = (path, follow) => memory.links!(path, follow)
+  if (memory.writeMany)
+    wrapped.writeMany = async (dirs, files) => {
+      const refused = await memory.writeMany!(dirs, files)
+      for (const dir of dirs) markPath(logs, mute, dir)
+      for (const file of files) markPath(logs, mute, file.path)
+      return refused
+    }
+  return wrapped
+}
+
+function collectTree(fs: SyncFileSystem, root: string, into: Set<string>) {
+  const stat = fs.lstat ? fs.lstat(root) : fs.stat(root)
+  if (!stat) return
+  into.add(root)
+  if (stat.kind !== 'directory') return
+  for (const name of fs.list(root)) collectTree(fs, (root === '/' ? '' : root) + '/' + name, into)
+}
+
+function diffDirty(
+  fs: SyncFileSystem,
+  baseline: Snapshot,
+  dirty: DirtyLog,
+  mutateBaseline: boolean,
 ): Omit<SpawnRequest, 'cwd' | 'env' | 'script' | 'stdin'> & { deleted: string[] } {
+  const candidates = new Set<string>()
+  const trees = new Set(dirty.trees)
+  for (const path of dirty.paths) {
+    candidates.add(path)
+    if (baseline.dirs.has(path)) {
+      const stat = fs.lstat ? fs.lstat(path) : fs.stat(path)
+      if (stat?.kind !== 'directory') trees.add(path)
+    }
+  }
+  for (const tree of trees) {
+    candidates.add(tree)
+    collectTree(fs, tree, candidates)
+    const prefix = tree === '/' ? '/' : tree + '/'
+    for (const path of baseline.files.keys())
+      if (path === tree || path.startsWith(prefix)) candidates.add(path)
+    for (const path of baseline.links.keys())
+      if (path === tree || path.startsWith(prefix)) candidates.add(path)
+    for (const dir of baseline.dirs) if (dir === tree || dir.startsWith(prefix)) candidates.add(dir)
+  }
   const files: [string, Uint8Array][] = []
+  const dirs: string[] = []
+  const links: [string, string][] = []
   const modes: Record<string, number> = {}
-  for (const [path, bytes] of after.files) {
-    const was = before.files.get(path)
+  const deleted: string[] = []
+  for (const path of candidates) {
+    const stat = fs.lstat ? fs.lstat(path) : fs.stat(path)
+    if (!stat) {
+      if (baseline.files.has(path) || baseline.links.has(path) || baseline.dirs.has(path)) {
+        deleted.push(path)
+        if (mutateBaseline) {
+          baseline.files.delete(path)
+          baseline.links.delete(path)
+          baseline.dirs.delete(path)
+          baseline.modes.delete(path)
+        }
+      }
+      continue
+    }
+    if (stat.kind === 'directory') {
+      if (baseline.files.has(path) || baseline.links.has(path)) deleted.push(path)
+      if (!baseline.dirs.has(path)) dirs.push(path)
+      if (mutateBaseline) {
+        baseline.dirs.add(path)
+        baseline.files.delete(path)
+        baseline.links.delete(path)
+        baseline.modes.delete(path)
+      }
+      continue
+    }
+    if (stat.kind === 'symlink') {
+      if (baseline.dirs.has(path)) deleted.push(path)
+      const target = stat.target ?? fs.readlink?.(path)
+      if (target && baseline.links.get(path) !== target) links.push([path, target])
+      if (mutateBaseline) {
+        if (target) baseline.links.set(path, target)
+        baseline.files.delete(path)
+        baseline.dirs.delete(path)
+        baseline.modes.delete(path)
+      }
+      continue
+    }
+    if (baseline.dirs.has(path)) deleted.push(path)
+    const bytes = fs.read(path)
+    const was = baseline.files.get(path)
     const changed = !was || !same(was, bytes)
     if (changed) files.push([path, bytes])
-    const mode = after.modes.get(path)
-    if (mode !== undefined && (changed || before.modes.get(path) !== mode)) modes[path] = mode
+    const mode = stat.mode !== undefined ? stat.mode & 0o777 : undefined
+    if (mode !== undefined && (changed || baseline.modes.get(path) !== mode)) modes[path] = mode
+    if (mutateBaseline) {
+      baseline.files.set(path, bytes)
+      baseline.dirs.delete(path)
+      baseline.links.delete(path)
+      if (mode !== undefined) baseline.modes.set(path, mode)
+    }
   }
-  const dirs = [...after.dirs].filter((dir) => !before.dirs.has(dir)).sort()
-  const links: [string, string][] = []
-  for (const [path, target] of after.links) {
-    if (before.links.get(path) !== target) links.push([path, target])
-  }
-  const deleted = [
-    ...[...before.files.keys()].filter((path) => !after.files.has(path) && !after.links.has(path)),
-    ...[...before.links.keys()].filter((path) => !after.links.has(path) && !after.files.has(path)),
-    ...[...before.dirs].filter(
-      (dir) => !after.dirs.has(dir) && !after.files.has(dir) && !after.links.has(dir),
-    ),
-  ]
+  dirs.sort()
   return {
     ...(dirs.length ? { dirs } : {}),
     files,
@@ -224,42 +389,91 @@ function eraseSync(fs: SyncFileSystem, path: string) {
   fs.remove(path)
 }
 
-function applySync(
+function dropBaselineTree(baseline: Snapshot, root: string) {
+  const prefix = root === '/' ? '/' : root + '/'
+  for (const path of baseline.files.keys())
+    if (path === root || path.startsWith(prefix)) {
+      baseline.files.delete(path)
+      baseline.modes.delete(path)
+    }
+  for (const path of baseline.links.keys())
+    if (path === root || path.startsWith(prefix)) baseline.links.delete(path)
+  for (const dir of baseline.dirs)
+    if (dir === root || dir.startsWith(prefix)) baseline.dirs.delete(dir)
+}
+
+function applySyncTracked(
   fs: SyncFileSystem,
   changes: Omit<SpawnRequest, 'cwd' | 'env' | 'script' | 'stdin'>,
+  baseline: Snapshot,
+  runLog: DirtyLog,
 ) {
-  for (const path of [...(changes.deleted ?? [])].sort((a, b) => b.length - a.length))
+  for (const raw of [...(changes.deleted ?? [])].sort((a, b) => b.length - a.length)) {
+    const path = cleanPath(raw)
     eraseSync(fs, path)
-  for (const dir of changes.dirs ?? []) mkdirpSync(fs, dir)
-  for (const [path, bytes] of changes.files) {
-    mkdirpSync(fs, parentDir(path))
+    dropBaselineTree(baseline, path)
+    runLog.trees.add(path)
+  }
+  const createdDirs = new Set<string>()
+  for (const dir of changes.dirs ?? []) mkdirpSync(fs, dir, createdDirs)
+  for (const [raw, bytes] of changes.files) {
+    const path = cleanPath(raw)
+    mkdirpSync(fs, parentDir(path), createdDirs)
     const was = fs.lstat?.(path)
     if (was?.kind === 'symlink') fs.remove(path)
     fs.write(path, bytes)
+    const stat = fs.stat(path)
+    baseline.files.set(path, bytes)
+    baseline.dirs.delete(path)
+    baseline.links.delete(path)
+    if (stat?.mode !== undefined) baseline.modes.set(path, stat.mode & 0o777)
+    runLog.paths.add(path)
   }
-  for (const [path, target] of changes.links ?? []) {
-    mkdirpSync(fs, parentDir(path))
+  for (const [raw, target] of changes.links ?? []) {
+    const path = cleanPath(raw)
+    mkdirpSync(fs, parentDir(path), createdDirs)
     try {
       if (fs.lstat?.(path)) fs.remove(path)
     } catch {}
     fs.symlink?.(target, path)
+    baseline.links.set(path, target)
+    baseline.files.delete(path)
+    baseline.dirs.delete(path)
+    baseline.modes.delete(path)
+    runLog.paths.add(path)
   }
-  for (const [path, mode] of Object.entries(changes.modes ?? {})) fs.chmod?.(path, mode & 0o777)
+  for (const [raw, mode] of Object.entries(changes.modes ?? {})) {
+    const path = cleanPath(raw)
+    const masked = mode & 0o777
+    fs.chmod?.(path, masked)
+    baseline.modes.set(path, masked)
+    runLog.paths.add(path)
+  }
+  for (const dir of createdDirs) {
+    baseline.dirs.add(dir)
+    runLog.paths.add(dir)
+  }
 }
 
-// Sends a command python3 starts back to the calling shell with the files the script changed since the
-// shell last saw them, then applies the files the command changed to this run's copy.
-function forward(spawn: Spawn, seen: { now: Snapshot }): Subprocess {
+function forward(
+  spawn: Spawn,
+  mute: MuteState,
+  seen: Snapshot,
+  subLog: DirtyLog,
+  runLog: DirtyLog,
+): Subprocess {
   return async (request) => {
     const fs = request.fs.sync
     if (!fs) throw new Error("python-sci: a subprocess needs the run's synchronous file system")
-    const before = snapshot(fs)
+    const delta = diffDirty(fs, seen, subLog, true)
+    subLog.paths.clear()
+    subLog.trees.clear()
     const result = await spawn({
       cwd: request.cwd,
       env: request.env,
       script: request.script,
       stdin: request.stdin,
-      ...diff(seen.now, before),
+      ...delta,
     })
     const mutated =
       result.files.length > 0 ||
@@ -268,10 +482,12 @@ function forward(spawn: Spawn, seen: { now: Snapshot }): Subprocess {
       (result.deleted?.length ?? 0) > 0 ||
       Object.keys(result.modes ?? {}).length > 0
     if (mutated) {
-      applySync(fs, result)
-      seen.now = snapshot(fs)
-    } else {
-      seen.now = before
+      mute.active = true
+      try {
+        applySyncTracked(fs, result, seen, runLog)
+      } finally {
+        mute.active = false
+      }
     }
     return { status: result.status, stderr: result.stderr, stdout: result.stdout }
   }
@@ -285,7 +501,6 @@ export async function run(
     maxMemoryBytes?: number | undefined
     maxRetainBytes?: number | undefined
     module: WebAssembly.Module | (() => Promise<WebAssembly.Module>)
-    // The calling shell, for the commands the script starts (PythonSci.rpc passes it over the binding).
     spawn?: Spawn | undefined
   },
   signal?: AbortSignal,
@@ -298,33 +513,63 @@ export async function run(
     maxFileBytes: Math.max(memoryLimit || 0, 64 * 1024 * 1024),
   })
   const fs = memory.sync!
-  if (request.cwd && request.cwd !== '/') mkdirpSync(fs, request.cwd)
+  const createdDirs = new Set<string>()
+  if (request.cwd && request.cwd !== '/') mkdirpSync(fs, request.cwd, createdDirs)
   for (const dir of request.dirs ?? []) {
-    if (dir && dir !== '/') mkdirpSync(fs, dir)
+    if (dir && dir !== '/') mkdirpSync(fs, dir, createdDirs)
   }
-  for (const [path, bytes] of request.files) {
-    mkdirpSync(fs, parentDir(path))
+  const initialModes = new Map<string, number>()
+  for (const [path, mode] of Object.entries(request.modes ?? {}))
+    initialModes.set(cleanPath(path), mode & 0o777)
+  const initialFiles = new Map<string, Uint8Array>()
+  for (const [raw, bytes] of request.files) {
+    const path = cleanPath(raw)
+    mkdirpSync(fs, parentDir(path), createdDirs)
     fs.write(path, bytes)
-    const mode = request.modes?.[path]
-    if (mode !== undefined) fs.chmod?.(path, mode & 0o777)
+    const explicitMode = request.modes?.[raw]
+    if (explicitMode !== undefined) fs.chmod?.(path, explicitMode & 0o777)
+    const stat = fs.stat(path)
+    initialFiles.set(path, bytes)
+    if (!initialModes.has(path) && stat?.mode !== undefined)
+      initialModes.set(path, stat.mode & 0o777)
   }
-  for (const [path, target] of request.links ?? []) {
-    mkdirpSync(fs, parentDir(path))
+  const initialLinks = new Map<string, string>()
+  for (const [raw, target] of request.links ?? []) {
+    const path = cleanPath(raw)
+    mkdirpSync(fs, parentDir(path), createdDirs)
     try {
       if (fs.lstat?.(path)) fs.remove(path)
     } catch {}
     fs.symlink?.(target, path)
+    initialLinks.set(path, target)
   }
+  const requestDirs = new Set((request.dirs ?? []).map(cleanPath))
   const given: Snapshot = {
-    dirs: new Set(request.dirs ?? []),
-    files: new Map(request.files),
-    links: new Map(request.links ?? []),
-    modes: new Map(Object.entries(request.modes ?? {})),
+    dirs: requestDirs,
+    files: initialFiles,
+    links: initialLinks,
+    modes: initialModes,
   }
-  const seen = options.spawn ? { now: snapshot(fs) } : undefined
+  const runLog: DirtyLog = {
+    paths: new Set([...createdDirs].filter((dir) => !requestDirs.has(dir))),
+    trees: new Set(),
+  }
+  const subLog: DirtyLog | undefined = options.spawn
+    ? { paths: new Set(), trees: new Set() }
+    : undefined
+  const seen: Snapshot | undefined = options.spawn
+    ? {
+        dirs: new Set([...requestDirs, ...createdDirs]),
+        files: new Map(initialFiles),
+        links: new Map(initialLinks),
+        modes: new Map(initialModes),
+      }
+    : undefined
+  const mute: MuteState = { active: false }
+  const tracked = trackFileSystem(memory, subLog ? [subLog, runLog] : [runLog], mute)
   const shell = await Bash.create({
     commands: Node.commands({ fetch: safeGlobalFetch }),
-    fs: memory,
+    fs: tracked,
     cwd: request.cwd,
     env: request.env,
     fetch: safeGlobalFetch,
@@ -336,7 +581,9 @@ export async function run(
       maxRetainBytes: options.maxRetainBytes ?? 40 * 1024 * 1024,
       module: options.module,
       ...(request.stepsPerMs === undefined ? {} : { stepsPerMs: request.stepsPerMs }),
-      ...(options.spawn && seen ? { subprocess: forward(options.spawn, seen) } : {}),
+      ...(options.spawn && seen && subLog
+        ? { subprocess: forward(options.spawn, mute, seen, subLog, runLog) }
+        : {}),
     },
   })
   const result = await shell.exec(['python3', ...request.argv].map(quote).join(' '), {
@@ -346,9 +593,7 @@ export async function run(
     timeoutMs: request.timeMs,
     ...(signal ? { signal } : {}),
   })
-  const after = snapshot(fs)
-  const { deleted, ...changed } = diff(given, after)
-  // The directories the request sent stay out of deleted unless the script removed them.
+  const { deleted, ...changed } = diffDirty(fs, given, runLog, false)
   return {
     kind: 'exited',
     status: result.exitCode,
