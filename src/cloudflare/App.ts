@@ -1184,7 +1184,31 @@ export function compose<E extends Env>(
       this.leaseEpoch = leased.epoch
       const pendingTurns = this.pendingTurns(request.scope)
       const hasGates = this.hasRows('mws_gate')
+      let freshGates: boolean | undefined
+      let readAhead: Lease.ReadAhead[] | undefined
+      let workspaceInfo: { empty: boolean; instructions?: string | null | undefined } | undefined
       if (!leased.reused) {
+        freshGates =
+          !hasGates &&
+          !this.tables.has('nanocode_formats') &&
+          !this.tables.has('mws_gate') &&
+          !this.tables.has('mws_root') &&
+          !this.tables.has('mws_template') &&
+          !this.tables.has('turns')
+        if (hasGates) {
+          const deterministic = Lease.readAhead(this.store, {
+            session_id: leased.session_id,
+            snapshot_seq: this.metadata.get(Lease.snapshotSeqKey(leased.session_id)),
+            tables: this.tables,
+          })
+          const learned = this.openReadAhead(request.scope)
+          readAhead = learned.length > 0 ? [...deterministic, ...learned] : deterministic
+        }
+        workspaceInfo = Lease.workspaceInstructions(this.store, {
+          cwd: '/workspace',
+          scope: request.scope,
+          tables: this.tables,
+        })
         this.opener = { epoch: leased.epoch, scope: request.scope }
         this.leaseHeartbeatAt = null
         if (request.request_id !== undefined) {
@@ -1221,6 +1245,7 @@ export function compose<E extends Env>(
           : { child_notices: JSON.parse(leased.notices) as Lease.ChildNotice[] }),
         ...(crashFailures >= effectiveMaxCrashRecoveries ? { crash_loop: true as const } : {}),
         epoch: leased.epoch,
+        ...(freshGates ? { fresh_gates: true } : {}),
         has_gates: hasGates,
         has_subagent_events: this.hasRows('subagent_events'),
         kind: 'leased',
@@ -1228,12 +1253,16 @@ export function compose<E extends Env>(
           ...Lease.bound(this.metadata, request),
         },
         pending_turns: pendingTurns,
-        ...(hasGates && !leased.reused ? { read_ahead: this.openReadAhead(request.scope) } : {}),
+        ...(readAhead !== undefined ? { read_ahead: readAhead } : {}),
         recorded: this.metadata.get('recorded') === '1',
         session_date: sessionDate,
         session_id: leased.session_id,
         sideband: this.sideband(request.scope),
         value_limit: valueLimit,
+        ...(workspaceInfo?.empty ? { workspace_empty: true } : {}),
+        ...(workspaceInfo?.instructions !== undefined
+          ? { workspace_instructions: workspaceInfo.instructions }
+          : {}),
       }
     }
 
@@ -2026,6 +2055,8 @@ export function compose<E extends Env>(
             if (sql.includes('mws_root')) this.tables.add('mws_root')
             if (sql.includes('mws_spill')) this.tables.add('mws_spill')
             if (sql.includes('mws_template')) this.tables.add('mws_template')
+            if (sql.includes('nanocode_files')) this.tables.add('nanocode_files')
+            if (sql.includes('nanocode_formats')) this.tables.add('nanocode_formats')
             if (sql.includes('pending_turns')) this.tables.add('pending_turns')
           }
           if (request.open_reads !== undefined && this.opener?.epoch === request.epoch)

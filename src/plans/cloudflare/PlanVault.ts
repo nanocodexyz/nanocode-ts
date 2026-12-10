@@ -19,16 +19,24 @@ export type Env = {
 /** Plans of the account this object is named after; its methods are the `Plans.Account` contract over RPC. */
 export class PlanVault<E extends Env = Env> extends DurableObject<E> implements Plans.Account {
   private opened: Promise<Plans.Account> | undefined
+  private signed = new Map<Plans.Provider, boolean>()
+  private tableReady = false
 
   constructor(ctx: DurableObjectState, env: E) {
     super(ctx, env)
-    ctx.storage.sql.exec(
+  }
+
+  private ensureTable(): void {
+    if (this.tableReady) return
+    this.ctx.storage.sql.exec(
       'CREATE TABLE IF NOT EXISTS plan_records (key TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)',
     )
+    this.tableReady = true
   }
 
   private plans(): Promise<Plans.Account> {
     this.opened ??= (async () => {
+      this.ensureTable()
       const storage = this.ctx.storage
       const sql = storage.sql
       const store: Store.Store = {
@@ -80,7 +88,27 @@ export class PlanVault<E extends Env = Env> extends DurableObject<E> implements 
   }
 
   async signedIn(provider: Plans.Provider): Promise<boolean> {
-    return (await this.plans()).signedIn(provider)
+    const cached = this.signed.get(provider)
+    if (cached !== undefined) return cached
+    if (!this.tableReady) {
+      const exists = this.ctx.storage.sql
+        .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plan_records' LIMIT 1")
+        .raw()
+        .next()
+      if (exists.done) {
+        this.signed.set(provider, false)
+        return false
+      }
+      this.tableReady = true
+    }
+    const any = this.ctx.storage.sql.exec('SELECT 1 FROM plan_records LIMIT 1').raw().next()
+    if (any.done) {
+      this.signed.set(provider, false)
+      return false
+    }
+    const result = await (await this.plans()).signedIn(provider)
+    this.signed.set(provider, result)
+    return result
   }
 
   async signIn(options: Plans.signIn.Options): Promise<Plans.SignIn> {
@@ -88,10 +116,12 @@ export class PlanVault<E extends Env = Env> extends DurableObject<E> implements 
   }
 
   async complete(options: Plans.complete.Options) {
+    this.signed.clear()
     return (await this.plans()).complete(options)
   }
 
   async signOut(options: Plans.signOut.Options): Promise<void> {
+    this.signed.clear()
     return (await this.plans()).signOut(options)
   }
 
