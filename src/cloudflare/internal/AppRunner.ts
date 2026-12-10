@@ -688,6 +688,7 @@ export function invalidTurn(
   )
     return json({ error: `result_effort must be one of ${resultEfforts.join(', ')}` }, 400)
   for (const limit of [
+    'async_tool_yield_ms',
     'finish_check_min_requests',
     'finish_retries',
     'late_finish_check_ms',
@@ -757,6 +758,7 @@ export declare namespace invalidTurn {
 
 export function shapeTurn(descriptor: App.SessionDescriptor, input: Record<string, unknown>): void {
   const target = descriptor as Record<string, unknown>
+  target.async_tool_yield_ms = input.async_tool_yield_ms
   target.codesign = input.codesign
   target.deadline = input.deadline
   target.escalate = input.escalate
@@ -781,6 +783,7 @@ export function extractTurnShape(
   const source = descriptor as Record<string, unknown>
   const shape: Record<string, unknown> = {}
   for (const key of [
+    'async_tool_yield_ms',
     'codesign',
     'deadline',
     'escalate',
@@ -843,6 +846,7 @@ export function configDigest(
     descriptor.subagents ?? null,
     descriptor.web_search ?? null,
     descriptor.project_instructions ?? '',
+    descriptor.async_tool_yield_ms ?? null,
     descriptor.codesign ?? null,
     descriptor.deadline ?? null,
     descriptor.escalate ?? null,

@@ -258,6 +258,9 @@ export function config<E extends App.Env>(
       ? {}
       : { late_finish_check_ms: descriptor.late_finish_check_ms }),
     ...(descriptor.result_effort === undefined ? {} : { result_effort: descriptor.result_effort }),
+    ...(descriptor.async_tool_yield_ms === undefined
+      ? {}
+      : { async_tool_yield_ms: descriptor.async_tool_yield_ms }),
     ...(descriptor.yield_floor_ms === undefined
       ? {}
       : { yield_floor_ms: descriptor.yield_floor_ms }),

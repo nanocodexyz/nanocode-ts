@@ -166,6 +166,7 @@ export type AgentConfiguration = {
   codex_orchestration?: CodexOrchestration
   deadline?: Deadline
   refusal_fallback?: RefusalFallback
+  async_tool_yield_ms?: number
   async_tools?: boolean
   brief_final?: boolean
   brief_finish?: boolean

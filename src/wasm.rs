@@ -174,6 +174,7 @@ impl CodexOptions {
 
 #[derive(Clone, Copy)]
 struct FinishLevers {
+    async_tool_yield: Option<Duration>,
     async_tools: bool,
     brief_final: bool,
     brief_finish: bool,
@@ -382,6 +383,8 @@ struct Configuration {
     omit_media_on_empty_cut: bool,
     #[serde(default = "enabled")]
     codesign: bool,
+    #[serde(default)]
+    async_tool_yield_ms: Option<std::num::NonZeroU64>,
     #[serde(default)]
     async_tools: bool,
     #[serde(default)]
@@ -1168,6 +1171,9 @@ fn claude_harness(
         if let Some(effort) = levers.result_effort {
             claude = claude.result_effort(effort);
         }
+        if let Some(after) = levers.async_tool_yield {
+            claude = claude.async_tool_yield(after);
+        }
         if let Some(floor) = levers.yield_floor {
             claude = claude.yield_floor(floor);
         }
@@ -1741,6 +1747,9 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             config.claude_orchestration,
             config.refusal_fallback,
             FinishLevers {
+                async_tool_yield: config
+                    .async_tool_yield_ms
+                    .map(|ms| Duration::from_millis(ms.get())),
                 async_tools: config.async_tools,
                 brief_final: config.brief_final,
                 brief_finish: config.brief_finish,
