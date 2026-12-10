@@ -1,4 +1,6 @@
 import type * as Contracts from '../Contracts.ts'
+import * as InstructionsCache from '../internal/InstructionsCache.ts'
+import * as WasmModule from '../internal/WasmModule.ts'
 import type * as Cc from './Cc.ts'
 import type * as Command from './Command.ts'
 import * as FileSystem from './FileSystem.ts'
@@ -213,7 +215,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
     !options.python?.unavailable &&
     !options.python?.module &&
     !(options.python?.sci?.run && options.python.sci.mode === 'all') &&
-    !(options.webassembly ?? compiles())
+    !(options.webassembly ?? WasmModule.canCompile())
   )
     for (const name of ['python', 'python3', 'pip', 'pip3', 'uv', 'uvx', 'pytest'])
       if (!options.commands?.[name]) commands.delete(name)
@@ -244,6 +246,21 @@ export async function create(options: create.Options = {}): Promise<Bash> {
   if (!machine)
     shellDefaults.push(['BASH_VERSINFO', ['5', '2', '21', '1', 'release', 'x86_64-pc-linux-gnu']])
 
+  let dirsReady: Promise<void> | undefined
+  const ensureDirs = () => {
+    if (machine) return Promise.resolve()
+    if (!dirsReady) {
+      const targets = [...new Set([cwd, env.HOME, '/tmp'])]
+      dirsReady = (async () => {
+        for (const dir of targets) await mkdirs(fs, dir)
+      })().catch((error: unknown) => {
+        dirsReady = undefined
+        throw error
+      })
+    }
+    return dirsReady
+  }
+
   const spawned = async (request: {
     cwd: string
     env: Record<string, string>
@@ -252,7 +269,8 @@ export async function create(options: create.Options = {}): Promise<Bash> {
     signal: AbortSignal
     stdin: Uint8Array
   }): Promise<{ status: number; stderr: Uint8Array; stdout: Uint8Array }> => {
-    const engine = await options.psh
+    await ensureDirs()
+    const engine = options.psh === undefined ? undefined : await WasmModule.resolve(options.psh)
     if (engine) {
       const ran = await Psh.run(engine, {
         commandFs: request.fs,
@@ -352,9 +370,10 @@ export async function create(options: create.Options = {}): Promise<Bash> {
       const onAbort = () => controller.abort('execution aborted')
       if (execOptions.signal?.aborted) onAbort()
       execOptions.signal?.addEventListener('abort', onAbort, { once: true })
+      await ensureDirs()
       const directory =
         execOptions.cwd === undefined ? cwd : FileSystem.resolvePath(cwd, execOptions.cwd)
-      const engine = options.psh === undefined ? undefined : await options.psh
+      const engine = options.psh === undefined ? undefined : await WasmModule.resolve(options.psh)
       if (engine) {
         const outcome = await engineRun(engine, {
           controller,
@@ -495,10 +514,11 @@ export async function create(options: create.Options = {}): Promise<Bash> {
       const target = FileSystem.resolvePath(cwd, path)
       await mkdirs(fs, parentOf(target))
       await fs.write(target, typeof content === 'string' ? encode(content) : content)
+      if (InstructionsCache.isInstructionFile(target)) InstructionsCache.invalidate(fs, target)
     },
 
     workspace(): Contracts.WorkspaceHost {
-      return {
+      const host: Contracts.WorkspaceHost = {
         read: async (path) => {
           const target = FileSystem.resolvePath(cwd, path)
           const stat = await fs.stat(target)
@@ -521,8 +541,13 @@ export async function create(options: create.Options = {}): Promise<Bash> {
           const target = FileSystem.resolvePath(cwd, path)
           await mkdirs(fs, parentOf(target))
           await fs.write(target, data, append)
+          if (InstructionsCache.isInstructionFile(target)) InstructionsCache.invalidate(fs, target)
         },
-        remove: async (path) => fs.remove(FileSystem.resolvePath(cwd, path)),
+        remove: async (path) => {
+          const target = FileSystem.resolvePath(cwd, path)
+          await fs.remove(target)
+          InstructionsCache.invalidate(fs, target)
+        },
         run: async (request, signal) => {
           const result = await shell.exec(request.command, {
             cwd: request.cwd,
@@ -537,8 +562,15 @@ export async function create(options: create.Options = {}): Promise<Bash> {
             truncated: result.truncated,
           }
         },
-        wasm: (request, signal) => wasm(request, signal),
+        wasm: async (request, signal) => {
+          await ensureDirs()
+          return wasm(request, signal)
+        },
       }
+      InstructionsCache.attachAnchor(host, (path) =>
+        InstructionsCache.resolveAnchor(fs, FileSystem.resolvePath(cwd, path)),
+      )
+      return host
     },
   }
   const wasm = wasmHost(shell, options.wasm)
@@ -709,7 +741,6 @@ export async function create(options: create.Options = {}): Promise<Bash> {
   if (options.fs && options.files)
     for (const [path, content] of Object.entries(options.files))
       await shell.writeFile(path, content)
-  if (!machine) for (const dir of [cwd, env.HOME, '/tmp']) await mkdirs(fs, dir)
   return shell
 }
 
@@ -728,7 +759,7 @@ export declare namespace create {
     limits?: Partial<Shell.Limits>
     machine?: Machine
     observe?: (event: Event) => void
-    psh?: WebAssembly.Module | Promise<WebAssembly.Module>
+    psh?: WasmModule.Source
     python?: Python.Options
     sqlite?: Sqlite.Options
     virtualNet?: VirtualNet.VirtualNet
@@ -891,15 +922,4 @@ function device(path: string): Uint8Array {
     for (let i = 0; i < bytes.length; i += 65536)
       crypto.getRandomValues(bytes.subarray(i, i + 65536))
   return bytes
-}
-
-function compiles(): boolean {
-  try {
-    new (WebAssembly as unknown as { Module: new (bytes: Uint8Array) => unknown }).Module(
-      new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]),
-    )
-    return true
-  } catch {
-    return false
-  }
 }

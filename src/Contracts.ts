@@ -639,6 +639,7 @@ export type HostOptions = {
   log_restarts?: number
   log_retained_turns?: number
   memory_budget?: number
+  project_instructions_cache_ms?: number
   recycle_wasm_bytes?: number
   live?(events: LoggedEvent[]): void
   published?(events: LoggedEvent[], bytes: number[]): void

@@ -1,7 +1,9 @@
+import type * as WasmModule from '../internal/WasmModule.ts'
+
 export type Options = {
   force?: boolean
   fuel?: number
-  interpreter?: WebAssembly.Module | Promise<WebAssembly.Module>
+  interpreter?: WasmModule.Source
   memoryBytes?: number
   rootDepth?: number
 }

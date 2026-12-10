@@ -1,6 +1,7 @@
 import { CommandError, type CommandContext, type CommandHandler } from '../Shell.ts'
 import { FsError, type FileSystem, type SyncFileSystem } from '../../FileSystem.ts'
 import { breathe, decode, encode, parentOf } from '../Fs.ts'
+import * as WasmModule from '../../../internal/WasmModule.ts'
 import * as Psh from '../Psh.ts'
 import { mkdirs } from './files.ts'
 import * as Journal from './journal.ts'
@@ -283,7 +284,7 @@ function parse(ctx: CommandContext, args: string[]): Mode | 'help' | 'version' {
 
 export function pythonCommands(
   options: PythonOptions = {},
-  psh?: WebAssembly.Module | Promise<WebAssembly.Module>,
+  psh?: WasmModule.Source,
   host?: Host,
 ): Record<string, CommandHandler> {
   const maxBytes = options.maxBytes ?? 64 * 1024 * 1024
@@ -309,8 +310,9 @@ export function pythonCommands(
     const stdin = ctx.stdin.read()
     const sci = options.sci
     const modules = sci?.modules ?? sciModules
+    const pshMod = WasmModule.peek(psh)
     const run = {
-      engine: psh === undefined ? undefined : await Psh.load(await psh),
+      engine: pshMod ? Psh.peek(pshMod) : undefined,
       host,
       maxBytes,
       maxConcurrency: options.maxConcurrency,
@@ -335,6 +337,8 @@ export function pythonCommands(
       ctx.stderr.write(missing + '\n')
       return 126
     }
+    if (!run.engine && !host && psh !== undefined)
+      run.engine = await Psh.load(await WasmModule.resolve(psh))
     const status = await executeRust(ctx, compiled, { ...run, sci: sci && modules })
     return status === 'sci' ? runSci(ctx, sci!, run) : status
   }
@@ -410,20 +414,7 @@ function absent(missing: RustPython.Missing): string {
   )
 }
 
-let compiles: boolean | undefined
-
-function canCompile(): boolean {
-  if (compiles !== undefined) return compiles
-  try {
-    new (WebAssembly as unknown as { Module: new (bytes: Uint8Array) => unknown }).Module(
-      new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]),
-    )
-    compiles = true
-  } catch {
-    compiles = false
-  }
-  return compiles
-}
+const canCompile = WasmModule.canCompile
 
 const packagedRust: { module?: Promise<WebAssembly.Module | undefined> } = {}
 

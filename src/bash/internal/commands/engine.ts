@@ -1,3 +1,4 @@
+import * as WasmModule from '../../../internal/WasmModule.ts'
 import { LimitError } from '../Shell.ts'
 import type * as Wasm from '../../Wasm.ts'
 
@@ -504,7 +505,7 @@ export async function load(bytes: Uint8Array, options: Wasm.Options = {}): Promi
         nativeRefused +
         ') and has no interpreter (BashOptions.wasm.interpreter, nanocode-ts/interpreter.wasm)',
     )
-  return interpret(await machine(await options.interpreter), bytes, options)
+  return interpret(await machine(await WasmModule.resolve(options.interpreter)), bytes, options)
 }
 
 function nativeKind(kind: string): ExternKind {

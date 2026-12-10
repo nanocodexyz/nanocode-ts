@@ -9,6 +9,7 @@ import {
   type NewFile,
   type SyncFileSystem,
 } from './FileSystem.ts'
+import * as InstructionsCache from '../internal/InstructionsCache.ts'
 import { baseOf, encode, parentOf } from './internal/Fs.ts'
 
 export type MemoryFileSystem = FileSystem &
@@ -269,6 +270,7 @@ export function create(options: create.Options = {}): MemoryFileSystem {
         existing.buffer = buffer
         existing.data = buffer.subarray(0, length)
         existing.mtime = Date.now()
+        if (InstructionsCache.isInstructionFile(target)) InstructionsCache.invalidate(fs, target)
         return
       }
       const bytes = append && existing ? existing.data : data
@@ -279,6 +281,7 @@ export function create(options: create.Options = {}): MemoryFileSystem {
         existing.data = bytes
         existing.mtime = Date.now()
         existing.written = true
+        if (InstructionsCache.isInstructionFile(target)) InstructionsCache.invalidate(fs, target)
         return
       }
       parent.set(name, {
@@ -290,6 +293,7 @@ export function create(options: create.Options = {}): MemoryFileSystem {
           ? { lowerMode: existing.lowerMode }
           : {}),
       })
+      if (InstructionsCache.isInstructionFile(target)) InstructionsCache.invalidate(fs, target)
     },
 
     list(path: string): string[] {
@@ -317,6 +321,8 @@ export function create(options: create.Options = {}): MemoryFileSystem {
       if (node.kind === 'directory' && node.children.size) throw new FsError('ENOTEMPTY', path)
       parent.delete(baseOf(target))
       if (node.kind !== 'directory' && node.nlink) node.nlink--
+      if (node.kind === 'directory' || InstructionsCache.isInstructionFile(target))
+        InstructionsCache.invalidate(fs, target)
     },
 
     link(existing: string, path: string): void {
@@ -412,6 +418,14 @@ export function create(options: create.Options = {}): MemoryFileSystem {
       sourceParent.delete(baseOf(source))
       targetParent.set(baseOf(target), node)
       if (existing && existing.nlink) existing.nlink--
+      if (
+        node.kind === 'directory' ||
+        InstructionsCache.isInstructionFile(source) ||
+        InstructionsCache.isInstructionFile(target)
+      ) {
+        InstructionsCache.invalidate(fs, source)
+        InstructionsCache.invalidate(fs, target)
+      }
     },
   }
 
