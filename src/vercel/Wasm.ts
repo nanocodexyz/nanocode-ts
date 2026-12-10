@@ -1,10 +1,15 @@
+import { existsSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 
 const key = Symbol.for('nanocode-ts//vercel//module')
 
 const gatesKey = Symbol.for('nanocode-ts//vercel//gates')
 
+const resumeKey = Symbol.for('nanocode-ts//vercel//resume')
+
 const pshKey = Symbol.for('nanocode-ts//vercel//psh')
+
+let resumeAvailable: boolean | undefined
 
 export function load(): Promise<WebAssembly.Module> {
   return shared(key, '../nanocode_wasm.wasm')
@@ -12,6 +17,15 @@ export function load(): Promise<WebAssembly.Module> {
 
 export function gates(): Promise<WebAssembly.Module> {
   return shared(gatesKey, '../nanocode_wasm_gates.wasm')
+}
+
+export function resume(): Promise<WebAssembly.Module> {
+  return shared(resumeKey, '../nanocode_resume.wasm')
+}
+
+export function hasResume(): boolean {
+  resumeAvailable ??= existsSync(new URL('../nanocode_resume.wasm', import.meta.url))
+  return resumeAvailable
 }
 
 export function psh(): Promise<WebAssembly.Module> {
