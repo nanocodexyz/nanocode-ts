@@ -65,6 +65,7 @@ async function attachHand(
   }
   const req = new Request('https://session.internal/internal/hands/' + options.hand, {
     headers: {
+      [Remote.wireHeader]: Remote.wireProtocol,
       upgrade: 'websocket',
       'x-nanocode-descriptor': JSON.stringify(descriptor),
     },
@@ -72,10 +73,13 @@ async function attachHand(
   })
   const res = await session.fetch(req)
   assert.equal(res.status, 101)
+  assert.equal(res.headers.get(Remote.wireHeader), Remote.wireProtocol)
   const clientWs = (res as unknown as { webSocket: SimWebSocket }).webSocket
   const serverWs = clientWs.peer!
-  await session.webSocketMessage(
-    serverWs as unknown as WebSocket,
+  const wire = new Remote.WireEncoder()
+  const sendFrame = (frame: string) =>
+    session.webSocketMessage(serverWs as unknown as WebSocket, wire.encodeOne(frame).buffer)
+  await sendFrame(
     JSON.stringify({
       definitions: [],
       hand: options.hand,
@@ -85,7 +89,7 @@ async function attachHand(
   )
   await doState.flushWaitUntil()
   const list = await session.handList({ scope: 'owner' })
-  return { connection: list.hands[0]!.connection, serverWs }
+  return { connection: list.hands[0]!.connection, sendFrame, serverWs }
 }
 
 describe('cloudflare hand_requests yield and extension deadlines', () => {
@@ -255,7 +259,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
     })
 
     session = instantiate()
-    const { serverWs } = await attachHand(session, doState, {
+    const { sendFrame } = await attachHand(session, doState, {
       hand: 'box-1',
       runtimeId: 'rt-1',
     })
@@ -268,8 +272,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
     })
 
     await sleep(220)
-    await session.webSocketMessage(
-      serverWs as unknown as WebSocket,
+    await sendFrame(
       JSON.stringify({
         delivered: true,
         id: 10,
@@ -286,7 +289,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
   it('extends deadline on await_ms and fallback Bash updates and survives pruning during handRecover', async () => {
     const { doState, instantiate } = makeHarness({ recoveryDelayMs: 40, remoteTimeoutMs: 120 })
     const session = instantiate()
-    const { connection, serverWs } = await attachHand(session, doState, {
+    const { connection, sendFrame } = await attachHand(session, doState, {
       hand: 'box-1',
       runtimeId: 'rt-1',
     })
@@ -342,8 +345,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
       .exec<{ deadline: number }>('SELECT deadline FROM hand_requests WHERE id = 22')
       .toArray()[0]!.deadline
 
-    await session.webSocketMessage(
-      serverWs as unknown as WebSocket,
+    await sendFrame(
       JSON.stringify({
         id: 21,
         type: 'update',
@@ -354,8 +356,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
         },
       }),
     )
-    await session.webSocketMessage(
-      serverWs as unknown as WebSocket,
+    await sendFrame(
       JSON.stringify({
         id: 22,
         type: 'update',
@@ -386,8 +387,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
     })
 
     await sleep(60)
-    await session.webSocketMessage(
-      serverWs as unknown as WebSocket,
+    await sendFrame(
       JSON.stringify({
         id: 20,
         type: 'update',
@@ -423,8 +423,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
       .map((row) => row.id)
     assert.deepEqual(surviving, [20, 21])
 
-    await session.webSocketMessage(
-      serverWs as unknown as WebSocket,
+    await sendFrame(
       JSON.stringify({
         delivered: true,
         id: 20,
@@ -432,8 +431,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
         type: 'reply',
       }),
     )
-    await session.webSocketMessage(
-      serverWs as unknown as WebSocket,
+    await sendFrame(
       JSON.stringify({
         delivered: true,
         id: 21,
@@ -492,8 +490,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
       .toArray()[0]!
     assert.equal(initialRow.max_deadline, initialRow.deadline + 250)
 
-    await session.webSocketMessage(
-      attached.serverWs as unknown as WebSocket,
+    await attached.sendFrame(
       JSON.stringify({ id: 30, type: 'update', update: { await_ms: 400 } }),
     )
     const afterFirst = doState.storage.sql
@@ -502,8 +499,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
     assert.equal(afterFirst, initialRow.max_deadline)
 
     await sleep(80)
-    await session.webSocketMessage(
-      attached.serverWs as unknown as WebSocket,
+    await attached.sendFrame(
       JSON.stringify({
         id: 30,
         type: 'update',
@@ -521,8 +517,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
       runtimeId: 'rt-cap',
     })
     await sleep(50)
-    await session.webSocketMessage(
-      attached.serverWs as unknown as WebSocket,
+    await attached.sendFrame(
       JSON.stringify({ id: 30, type: 'update', update: { await_ms: 400 } }),
     )
     const afterRestart = doState.storage.sql
@@ -557,8 +552,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
       hand: 'box-1',
       runtimeId: 'rt-legacy',
     })
-    await session.webSocketMessage(
-      attached.serverWs as unknown as WebSocket,
+    await attached.sendFrame(
       JSON.stringify({ id: 50, type: 'update', update: { await_ms: 500 } }),
     )
     const row = doState.storage.sql
@@ -694,8 +688,7 @@ describe('cloudflare hand_requests yield and extension deadlines', () => {
       runtimeId: 'rt-reconnect',
     })
     await sleep(140)
-    await session.webSocketMessage(
-      rebound.serverWs as unknown as WebSocket,
+    await rebound.sendFrame(
       JSON.stringify({
         delivered: true,
         id: 42,

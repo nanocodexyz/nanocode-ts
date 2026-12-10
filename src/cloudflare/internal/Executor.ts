@@ -23,7 +23,11 @@ export function connect(
   return Remote.connect(async (signal) => {
     const response = await binding.fetch(
       new Request('https://egress.internal/remote', {
-        headers: { upgrade: 'websocket', 'x-nanocode-authority': headerJson(options.authority) },
+        headers: {
+          [Remote.wireHeader]: Remote.wireProtocol,
+          upgrade: 'websocket',
+          'x-nanocode-authority': headerJson(options.authority),
+        },
         signal,
       }),
     )
@@ -36,6 +40,15 @@ export function connect(
       throw new RejectedError(
         response.status,
         `remote executor connection rejected with status ${response.status}${detail ? `: ${detail}` : ''}`,
+      )
+    }
+    if (Remote.negotiateWire(response.headers.get(Remote.wireHeader)) !== Remote.wireProtocol) {
+      try {
+        socket.close(1002, 'remote executor did not negotiate nanocode-wire: zstd-stream')
+      } catch {}
+      throw new RejectedError(
+        426,
+        'remote executor did not negotiate nanocode-wire: zstd-stream',
       )
     }
     socket.accept()

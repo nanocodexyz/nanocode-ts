@@ -452,7 +452,8 @@ export type SqlHost = {
 }
 
 export type MessageSocket = {
-  send(message: string): void
+  binaryType?: string
+  send(message: string | Uint8Array<ArrayBuffer> | ArrayBuffer): void
   close(code?: number, reason?: string): void
   addEventListener(type: 'message' | 'close' | 'error', listener: (event: any) => void): void
 }
@@ -532,6 +533,14 @@ export type Engine = {
   ): void
   close?(): void
   resume?(input: Uint8Array, sql: (statements: Uint8Array) => Uint8Array): Uint8Array
+  wire?: {
+    createDecoder(maxFrameBytes: number): { decode(bytes: Uint8Array): string[]; dispose?(): void }
+    createEncoder(): {
+      encodeBatch(frames: readonly string[]): Uint8Array<ArrayBuffer>
+      encodeOne(frame: string): Uint8Array<ArrayBuffer>
+      dispose?(): void
+    }
+  }
 }
 
 export type EngineFactory = (module: WebAssembly.Module, host: EngineHost) => Promise<Engine>

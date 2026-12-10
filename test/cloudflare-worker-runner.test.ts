@@ -10,6 +10,32 @@ import { fileURLToPath } from 'node:url'
 import { rolldown } from 'rolldown'
 import workerdModule from 'workerd'
 import type * as Lease from '../src/cloudflare/internal/Lease.ts'
+import * as Remote from '../src/Remote.ts'
+
+function openHandSocket(url: string, handToken: string) {
+  const ws = new (WebSocket as unknown as new (url: string, init: unknown) => WebSocket)(url, {
+    headers: {
+      authorization: 'Bearer ' + handToken,
+      [Remote.wireHeader]: Remote.wireProtocol,
+    },
+  })
+  ws.binaryType = 'arraybuffer'
+  const encoder = new Remote.WireEncoder()
+  const decoder = new Remote.WireDecoder(2 * 1024 * 1024)
+  const sendFrame = (frame: unknown) => {
+    const text = typeof frame === 'string' ? frame : JSON.stringify(frame)
+    ws.send(encoder.encodeOne(text))
+  }
+  const onFrames = (handler: (frame: Record<string, unknown>) => void) => {
+    ws.addEventListener('message', (event) => {
+      if (!(event.data instanceof ArrayBuffer) && !ArrayBuffer.isView(event.data)) return
+      for (const text of decoder.decode(Remote.toBytes(event.data))) {
+        handler(JSON.parse(text) as Record<string, unknown>)
+      }
+    })
+  }
+  return { onFrames, sendFrame, ws }
+}
 
 const here = Path.dirname(fileURLToPath(import.meta.url))
 const root = Path.resolve(here, '..')
@@ -1020,24 +1046,22 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.equal(mintRes.status, 200)
     const minted = (await mintRes.json()) as { token: string }
 
-    const handWs = new WebSocket(wsBase + '/sessions/' + session + '/hands/devbox', [
-      'bearer',
+    const { sendFrame, ws: handWs } = openHandSocket(
+      wsBase + '/sessions/' + session + '/hands/devbox',
       minted.token,
-    ])
+    )
     await new Promise<void>((resolve, reject) => {
       handWs.addEventListener('open', () => resolve(), { once: true })
       handWs.addEventListener('error', (event) => reject(event), { once: true })
     })
-    handWs.send(
-      JSON.stringify({
-        capabilities: [],
-        definitions: [],
-        name: 'devbox',
-        protocol_version: 1,
-        tools_only: true,
-        type: 'ready',
-      }),
-    )
+    sendFrame({
+      capabilities: [],
+      definitions: [],
+      name: 'devbox',
+      protocol_version: 1,
+      tools_only: true,
+      type: 'ready',
+    })
     await new Promise((resolve) => setTimeout(resolve, 100))
 
     const handsRes = await fetch(running.base + '/sessions/' + session + '/hands', {
@@ -1062,44 +1086,38 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     Assert.equal(mintRes.status, 200)
     const minted = (await mintRes.json()) as { token: string }
 
-    const handWs = new WebSocket(wsBase + '/sessions/' + session + '/hands/devbox', [
-      'bearer',
+    const { onFrames, sendFrame, ws: handWs } = openHandSocket(
+      wsBase + '/sessions/' + session + '/hands/devbox',
       minted.token,
-    ])
+    )
     const received: Record<string, unknown>[] = []
     await new Promise<void>((resolve, reject) => {
       handWs.addEventListener('open', () => resolve(), { once: true })
       handWs.addEventListener('error', (event) => reject(event), { once: true })
     })
-    handWs.addEventListener('message', (event) => {
-      if (typeof event.data !== 'string') return
-      const frame = JSON.parse(event.data) as { id?: number; operation?: unknown; type?: string }
+    onFrames((frame) => {
       received.push(frame)
       if (frame.type === 'request' && typeof frame.id === 'number') {
         const isExec =
           typeof frame.operation === 'object' &&
           frame.operation !== null &&
           ('Execute' in frame.operation || 'Wait' in frame.operation)
-        handWs.send(
-          JSON.stringify({
-            id: frame.id,
-            result: {
-              Ok: isExec ? { cell: null, output: 'ran:' + frame.id, success: true } : null,
-            },
-            type: 'reply',
-          }),
-        )
+        sendFrame({
+          id: frame.id,
+          result: {
+            Ok: isExec ? { cell: null, output: 'ran:' + frame.id, success: true } : null,
+          },
+          type: 'reply',
+        })
       }
     })
-    handWs.send(
-      JSON.stringify({
-        capabilities: [],
-        definitions: [],
-        name: 'devbox',
-        tools_only: false,
-        type: 'catalog',
-      }),
-    )
+    sendFrame({
+      capabilities: [],
+      definitions: [],
+      name: 'devbox',
+      tools_only: false,
+      type: 'catalog',
+    })
     await new Promise((resolve) => setTimeout(resolve, 100))
 
     try {
@@ -1174,10 +1192,11 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     const gotRequest = new Promise<void>((resolve) => {
       gotRequestResolve = resolve
     })
-    const activeHand = new WebSocket(wsBase + '/sessions/' + session + '/hands/devbox', [
-      'bearer',
-      minted.token,
-    ])
+    const {
+      onFrames: onActiveFrames,
+      sendFrame: sendActiveFrame,
+      ws: activeHand,
+    } = openHandSocket(wsBase + '/sessions/' + session + '/hands/devbox', minted.token)
     const activeClosed = new Promise<[number, string]>((resolve) => {
       activeHand.addEventListener('close', (event) => resolve([event.code, event.reason]), {
         once: true,
@@ -1187,26 +1206,22 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       activeHand.addEventListener('open', () => resolve(), { once: true })
       activeHand.addEventListener('error', (event) => reject(event), { once: true })
     })
-    activeHand.addEventListener('message', (event) => {
-      if (typeof event.data !== 'string') return
-      const frame = JSON.parse(event.data) as { type?: string }
+    onActiveFrames((frame) => {
       if (frame.type === 'request') gotRequestResolve?.()
     })
-    activeHand.send(
-      JSON.stringify({
-        capabilities: [],
-        definitions: [],
-        name: 'devbox',
-        tools_only: false,
-        type: 'catalog',
-      }),
-    )
+    sendActiveFrame({
+      capabilities: [],
+      definitions: [],
+      name: 'devbox',
+      tools_only: false,
+      type: 'catalog',
+    })
     await new Promise((resolve) => setTimeout(resolve, 100))
 
-    const lateHand = new WebSocket(wsBase + '/sessions/' + session + '/hands/late', [
-      'bearer',
+    const { ws: lateHand } = openHandSocket(
+      wsBase + '/sessions/' + session + '/hands/late',
       minted.token,
-    ])
+    )
     await new Promise<void>((resolve, reject) => {
       lateHand.addEventListener('open', () => resolve(), { once: true })
       lateHand.addEventListener('error', (event) => reject(event), { once: true })
@@ -1292,10 +1307,10 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
 
     const connectHand = async (replyOutput?: string) => {
       const wsBase = running.base.replace(/^http:/, 'ws:')
-      const ws = new WebSocket(wsBase + '/sessions/' + session + '/hands/devbox', [
-        'bearer',
+      const { onFrames, sendFrame, ws } = openHandSocket(
+        wsBase + '/sessions/' + session + '/hands/devbox',
         minted.token,
-      ])
+      )
       let gotRequestResolve: (() => void) | undefined
       const gotRequest = new Promise<void>((resolve) => {
         gotRequestResolve = resolve
@@ -1304,9 +1319,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         ws.addEventListener('open', () => resolve(), { once: true })
         ws.addEventListener('error', (event) => reject(event), { once: true })
       })
-      ws.addEventListener('message', (event) => {
-        if (typeof event.data !== 'string') return
-        const frame = JSON.parse(event.data) as { id?: number; operation?: unknown; type?: string }
+      onFrames((frame) => {
         if (frame.type === 'request' && typeof frame.id === 'number') {
           gotRequestResolve?.()
           if (replyOutput !== undefined) {
@@ -1314,27 +1327,23 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
               typeof frame.operation === 'object' &&
               frame.operation !== null &&
               ('Execute' in frame.operation || 'Wait' in frame.operation)
-            ws.send(
-              JSON.stringify({
-                id: frame.id,
-                result: {
-                  Ok: isExec ? { cell: null, output: replyOutput, success: true } : null,
-                },
-                type: 'reply',
-              }),
-            )
+            sendFrame({
+              id: frame.id,
+              result: {
+                Ok: isExec ? { cell: null, output: replyOutput, success: true } : null,
+              },
+              type: 'reply',
+            })
           }
         }
       })
-      ws.send(
-        JSON.stringify({
-          capabilities: [],
-          definitions: [],
-          name: 'devbox',
-          tools_only: false,
-          type: 'catalog',
-        }),
-      )
+      sendFrame({
+        capabilities: [],
+        definitions: [],
+        name: 'devbox',
+        tools_only: false,
+        type: 'catalog',
+      })
       await new Promise((resolve) => setTimeout(resolve, 100))
       return { gotRequest, ws }
     }
@@ -1397,7 +1406,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     const wsUrl = running.base.replace(/^http:/, 'ws:') + '/sessions/' + session + '/hands/devbox'
 
     const connectHand = async (replyText: string, runtimeId: string) => {
-      const ws = new WebSocket(wsUrl, ['bearer', token])
+      const { onFrames, sendFrame, ws } = openHandSocket(wsUrl, token)
       await new Promise<void>((resolve, reject) => {
         ws.addEventListener('open', () => resolve(), { once: true })
         ws.addEventListener('error', (error) => reject(error), { once: true })
@@ -1406,40 +1415,30 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
       const gotRequest = new Promise<void>((resolve) => {
         seenRequest = resolve
       })
-      ws.addEventListener('message', (event) => {
-        if (typeof event.data !== 'string') return
-        const frame = JSON.parse(event.data) as {
-          id?: number
-          operation?: unknown
-          type?: string
-        }
+      onFrames((frame) => {
         if (frame.type === 'request' && typeof frame.id === 'number') {
           const isExec =
             typeof frame.operation === 'object' &&
             frame.operation !== null &&
             ('Execute' in frame.operation || 'Wait' in frame.operation)
-          ws.send(
-            JSON.stringify({
-              id: frame.id,
-              result: {
-                Ok: isExec ? { cell: null, output: replyText, success: true } : null,
-              },
-              type: 'reply',
-            }),
-          )
+          sendFrame({
+            id: frame.id,
+            result: {
+              Ok: isExec ? { cell: null, output: replyText, success: true } : null,
+            },
+            type: 'reply',
+          })
           if (isExec) seenRequest()
         }
       })
-      ws.send(
-        JSON.stringify({
-          capabilities: [],
-          definitions: [],
-          name: 'devbox',
-          runtime_id: runtimeId,
-          tools_only: false,
-          type: 'catalog',
-        }),
-      )
+      sendFrame({
+        capabilities: [],
+        definitions: [],
+        name: 'devbox',
+        runtime_id: runtimeId,
+        tools_only: false,
+        type: 'catalog',
+      })
       await new Promise((resolve) => setTimeout(resolve, 100))
       return { gotRequest, ws }
     }
@@ -1777,13 +1776,13 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         const connectHand = async (
           runtimeId: string,
           options: {
-            onResume?: (pending: number[], ws: WebSocket) => void
+            onResume?: (pending: number[], sendFrame: (frame: unknown) => void) => void
             replyNew: boolean
           },
         ) => {
-          const ws = new WebSocket(
+          const { onFrames, sendFrame, ws } = openHandSocket(
             worker.base.replace(/^http:/, 'ws:') + '/sessions/' + session + '/hands/slot',
-            ['bearer', handToken],
+            handToken,
           )
           await new Promise<void>((resolve, reject) => {
             ws.addEventListener('open', () => resolve(), { once: true })
@@ -1794,52 +1793,42 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
             seenReq = resolve
           })
           const resumeFrames: number[][] = []
-          ws.addEventListener('message', (event) => {
-            if (typeof event.data !== 'string') return
-            const frame = JSON.parse(event.data) as {
-              id?: number
-              operation?: Record<string, unknown>
-              pending?: number[]
-              type?: string
-            }
+          onFrames((frame) => {
             if (frame.type === 'resume' && Array.isArray(frame.pending)) {
-              resumeFrames.push(frame.pending)
-              options.onResume?.(frame.pending, ws)
+              const pending = frame.pending as number[]
+              resumeFrames.push(pending)
+              options.onResume?.(pending, sendFrame)
               return
             }
             if (frame.type === 'request' && typeof frame.id === 'number') {
-              const op = frame.operation ?? {}
+              const op = (frame.operation ?? {}) as Record<string, unknown>
               const isCancel = 'Cancel' in op || 'CancelTurn' in op
               const isExec = 'Execute' in op || 'Wait' in op
               if (!isCancel) seenReq(frame.id)
               if (options.replyNew || isCancel) {
-                ws.send(
-                  JSON.stringify({
-                    id: frame.id,
-                    result: {
-                      Ok: isCancel
-                        ? null
-                        : isExec
-                          ? { cell: null, output: 'recovered-ok', success: true }
-                          : { is_error: false, text: 'recovered-ok' },
-                    },
-                    type: 'reply',
-                  }),
-                )
+                sendFrame({
+                  id: frame.id,
+                  result: {
+                    Ok: isCancel
+                      ? null
+                      : isExec
+                        ? { cell: null, output: 'recovered-ok', success: true }
+                        : { is_error: false, text: 'recovered-ok' },
+                  },
+                  type: 'reply',
+                })
               }
             }
           })
-          ws.send(
-            JSON.stringify({
-              capabilities: [],
-              definitions: entry.defs,
-              name: 'slot',
-              resumable: true,
-              runtime_id: runtimeId,
-              tools_only: false,
-              type: 'catalog',
-            }),
-          )
+          sendFrame({
+            capabilities: [],
+            definitions: entry.defs,
+            name: 'slot',
+            resumable: true,
+            runtime_id: runtimeId,
+            tools_only: false,
+            type: 'catalog',
+          })
           await new Promise((resolve) => setTimeout(resolve, 100))
           return { gotReq, resumeFrames, ws }
         }
@@ -1887,7 +1876,7 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
         const second = await connectHand(
           entry.preserveReply ? 'rt-before-' + entry.label : 'rt-after-' + entry.label,
           {
-            onResume: (pending, ws) => {
+            onResume: (pending, sendFrame) => {
               if (!entry.preserveReply) return
               if (!replayed && !pending.includes(reqId)) {
                 sawEmptyResumeWhilePending = true
@@ -1899,13 +1888,11 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
                 setTimeout(() => {
                   if (sawEmptyResumeWhilePending || replayed) return
                   replayed = true
-                  ws.send(
-                    JSON.stringify({
-                      id: reqId,
-                      result: { Ok: { cell: null, output: 'retained-reply-ok', success: true } },
-                      type: 'reply',
-                    }),
-                  )
+                  sendFrame({
+                    id: reqId,
+                    result: { Ok: { cell: null, output: 'retained-reply-ok', success: true } },
+                    type: 'reply',
+                  })
                 }, 250)
               }
             },
@@ -2039,45 +2026,35 @@ describe('Cloudflare WorkerRunner App parity, migration, and lease fencing', () 
     }
 
     const connectPiHand = async (session: string, handToken: string, runtimeId: string) => {
-      const ws = new WebSocket(
+      const { onFrames, sendFrame, ws } = openHandSocket(
         `${worker.base.replace(/^http:/, 'ws:')}/sessions/${session}/hands/slot`,
-        ['bearer', handToken],
+        handToken,
       )
       await new Promise<void>((resolve, reject) => {
         ws.addEventListener('open', () => resolve(), { once: true })
         ws.addEventListener('error', (error) => reject(error), { once: true })
       })
-      ws.addEventListener('message', (event) => {
-        if (typeof event.data !== 'string') return
-        const frame = JSON.parse(event.data) as {
-          id?: number
-          operation?: Record<string, unknown>
-          type?: string
-        }
+      onFrames((frame) => {
         if (frame.type === 'request' && typeof frame.id === 'number') {
-          const op = frame.operation ?? {}
+          const op = (frame.operation ?? {}) as Record<string, unknown>
           const isCancel = 'Cancel' in op || 'CancelTurn' in op
-          ws.send(
-            JSON.stringify({
-              id: frame.id,
-              result: { Ok: isCancel ? null : { is_error: false, text: 'hand-ok' } },
-              type: 'reply',
-            }),
-          )
+          sendFrame({
+            id: frame.id,
+            result: { Ok: isCancel ? null : { is_error: false, text: 'hand-ok' } },
+            type: 'reply',
+          })
         }
       })
-      ws.send(
-        JSON.stringify({
-          capabilities: [],
-          definitions: ['read', 'bash', 'edit', 'write'].map(fnDef),
-          name: 'slot',
-          resumable: true,
-          runtime_id: runtimeId,
-          tool_selection: true,
-          tools_only: false,
-          type: 'catalog',
-        }),
-      )
+      sendFrame({
+        capabilities: [],
+        definitions: ['read', 'bash', 'edit', 'write'].map(fnDef),
+        name: 'slot',
+        resumable: true,
+        runtime_id: runtimeId,
+        tool_selection: true,
+        tools_only: false,
+        type: 'catalog',
+      })
       return ws
     }
 

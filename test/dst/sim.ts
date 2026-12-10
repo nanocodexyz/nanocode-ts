@@ -337,7 +337,7 @@ export class SimWebSocket {
 
   readyState = SimWebSocket.OPEN
   peer: SimWebSocket | undefined
-  sent: (string | ArrayBuffer)[] = []
+  sent: (string | ArrayBuffer | ArrayBufferView)[] = []
   closeCode: number | undefined
   closeReason: string | undefined
   sendFailure: Error | undefined
@@ -365,13 +365,19 @@ export class SimWebSocket {
     for (const listener of Array.from(list)) listener(event)
   }
 
-  send(data: string | ArrayBuffer): void {
+  send(data: string | ArrayBuffer | ArrayBufferView): void {
     if (this.sendFailure) throw this.sendFailure
     if (this.readyState !== SimWebSocket.OPEN) throw new Error('WebSocket is not open')
-    this.sent.push(data)
+    const copied =
+      typeof data === 'string'
+        ? data
+        : data instanceof ArrayBuffer
+          ? data.slice(0)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()
+    this.sent.push(copied)
     const peer = this.peer
     if (peer && peer.readyState === SimWebSocket.OPEN) {
-      peer.emit('message', { data })
+      peer.emit('message', { data: copied })
     }
   }
 

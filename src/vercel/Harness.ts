@@ -304,7 +304,15 @@ export type Subscription = {
 
 function openSocket(url: string, signal: AbortSignal): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url)
+    const node =
+      typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions
+        ?.node === 'string'
+    const socket = node
+      ? new (WebSocket as unknown as new (url: string, init: unknown) => WebSocket)(url, {
+          headers: { [Remote.wireHeader]: Remote.wireProtocol },
+        })
+      : new WebSocket(url, Remote.wireProtocols())
+    socket.binaryType = 'arraybuffer'
     const fail = (reason: string) => {
       try {
         socket.close()

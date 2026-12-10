@@ -274,6 +274,16 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
     }
     let session = wrapDoActor(new AgentDO(doState, env))
 
+    const decodeSent = (ws: SimWebSocket): string[] => {
+      const dec = new Remote.WireDecoder(2 * 1024 * 1024)
+      const out: string[] = []
+      for (const item of ws.sent) {
+        if (typeof item === 'string') throw new Error('expected binary zstd-stream frame')
+        out.push(...dec.decode(Remote.toBytes(item)))
+      }
+      return out
+    }
+
     const attachHand = async (handName: string, runtimeId: string) => {
       const descriptor = {
         account_id: 'acct-hand',
@@ -284,23 +294,28 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       const req = new Request('https://session.internal/internal/hands/' + handName, {
         method: 'GET',
         headers: {
+          [Remote.wireHeader]: Remote.wireProtocol,
           upgrade: 'websocket',
           'x-nanocode-descriptor': JSON.stringify(descriptor),
         },
       })
       const res = await session.fetch(req)
       assert.equal(res.status, 101)
+      assert.equal(res.headers.get(Remote.wireHeader), Remote.wireProtocol)
       const clientWs = (res as unknown as { webSocket: SimWebSocket }).webSocket
       const serverWs = clientWs.peer!
+      const handWire = new Remote.WireEncoder()
+      const sendFrame = (frame: string) =>
+        session.webSocketMessage(serverWs as unknown as WebSocket, handWire.encodeOne(frame).buffer)
       const catalogFrame = JSON.stringify({
         type: 'catalog',
         hand: handName,
         runtime_id: runtimeId,
         definitions: [],
       })
-      await session.webSocketMessage(serverWs as unknown as WebSocket, catalogFrame)
+      await sendFrame(catalogFrame)
       await doState.flushWaitUntil()
-      return { clientWs, serverWs }
+      return { clientWs, sendFrame, serverWs }
     }
 
     const { serverWs: s1 } = await attachHand('box-1', 'rt-1')
@@ -331,7 +346,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
     })
     assert.equal(sendRes.kind, 'result')
     assert.ok(
-      s1.sent.includes(reqFrame),
+      decodeSent(s1).includes(reqFrame),
       'handExecute did not forward remote_send frame to attached hand socket',
     )
     ops += 2
@@ -366,18 +381,19 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
     })
     assert.equal(parkedSend.kind, 'result')
 
-    const { serverWs: s2 } = await attachHand('box-1', 'rt-1')
-    assert.ok(s2.sent.includes(queuedFrame), 'queued frame during park was not replayed on rebind')
+    const { sendFrame: sendS2, serverWs: s2 } = await attachHand('box-1', 'rt-1')
+    assert.ok(decodeSent(s2).includes(queuedFrame), 'queued frame during park was not replayed on rebind')
     const pollAfterRebind = await pollPromise
     assert.equal(pollAfterRebind.kind, 'result')
 
     const updateFrame = JSON.stringify({ type: 'update', id: 42, delta: 'part1' })
     const replyFrame = JSON.stringify({ type: 'reply', id: 42, delivered: true, output: 'done' })
-    await session.webSocketMessage(s2 as unknown as WebSocket, updateFrame)
-    await session.webSocketMessage(s2 as unknown as WebSocket, replyFrame)
+    await sendS2(updateFrame)
+    await sendS2(replyFrame)
     ops += 4
 
     session = new AgentDO(doState, env)
+    assert.equal(s2.closeCode, 1012, 'restoreHands should close hibernated zstd-stream socket with 1012')
     const listAfterRestart = await session.handList({ scope: 'owner' })
     assert.equal(
       listAfterRestart.hands.length,
@@ -420,9 +436,9 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       session_id: 's-hand',
     })
     await yieldTicks(2)
-    const { serverWs: s3 } = await attachHand('box-1', 'rt-1')
+    const { sendFrame: sendS3, serverWs: s3 } = await attachHand('box-1', 'rt-1')
     assert.ok(
-      s3.sent.some((frame) => {
+      decodeSent(s3).some((frame) => {
         const parsed = JSON.parse(frame) as { pending?: number[]; type?: string }
         return parsed.type === 'resume' && parsed.pending?.includes(43)
       }),
@@ -434,7 +450,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       delivered: true,
       output: 'recovered-cell-yield',
     })
-    await session.webSocketMessage(s3 as unknown as WebSocket, delayedReplyFrame)
+    await sendS3(delayedReplyFrame)
     const delayedRecovered = await delayedRecoverPromise
     assert.equal(delayedRecovered.kind, 'recovered')
     assert.ok(
@@ -475,7 +491,7 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       type: 'update',
       update: { await_ms: 420_000 },
     })
-    await session.webSocketMessage(s3 as unknown as WebSocket, awaitUpdate)
+    await sendS3(awaitUpdate)
     const extendedRow = doState.storage.sql
       .exec<{ deadline: number }>(
         'SELECT deadline FROM hand_requests WHERE id = ? AND session_id = ?',
@@ -498,13 +514,10 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       ceilingRow && extendedRow.deadline <= ceilingRow.max_deadline,
       'hand_requests.deadline exceeded max_deadline ceiling',
     )
-    await session.webSocketMessage(
-      s3 as unknown as WebSocket,
-      JSON.stringify({ delivered: true, id: 44, output: 'wait-done', type: 'reply' }),
-    )
+    await sendS3(JSON.stringify({ delivered: true, id: 44, output: 'wait-done', type: 'reply' }))
     ops += 7
 
-    const liveWs = doState.getWebSockets('hand')[0]!
+    const liveWs = doState.getWebSockets('hand').at(-1)!
     await session.webSocketClose(liveWs as unknown as WebSocket, Remote.handLeft, 'shutdown')
     await yieldTicks(5)
     const listAfterDetach = await session.handList({ scope: 'owner' })
@@ -518,7 +531,8 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       timeout_ms: 5_000,
       resumes: true,
     })
-    exec.receive(JSON.stringify({ type: 'catalog', tools: [] }))
+    const brokenEnc = new Remote.WireEncoder()
+    exec.receive(brokenEnc.encodeOne(JSON.stringify({ type: 'catalog', tools: [] })))
     exec.park()
     const f1 = JSON.stringify({ type: 'ping', seq: 1 })
     const f2 = JSON.stringify({ type: 'ping', seq: 2 })
@@ -543,9 +557,9 @@ export async function runSeam6(seed: number): Promise<SeamResult> {
       ),
       true,
     )
-    assert.ok(flakyS2.sent.includes(f1), 'first queued frame should have been sent on s2')
+    assert.ok(decodeSent(flakyS2).includes(f1), 'first queued frame should have been sent on s2')
     assert.ok(
-      healthyS3.sent.includes(f2),
+      decodeSent(healthyS3).includes(f2),
       'unflushed queued frame f2 was lost when rebind next.send threw!',
     )
     await exec.dispose()

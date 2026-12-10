@@ -1,6 +1,7 @@
 import * as Contracts from './Contracts.ts'
 import * as Mcp from './Mcp.ts'
 import * as InstructionsCache from './internal/InstructionsCache.ts'
+import * as Remote from './Remote.ts'
 import * as Published from './internal/Published.ts'
 import * as Resume from './internal/Resume.ts'
 import * as Utf8 from './internal/Utf8.ts'
@@ -583,6 +584,14 @@ export async function localEngine(
     output_length(): number
     poll(): void
     resume(pointer: number, length: number): number
+    wire_decoder_decode?(handle: number, pointer: number, length: number): number
+    wire_decoder_free?(handle: number): void
+    wire_decoder_new?(maxFrameBytes: number): number
+    wire_encoder_encode?(handle: number, pointer: number, length: number): number
+    wire_encoder_free?(handle: number): void
+    wire_encoder_new?(): number
+    wire_output_len?(): number
+    wire_output_ptr?(): number
   } & Record<Contracts.EngineCall, (id: number, pointer: number, length: number) => void>
   let exports: Exports | undefined
   let sql: ((statements: Uint8Array) => Uint8Array) | undefined
@@ -610,7 +619,94 @@ export async function localEngine(
   const instance = await instantiateModule(module, { host: imports, resume })
   const wasm = instance.exports as unknown as Exports
   exports = wasm
+  const wire =
+    typeof wasm.wire_encoder_new === 'function' &&
+    typeof wasm.wire_encoder_encode === 'function' &&
+    typeof wasm.wire_encoder_free === 'function' &&
+    typeof wasm.wire_decoder_new === 'function' &&
+    typeof wasm.wire_decoder_decode === 'function' &&
+    typeof wasm.wire_decoder_free === 'function' &&
+    typeof wasm.wire_output_ptr === 'function' &&
+    typeof wasm.wire_output_len === 'function'
+      ? {
+          createEncoder() {
+            const wireEnc = new TextEncoder()
+            const wireDec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
+            let handle = wasm.wire_encoder_new!()
+            const encodeBatch = (frames: readonly string[]): Uint8Array<ArrayBuffer> => {
+              if (handle === 0) throw new Error('wire encoder disposed')
+              const parts = frames.map((frame) => wireEnc.encode(frame))
+              let total = 0
+              for (const part of parts) total += 4 + part.length
+              const packed = new Uint8Array(total)
+              const view = new DataView(packed.buffer)
+              let offset = 0
+              for (const part of parts) {
+                view.setUint32(offset, part.length, true)
+                offset += 4
+                packed.set(part, offset)
+                offset += part.length
+              }
+              const ptr = wasm.allocate(packed.length)
+              new Uint8Array(wasm.memory.buffer, ptr, packed.length).set(packed)
+              const written = wasm.wire_encoder_encode!(handle, ptr, packed.length)
+              const out = new Uint8Array(
+                wasm.memory.buffer,
+                wasm.wire_output_ptr!(),
+                wasm.wire_output_len!(),
+              ).slice()
+              if (written < 0) throw new Error(wireDec.decode(out))
+              return out
+            }
+            return {
+              encodeBatch,
+              encodeOne: (frame: string) => encodeBatch([frame]),
+              dispose() {
+                if (handle === 0) return
+                const current = handle
+                handle = 0
+                if (exports) wasm.wire_encoder_free!(current)
+              },
+            }
+          },
+          createDecoder(maxFrameBytes: number) {
+            const wireDec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
+            let handle = wasm.wire_decoder_new!(maxFrameBytes)
+            return {
+              decode(input: Uint8Array): string[] {
+                if (handle === 0) throw new Error('wire decoder disposed')
+                const ptr = wasm.allocate(input.length)
+                new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input)
+                const written = wasm.wire_decoder_decode!(handle, ptr, input.length)
+                const out = new Uint8Array(
+                  wasm.memory.buffer,
+                  wasm.wire_output_ptr!(),
+                  wasm.wire_output_len!(),
+                ).slice()
+                if (written < 0) throw new Error(wireDec.decode(out))
+                const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
+                const decoded: string[] = []
+                let offset = 0
+                while (offset < out.length) {
+                  const len = view.getUint32(offset, true)
+                  offset += 4
+                  decoded.push(wireDec.decode(out.subarray(offset, offset + len)))
+                  offset += len
+                }
+                return decoded
+              },
+              dispose() {
+                if (handle === 0) return
+                const current = handle
+                handle = 0
+                if (exports) wasm.wire_decoder_free!(current)
+              },
+            }
+          },
+        }
+      : undefined
   return {
+    ...(wire ? { wire } : {}),
     close() {
       exports = undefined
       sql = undefined
@@ -2626,6 +2722,20 @@ async function create(
     },
     set opened(value: boolean) {
       state.opened = value
+    },
+
+    wireCodec(maxFrameBytes = 1_048_576): Remote.WirePair {
+      const factory = state.engine.wire
+      if (factory) {
+        return {
+          decoder: factory.createDecoder(maxFrameBytes),
+          encoder: factory.createEncoder(),
+        }
+      }
+      return {
+        decoder: new Remote.WireDecoder(maxFrameBytes),
+        encoder: new Remote.WireEncoder(),
+      }
     },
 
     async serveHand(options: {

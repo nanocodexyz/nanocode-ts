@@ -1,6 +1,7 @@
 import * as assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type * as AppTypes from '../src/cloudflare/internal/AppEntry.ts'
+import * as Remote from '../src/Remote.ts'
 import * as SessionOptions from '../src/cloudflare/internal/SessionOptions.ts'
 import { installDstHooks } from './dst/hooks.ts'
 import {
@@ -114,6 +115,7 @@ async function attachHand(
   }
   const req = new Request('https://session.internal/internal/hands/' + options.hand, {
     headers: {
+      [Remote.wireHeader]: Remote.wireProtocol,
       upgrade: 'websocket',
       'x-nanocode-descriptor': JSON.stringify(descriptor),
     },
@@ -121,10 +123,13 @@ async function attachHand(
   })
   const res = await session.fetch(req)
   assert.equal(res.status, 101)
+  assert.equal(res.headers.get(Remote.wireHeader), Remote.wireProtocol)
   const clientWs = (res as unknown as { webSocket: SimWebSocket }).webSocket
   const serverWs = clientWs.peer!
-  await session.webSocketMessage(
-    serverWs as unknown as WebSocket,
+  const wire = new Remote.WireEncoder()
+  const sendFrame = (frame: string) =>
+    session.webSocketMessage(serverWs as unknown as WebSocket, wire.encodeOne(frame).buffer)
+  await sendFrame(
     JSON.stringify({
       definitions: [],
       hand: options.hand,
@@ -134,7 +139,7 @@ async function attachHand(
   )
   await doState.flushWaitUntil()
   const list = await session.handList({ scope: 'owner' })
-  return { connection: list.hands[0]!.connection, serverWs }
+  return { connection: list.hands[0]!.connection, sendFrame, serverWs }
 }
 
 describe('cloudflare session deletion, crash-loop bounds, and deadlock prevention', () => {
@@ -466,7 +471,7 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
       remoteTimeoutMs: 120,
     })
     const session = instantiate()
-    const { connection, serverWs } = await attachHand(session, doState, {
+    const { connection, sendFrame } = await attachHand(session, doState, {
       hand: 'box',
       runtimeId: 'rt-png-1',
     })
@@ -510,7 +515,7 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
       result: { Ok: { output: 'A'.repeat(1_100_000) } },
       type: 'reply',
     })
-    await session.webSocketMessage(serverWs as unknown as WebSocket, oversizedReply)
+    await sendFrame(oversizedReply)
 
     const reconnected = await attachHand(session, doState, {
       hand: 'box',

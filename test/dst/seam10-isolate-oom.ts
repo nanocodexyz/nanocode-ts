@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import * as App from '../../src/cloudflare/internal/AppEntry.ts'
+import * as Remote from '../../src/Remote.ts'
 import * as IsolateMemory from '../../src/cloudflare/internal/IsolateMemory.ts'
 import {
   Rng,
@@ -71,6 +72,7 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
 
   const appPrimary = App.create({
     authenticate: async () => 'acct-oom',
+    backgroundSliceMs: 20_000,
     egress: () => ({
       async fetch() {
         return Response.json({ ok: true })
@@ -505,6 +507,7 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
     const wsRes = await appPrimary.fetch(
       new Request('https://test.local/sessions/' + sessionHand + '/hands/devbox', {
         headers: {
+          [Remote.wireHeader]: Remote.wireProtocol,
           'sec-websocket-protocol': 'bearer, ' + minted.token,
           upgrade: 'websocket',
         },
@@ -528,11 +531,14 @@ export async function runSeam10(seed: number): Promise<SeamResult> {
       tools_only: true,
       type: 'ready',
     })
+    const handWire = new Remote.WireEncoder()
     const handDoEntry = doMap.get(JSON.stringify(['acct-oom', sessionHand]))
     assert.ok(handDoEntry, 'expected hand DO')
     await (
-      handDoEntry.instance as { webSocketMessage(ws: unknown, msg: string): Promise<void> }
-    ).webSocketMessage(clientWs.peer, readyFrame)
+      handDoEntry.instance as {
+        webSocketMessage(ws: unknown, msg: string | ArrayBuffer): Promise<void>
+      }
+    ).webSocketMessage(clientWs.peer, handWire.encodeOne(readyFrame).buffer)
     await new Promise((resolve) => setTimeout(resolve, 10))
 
     const handsListRes = await appPrimary.fetch(

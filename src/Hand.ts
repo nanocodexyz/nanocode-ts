@@ -129,19 +129,28 @@ function tokened(
   protocols: string | string[] | undefined,
   Socket: typeof WebSocket,
 ): { protocols?: string | string[]; init?: unknown } {
-  if (!token) return protocols === undefined ? {} : { protocols }
   const node =
     Socket === globalThis.WebSocket &&
     typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions
       ?.node === 'string'
-  if (node)
+  if (node) {
     return {
       init: {
-        headers: { authorization: `Bearer ${token}` },
+        headers: {
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          [Remote.wireHeader]: Remote.wireProtocol,
+        },
         ...(protocols === undefined ? {} : { protocols }),
       },
     }
-  return { protocols: Remote.bearerProtocols(token) }
+  }
+  if (token) return { protocols: Remote.wireProtocols(token) }
+  if (protocols === undefined) return { protocols: Remote.wireProtocols() }
+  const list = Array.isArray(protocols) ? [...protocols] : [protocols]
+  if (!list.some((part) => part.toLowerCase() === Remote.wireProtocol)) {
+    list.push(Remote.wireProtocol)
+  }
+  return { protocols: list }
 }
 
 const reading = new Set([
@@ -515,7 +524,12 @@ export async function prepare(
                   url,
                   target.init,
                 )
+          current.binaryType = 'arraybuffer'
           socket = current
+          const wire = runtime.wireCodec(options.maxFrameBytes ?? 1_048_576)
+          const sendWire = (text: string) => {
+            if (current.readyState === 1) current.send(wire.encoder.encodeOne(text))
+          }
           let connection: number | undefined
           let ready = false
           const buffered: string[] = []
@@ -532,7 +546,7 @@ export async function prepare(
                         connection: opened.connection,
                         send: (text) => {
                           if (!ready) buffered.push(text)
-                          else if (current.readyState === 1) current.send(text)
+                          else sendWire(text)
                         },
                         close: (code, reason) => {
                           try {
@@ -540,9 +554,10 @@ export async function prepare(
                           } catch {}
                         },
                       }
-                      current.send(metered ? metered.catalog(opened.catalog) : opened.catalog)
+                      const first = metered ? metered.catalog(opened.catalog) : opened.catalog
+                      const batch = [first, ...buffered.splice(0)]
                       ready = true
-                      for (const text of buffered.splice(0)) current.send(text)
+                      if (current.readyState === 1) current.send(wire.encoder.encodeBatch(batch))
                     },
                     (error: unknown) => {
                       try {
@@ -559,22 +574,44 @@ export async function prepare(
           let queue: Promise<void> = connecting
           let heard = false
           current.addEventListener('message', (event) => {
-            if (!heard) {
+            if (!(event.data instanceof ArrayBuffer) && !ArrayBuffer.isView(event.data)) {
+              try {
+                current.close(1003, 'hand wire requires zstd-stream binary frames')
+              } catch {}
+              return
+            }
+            let decoded: string[]
+            try {
+              decoded = wire.decoder.decode(Remote.toBytes(event.data))
+            } catch (error) {
+              try {
+                current.close(
+                  1003,
+                  (error instanceof Error ? error.message : String(error)).slice(0, 120),
+                )
+              } catch {}
+              return
+            }
+            if (!heard && decoded.length > 0) {
               heard = true
               delay = reconnectMs
               onStatus?.({ state: 'attached' })
               resolve()
             }
-            const text =
-              typeof event.data === 'string'
-                ? event.data
-                : new TextDecoder().decode(event.data as ArrayBuffer)
-            queue = queue.then(() => admit(text, (answer) => link?.send(answer))).catch(() => {})
+            for (const text of decoded) {
+              queue = queue.then(() => admit(text, (answer) => link?.send(answer))).catch(() => {})
+            }
           })
           let ended = false
           const end = (code: number, reason: string) => {
             if (ended) return
             ended = true
+            try {
+              wire.encoder.dispose?.()
+            } catch {}
+            try {
+              wire.decoder.dispose?.()
+            } catch {}
             if (link?.connection === connection) link = undefined
             const closing =
               connection === undefined

@@ -2152,18 +2152,22 @@ export function compose<E extends Env>(
         return json({ error: 'invalid hand' }, 400)
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket')
         return json({ error: 'hands attach over WebSocket' }, 426)
-      const accepted: Record<string, string> = Remote.bearerAccepted(request)
+      if (Remote.negotiateWireRequest(request) !== Remote.wireProtocol)
+        return json({ error: 'hand requires nanocode-wire: zstd-stream' }, 426)
+      const accepted: Record<string, string> = Remote.wireAccepted(request)
       const offered = request.headers.get(Remote.catalogHeader) ?? undefined
       const held = offered === undefined ? undefined : this.heldCatalogs.get(offered)
       if (held) accepted[Remote.catalogHeader] = offered!
       const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket]
       this.ctx.acceptWebSocket(server, [handTag])
-      server.send(Remote.handAccepted)
       const executor = Remote.accept(
         server,
         this.handLimits(),
         held && { catalog_hash: offered!, definitions: held.definitions },
       )
+      try {
+        executor.sendFrame(Remote.handAccepted)
+      } catch {}
       this.handSockets.set(server, executor)
       this.ctx.waitUntil(this.registerHand(scope, requested, executor, descriptor))
       return new Response(null, { headers: accepted, status: 101, webSocket: client })
@@ -2530,14 +2534,11 @@ export function compose<E extends Env>(
       if (this.deleted) return
       const executor = this.handSockets.get(socket)
       if (!executor) return
-      const text = typeof message === 'string' ? message : decoder.decode(message)
-      if (encoder.encode(text).byteLength > this.handLimits().max_frame_bytes) {
+      const wasFailed = executor.failure !== undefined
+      executor.receive(message, (text) => this.recordHandReply(socket, text))
+      if (!wasFailed && executor.failure !== undefined) {
         this.failPendingHandRequests(socket)
-        executor.receive(text)
-        return
       }
-      this.recordHandReply(socket, text)
-      executor.receive(text)
     }
 
     private handLimits() {
@@ -2870,7 +2871,7 @@ export function compose<E extends Env>(
         runtimeOf(resumed.executor.catalog) === runtimeId
       ) {
         const earlier = resumed.executor.socket
-        if (resumed.executor.rebind(executor.socket, executor.catalog!)) {
+        if (resumed.executor.rebind(executor.socket, executor.catalog!, executor.wire)) {
           this.handSockets.delete(earlier)
           this.handSockets.set(executor.socket, resumed.executor)
           executor.socket.serializeAttachment({ connection: resumed.connection })
@@ -2996,7 +2997,7 @@ export function compose<E extends Env>(
       const pending = this.pendingHandRequestIds(scope, hand, executor)
       if (!pending.length) return
       try {
-        executor.socket.send(JSON.stringify({ pending, type: 'resume' }))
+        executor.sendFrame(JSON.stringify({ pending, type: 'resume' }))
       } catch {}
     }
 
@@ -3068,12 +3069,19 @@ export function compose<E extends Env>(
           } catch {}
           continue
         }
+        // Stateful zstd-stream encoder/decoder windows do not survive DO hibernation.
+        // Close the hibernated socket with 1012 (Service Restart) so the hand reconnects
+        // immediately with a fresh zstd-stream (and 0-byte catalog when held).
+        try {
+          socket.close(1012, 'hand wire stream reset after hibernation')
+        } catch {}
+        if (runtimeOf(row.catalog) === undefined) continue
         live.add(row.connection)
         const executor = Remote.restore(socket, {
           catalog: row.catalog,
           policy: this.handLimits(),
         })
-        this.handSockets.set(socket, executor)
+        executor.park('hand wire stream reset after hibernation')
         if (row.descriptor) {
           try {
             this.handAuthority.set(row.connection, JSON.parse(row.descriptor) as SessionDescriptor)
