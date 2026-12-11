@@ -81,13 +81,15 @@ async function createVenv(ctx: CommandContext, target: string): Promise<number> 
     }
     const now = Date.now()
     const files = [
-      ...bins.map(([name, data]) => ({ data, mtime: now, path: base + '/bin/' + name })),
-      { data: cfg, mtime: now, path: base + '/pyvenv.cfg' },
+      ...bins.map(([name, data]) => ({
+        data,
+        mode: 0o755,
+        mtime: now,
+        path: base + '/bin/' + name,
+      })),
+      { data: cfg, mode: 0o644, mtime: now, path: base + '/pyvenv.cfg' },
     ]
     await ctx.fs.writeMany([...dirs].sort(), files)
-    if (ctx.fs.chmod) {
-      for (const [name] of bins) await ctx.fs.chmod(base + '/bin/' + name, 0o755).catch(() => {})
-    }
     return 0
   }
   await mkdirs(ctx.fs, base + '/bin')
@@ -1410,29 +1412,61 @@ async function gather(
       frontier.push(path)
     }
     while (frontier.length) {
-      const stats = await Promise.all(frontier.map((path) => statOne(path)))
       const dirPaths: string[] = []
-      for (let i = 0; i < frontier.length; i++) {
-        const path = frontier[i]!
-        const stat = stats[i]
-        if (!stat) continue
-        if (stat.kind === 'symlink') {
-          const target = stat.target ?? (await ctx.fs.readlink?.(path).catch(() => null))
+      if (ctx.fs.statMany && (ctx.fs.readlink || !ctx.fs.lstat)) {
+        const linkTargets = ctx.fs.readlink
+          ? await Promise.all(frontier.map((path) => ctx.fs.readlink!(path).catch(() => null)))
+          : undefined
+        const plainPaths: string[] = []
+        for (let i = 0; i < frontier.length; i++) {
+          const path = frontier[i]!
+          const target = linkTargets?.[i]
           if (target) links.set(path, target)
-          continue
+          else plainPaths.push(path)
         }
-        if (stat.kind === 'directory') {
-          if (path !== '/') dirs.add(path)
-          dirPaths.push(path)
-          continue
+        const plainStats = plainPaths.length
+          ? await ctx.fs.statMany(plainPaths).catch(() => plainPaths.map(() => null))
+          : []
+        for (let i = 0; i < plainPaths.length; i++) {
+          const path = plainPaths[i]!
+          const stat = plainStats[i]
+          if (!stat) continue
+          if (stat.kind === 'directory') {
+            if (path !== '/') dirs.add(path)
+            dirPaths.push(path)
+            continue
+          }
+          if (reserved.bytes + stat.size > cap) {
+            left++
+            continue
+          }
+          reserved.bytes += stat.size
+          pending.push({ mode: stat.mode, path })
         }
-        if (stat.kind !== 'file') continue
-        if (reserved.bytes + stat.size > cap) {
-          left++
-          continue
+      } else {
+        const stats = await Promise.all(frontier.map((path) => statOne(path)))
+        for (let i = 0; i < frontier.length; i++) {
+          const path = frontier[i]!
+          const stat = stats[i]
+          if (!stat) continue
+          if (stat.kind === 'symlink') {
+            const target = stat.target ?? (await ctx.fs.readlink?.(path).catch(() => null))
+            if (target) links.set(path, target)
+            continue
+          }
+          if (stat.kind === 'directory') {
+            if (path !== '/') dirs.add(path)
+            dirPaths.push(path)
+            continue
+          }
+          if (stat.kind !== 'file') continue
+          if (reserved.bytes + stat.size > cap) {
+            left++
+            continue
+          }
+          reserved.bytes += stat.size
+          pending.push({ mode: stat.mode, path })
         }
-        reserved.bytes += stat.size
-        pending.push({ mode: stat.mode, path })
       }
       if (!dirPaths.length) break
       const lists = ctx.fs.listMany
@@ -1571,14 +1605,24 @@ async function write(fs: FileSystem, result: Written): Promise<void> {
   }
   for (const dir of result.dirs ?? []) addDirTree(dir)
   for (const [path] of result.files) addDirTree(parentOf(path))
-  if (fs.writeMany && (result.files.length > 1 || allDirs.size > 1)) {
+  const writtenModes = new Set<string>()
+  if (fs.writeMany && (result.files.length > 0 || allDirs.size > 0)) {
+    for (const [path] of result.files) {
+      const isLink = fs.readlink
+        ? (await fs.readlink(path)) !== null
+        : (await fs.lstat?.(path))?.kind === 'symlink'
+      if (isLink) await fs.remove(path)
+    }
     const now = Date.now()
-    const newFiles = result.files.map(([path, data]) => ({
-      data,
-      mode: (result.modes?.[path] ?? 0o644) & 0o777,
-      mtime: now,
-      path,
-    }))
+    const newFiles = result.files.map(([path, data]) => {
+      writtenModes.add(path)
+      return {
+        data,
+        mode: (result.modes?.[path] ?? 0o644) & 0o777,
+        mtime: now,
+        path,
+      }
+    })
     await fs.writeMany([...allDirs].sort(), newFiles)
   } else {
     for (const dir of result.dirs ?? []) {
@@ -1597,6 +1641,7 @@ async function write(fs: FileSystem, result: Written): Promise<void> {
     await fs.symlink?.(target, path)
   }
   for (const [path, mode] of Object.entries(result.modes ?? {})) {
+    if (writtenModes.has(path)) continue
     await fs.chmod?.(path, mode & 0o777)
   }
 }

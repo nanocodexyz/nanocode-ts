@@ -2,19 +2,25 @@ import { FsError, normalize, type FileSystem, type NewFile } from '../FileSystem
 
 export async function mkdirs(fs: FileSystem, path: string): Promise<void> {
   const parts = normalize(path).split('/').filter(Boolean)
+  const prefixes: string[] = []
   let current = ''
   for (const part of parts) {
     current += '/' + part
-    const stat = await fs.stat(current)
+    prefixes.push(current)
+  }
+  const stats = prefixes.length > 1 && fs.statMany ? await fs.statMany(prefixes) : undefined
+  for (let i = 0; i < prefixes.length; i++) {
+    const dir = prefixes[i]!
+    const stat = stats ? stats[i] : await fs.stat(dir)
     if (!stat) {
       try {
-        await fs.mkdir(current)
+        await fs.mkdir(dir)
       } catch (error) {
         if (!(error instanceof FsError) || error.code !== 'EEXIST') throw error
-        const existing = await fs.stat(current)
-        if (existing?.kind !== 'directory') throw new FsError('ENOTDIR', current)
+        const existing = await fs.stat(dir)
+        if (existing?.kind !== 'directory') throw new FsError('ENOTDIR', dir)
       }
-    } else if (stat.kind !== 'directory') throw new FsError('ENOTDIR', current)
+    } else if (stat.kind !== 'directory') throw new FsError('ENOTDIR', dir)
   }
 }
 
@@ -27,7 +33,9 @@ export async function writeEach(
   dirs: string[],
   files: NewFile[],
 ): Promise<string[]> {
-  for (const dir of dirs) if (!(await fs.stat(dir))) await fs.mkdir(dir)
+  const dirStats = dirs.length > 1 && fs.statMany ? await fs.statMany(dirs) : undefined
+  for (let i = 0; i < dirs.length; i++)
+    if (!(dirStats ? dirStats[i] : await fs.stat(dirs[i]!))) await fs.mkdir(dirs[i]!)
   const refused: string[] = []
   for (const file of files) {
     try {
@@ -37,6 +45,7 @@ export async function writeEach(
       refused.push(file.path)
       continue
     }
+    if (file.mode !== undefined && fs.chmod) await fs.chmod(file.path, file.mode)
     if (fs.utimes) await fs.utimes(file.path, file.mtime)
     else file.mtime = (await fs.stat(file.path))?.mtime ?? file.mtime
   }
@@ -70,6 +79,9 @@ export function masked(fs: FileSystem, umask: number): FileSystem {
     ...(fs.excerpt ? { excerpt: fs.excerpt.bind(fs) } : {}),
     ...(fs.matches ? { matches: fs.matches.bind(fs) } : {}),
     ...(fs.scanLimit ? { scanLimit: fs.scanLimit.bind(fs) } : {}),
+    ...(fs.listMany ? { listMany: fs.listMany.bind(fs) } : {}),
+    ...(fs.readMany ? { readMany: fs.readMany.bind(fs) } : {}),
+    ...(fs.statMany ? { statMany: fs.statMany.bind(fs) } : {}),
   }
 }
 

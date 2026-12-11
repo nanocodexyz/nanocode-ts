@@ -121,12 +121,18 @@ async function removeTree(fs: LinkFileSystem, path: string) {
 
 export async function mkdirs(fs: FileSystem, path: string) {
   const parts = normalize(path).split('/').filter(Boolean)
+  const prefixes: string[] = []
   let current = ''
   for (const part of parts) {
     current += '/' + part
-    const stat = await fs.stat(current)
-    if (!stat) await fs.mkdir(current)
-    else if (stat.kind !== 'directory') throw new FsError('ENOTDIR', current)
+    prefixes.push(current)
+  }
+  const stats = prefixes.length > 1 && fs.statMany ? await fs.statMany(prefixes) : undefined
+  for (let i = 0; i < prefixes.length; i++) {
+    const dir = prefixes[i]!
+    const stat = stats ? stats[i] : await fs.stat(dir)
+    if (!stat) await fs.mkdir(dir)
+    else if (stat.kind !== 'directory') throw new FsError('ENOTDIR', dir)
   }
 }
 

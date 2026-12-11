@@ -468,7 +468,10 @@ export function create(options: create.Options = {}): MemoryFileSystem {
         }
         await fs.write(file.path, file.data)
         const node = find(real(file.path))
-        if (node?.kind === 'file') node.mtime = file.mtime
+        if (node?.kind === 'file') {
+          node.mtime = file.mtime
+          if (file.mode !== undefined) node.mode = file.mode & 0o7777
+        }
       }
       return refused
     },
