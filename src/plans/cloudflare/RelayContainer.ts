@@ -25,29 +25,33 @@ export class RelayContainer<E extends Env = Env> extends Container<E> {
     if (!this.env.PLAN_SECRET)
       return Response.json({ error: 'set PLAN_SECRET for the relay container' }, { status: 500 })
     this.#secret ??= secret(this.env.PLAN_SECRET)
-    this.envVars = { RELAY_SECRET: await this.#secret, PORT: '8080' }
+    const derived = await this.#secret
+    this.envVars = { RELAY_SECRET: derived, PORT: '8080' }
+    if (!request.headers.has('x-nanocode-relay-secret')) {
+      const authed = new Request(request)
+      authed.headers.set('x-nanocode-relay-secret', derived)
+      return super.fetch(authed)
+    }
     return super.fetch(request)
   }
 }
 
-/**
- * Returns the relay of `Egress.binding`'s `relay` option: the `RelayContainer` of `namespace` named `options.name`,
- * reached with the secret derived from `options.secret`, the Worker's `PLAN_SECRET`.
- */
 export function relay(
   namespace: DurableObjectNamespace<RelayContainer<any>>,
-  options: relay.Options,
+  options: relay.Options = {},
 ): Egress.Relay {
   let derived: Promise<string> | undefined
   return {
     async fetch(request) {
-      derived ??= secret(options.secret)
       const source = new URL(request.url)
       const forwarded = new Request(
         new URL(source.pathname + source.search, 'http://relay.internal'),
         request,
       )
-      forwarded.headers.set('x-nanocode-relay-secret', await derived)
+      if (options.secret !== undefined) {
+        derived ??= secret(options.secret)
+        forwarded.headers.set('x-nanocode-relay-secret', await derived)
+      }
       try {
         return await getContainer(namespace, options.name).fetch(forwarded)
       } catch (error) {
@@ -61,10 +65,8 @@ export function relay(
 
 export declare namespace relay {
   type Options = {
-    /** The Worker's `PLAN_SECRET`, which the container reads too. */
-    secret: string
-    /** Name of the container instance. Defaults to one instance for the whole deployment. */
     name?: string | undefined
+    secret?: string | undefined
   }
 }
 

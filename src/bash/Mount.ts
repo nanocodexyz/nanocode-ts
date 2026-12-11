@@ -265,6 +265,30 @@ export function create(base: FileSystem, options: create.Options): FileSystem {
       const target = route(path)
       InstructionsCache.invalidate(target.fs, target.path)
     },
+    ...(base.removeTree || table.some((mount) => mount.fs.removeTree)
+      ? {
+          removeTree: async (path: string) => {
+            const normal = normalize(path)
+            if (table.some((mount) => mount.point === normal || inside(mount.point, normal)))
+              throw new FsError('EBUSY', path)
+            const target = route(normal)
+            if (target.fs.removeTree) {
+              await target.fs.removeTree(target.path)
+              InstructionsCache.invalidate(target.fs, target.path)
+              return
+            }
+            const clear = async (current: string) => {
+              const info = await target.fs.stat(current)
+              if (info?.kind === 'directory')
+                for (const name of await target.fs.list(current))
+                  await clear((current === '/' ? '' : current) + '/' + name)
+              if (info) await target.fs.remove(current)
+            }
+            await clear(target.path)
+            InstructionsCache.invalidate(target.fs, target.path)
+          },
+        }
+      : {}),
     rename: async (from, to) => {
       const source = route(from)
       const target = route(to)

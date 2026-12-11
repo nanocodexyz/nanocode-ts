@@ -302,6 +302,10 @@ async function details(
 }
 
 async function removeTree(fs: FileSystem, path: string) {
+  if (fs.removeTree) {
+    await fs.removeTree(path)
+    return
+  }
   const stat = await fs.stat(path)
   if (stat?.kind === 'directory')
     for (const name of await fs.list(path))
@@ -356,35 +360,56 @@ async function clone(ctx: CommandContext, github: GitHub.Options, args: string[]
     known.add(path)
     dirs.push(path)
   }
-  const flush = async () => {
+  let inFlight: Promise<void> | undefined
+  const drainFlush = async () => {
+    if (!inFlight) return
+    const pending = inFlight
+    inFlight = undefined
+    await pending
+  }
+  const startFlush = () => {
     const batch = queued
     const made = dirs
     queued = []
     dirs = []
     queuedBytes = 0
     if (!batch.length && !made.length) return
-    const [refused, ids] = await Promise.all([
-      writeMany(
-        ctx.fs,
-        made,
-        batch.map((entry) => entry.file),
-      ),
-      Promise.all(batch.map((entry) => entry.id ?? blobId(entry.file.data))),
-    ])
-    const failed = new Set(refused)
-    batch.forEach((entry, index) => {
-      if (!failed.has(entry.file.path)) {
-        files[entry.relative] = [entry.file.data.length, entry.file.mtime, ids[index]!]
-        return
-      }
-      omitted.push({
-        path: entry.relative,
-        bytes: entry.file.data.length,
-        reason: 'larger than this filesystem stores',
+    const previous = inFlight
+    inFlight = (async () => {
+      if (previous) await previous
+      const [refused, ids] = await Promise.all([
+        writeMany(
+          ctx.fs,
+          made,
+          batch.map((entry) => entry.file),
+        ),
+        Promise.all(batch.map((entry) => entry.id ?? blobId(entry.file.data))),
+      ])
+      const failed = new Set(refused)
+      batch.forEach((entry, index) => {
+        if (!failed.has(entry.file.path)) {
+          files[entry.relative] = [entry.file.data.length, entry.file.mtime, ids[index]!]
+          return
+        }
+        omitted.push({
+          path: entry.relative,
+          bytes: entry.file.data.length,
+          reason: 'larger than this filesystem stores',
+        })
+        count--
+        written -= entry.file.data.length
       })
-      count--
-      written -= entry.file.data.length
-    })
+    })()
+    inFlight.catch(() => {})
+  }
+  const flush = async () => {
+    if (inFlight) await drainFlush()
+    startFlush()
+    await drainFlush()
+  }
+  const flushAsync = async () => {
+    if (inFlight) await drainFlush()
+    startFlush()
   }
   const reset = () => {
     files = {}
@@ -397,10 +422,12 @@ async function clone(ctx: CommandContext, github: GitHub.Options, args: string[]
     queued = []
     dirs = []
     queuedBytes = 0
+    inFlight = undefined
     known.clear()
     pinned = undefined
   }
   const clear = async () => {
+    await drainFlush().catch(() => {})
     if (created) await removeTree(ctx.fs, target).catch(() => {})
     else
       for (const name of await ctx.fs.list(target).catch(() => [] as string[]))
@@ -502,14 +529,17 @@ async function clone(ctx: CommandContext, github: GitHub.Options, args: string[]
             },
           })
           queuedBytes += item.data.length + 512
-          if (queuedBytes >= BATCH_BYTES) await flush()
+          if (queuedBytes >= BATCH_BYTES) await flushAsync()
           await breathe()
         }
         await flush()
       }
 
+      let archiveActive = false
       const viaArchive = async (signal: AbortSignal) => {
         const download = await fetchArchive({ ...ctx, signal }, github, options.repository, ref)
+        archiveActive = true
+        racing?.abort()
         watch = download.watch
         stream = download.response.body!.pipeThrough(new DecompressionStream('gzip')).getReader()
         await ensure(target)
@@ -584,7 +614,7 @@ async function clone(ctx: CommandContext, github: GitHub.Options, args: string[]
               },
             })
             queuedBytes += entry.data.length + 512
-            if (queuedBytes >= BATCH_BYTES) await flush()
+            if (queuedBytes >= BATCH_BYTES) await flushAsync()
           }
           await breathe()
           if (reader.done) break
@@ -607,7 +637,7 @@ async function clone(ctx: CommandContext, github: GitHub.Options, args: string[]
       }
       const archiving = new AbortController()
       racing.result.then(
-        (raced) => raced && archiving.abort(),
+        (raced) => raced && !archiveActive && archiving.abort(),
         () => {},
       )
       const failure = await viaArchive(AbortSignal.any([ctx.signal, archiving.signal])).then(
@@ -694,31 +724,43 @@ async function clone(ctx: CommandContext, github: GitHub.Options, args: string[]
     files,
     ...(omitted.length ? { omitted: omitted.map((item) => item.path) } : {}),
   }
-  await ensure(target + '/.git')
-  await ctx.fs.write(
-    target + '/.git/HEAD',
-    encode(
-      snapshot.branch
-        ? 'ref: refs/heads/' + snapshot.branch + '\n'
-        : (snapshot.commit ?? ref) + '\n',
-    ),
+  const now = Date.now()
+  await writeMany(
+    ctx.fs,
+    [target + '/.git'],
+    [
+      {
+        data: encode(
+          snapshot.branch
+            ? 'ref: refs/heads/' + snapshot.branch + '\n'
+            : (snapshot.commit ?? ref) + '\n',
+        ),
+        mtime: now,
+        path: target + '/.git/HEAD',
+      },
+      {
+        data: encode(
+          '[remote "origin"]\n\turl = ' +
+            snapshot.url +
+            '\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n' +
+            (snapshot.branch
+              ? '[branch "' +
+                snapshot.branch +
+                '"]\n\tremote = origin\n\tmerge = refs/heads/' +
+                snapshot.branch +
+                '\n'
+              : ''),
+        ),
+        mtime: now,
+        path: target + '/.git/config',
+      },
+      {
+        data: encode(JSON.stringify(snapshot)),
+        mtime: now,
+        path: target + '/' + MARKER,
+      },
+    ],
   )
-  await ctx.fs.write(
-    target + '/.git/config',
-    encode(
-      '[remote "origin"]\n\turl = ' +
-        snapshot.url +
-        '\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n' +
-        (snapshot.branch
-          ? '[branch "' +
-            snapshot.branch +
-            '"]\n\tremote = origin\n\tmerge = refs/heads/' +
-            snapshot.branch +
-            '\n'
-          : ''),
-    ),
-  )
-  await ctx.fs.write(target + '/' + MARKER, encode(JSON.stringify(snapshot)))
   if (omitted.length) {
     const raw =
       'https://raw.githubusercontent.com/' +

@@ -36,6 +36,7 @@ export type FileSystem = {
   scanLimit?(dir: string): Promise<number | null>
   listMany?(paths: readonly string[]): Promise<(string[] | null)[]>
   readMany?(paths: readonly string[]): Promise<(Uint8Array | null)[]>
+  removeTree?(path: string): Promise<void>
   statMany?(paths: readonly string[]): Promise<(FileStat | null)[]>
   sync?: SyncFileSystem
   writeMany?(dirs: string[], files: NewFile[]): Promise<string[]>

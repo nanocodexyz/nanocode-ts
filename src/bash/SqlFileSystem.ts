@@ -28,7 +28,7 @@ const chunksSchema = `CREATE TABLE IF NOT EXISTS ${chunksTable} (scope TEXT NOT 
 
 const sourcesSchema = `CREATE TABLE IF NOT EXISTS ${sourcesTable} (scope TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (scope, path))`
 
-const sized = `CASE WHEN data IS NULL AND kind = 'file' THEN COALESCE((SELECT s.size FROM ${sourcesTable} s WHERE s.scope = f.scope AND s.path = f.path), (SELECT COALESCE(SUM(length(c.data)), 0) FROM ${chunksTable} c WHERE c.scope = f.scope AND c.path = f.path)) ELSE length(data) END`
+const sized = `CASE WHEN f.data IS NULL AND f.kind = 'file' THEN COALESCE((SELECT s.size FROM ${sourcesTable} s WHERE s.scope = f.scope AND s.path = f.path), (SELECT COALESCE(SUM(length(c.data)), 0) FROM ${chunksTable} c WHERE c.scope = f.scope AND c.path = f.path)) ELSE length(f.data) END`
 
 const defaultChunkBytes = 1 << 20
 
@@ -42,6 +42,16 @@ const breathOperations = 64
 
 const listedMs = 1000
 
+const contentCacheMaxBytes = 32 * 1024 * 1024
+
+const contentCacheEntryMaxBytes = 4 * 1024 * 1024
+
+const multiRowMaxDirs = 120
+
+const multiRowMaxFiles = 100
+
+const multiRowMaxInlineBytes = 512 * 1024
+
 type SchemaState =
   | { readonly kind: 'idle' }
   | { readonly kind: 'ready' }
@@ -50,6 +60,16 @@ type SchemaState =
 type LinkState =
   | { readonly kind: 'loading'; readonly promise: Promise<Map<string, string>> }
   | { readonly kind: 'ready'; readonly links: Map<string, string> }
+  | { readonly kind: 'unknown' }
+
+type Tree = {
+  children: Map<string, Set<string>>
+  nodes: Map<string, Meta>
+}
+
+type TreeState =
+  | { readonly kind: 'loading'; readonly promise: Promise<Tree> }
+  | { readonly kind: 'ready'; readonly tree: Tree }
   | { readonly kind: 'unknown' }
 
 const scopeAnchors = new WeakMap<Contracts.SqlHost, Map<string, object>>()
@@ -80,6 +100,7 @@ const reads = new Set([
   'read.many',
   'children',
   'tail',
+  'tree',
 ])
 
 const batchParams = 500
@@ -158,6 +179,7 @@ export type SqlFileSystem = FileSystem &
       | 'lstat'
       | 'readMany'
       | 'readlink'
+      | 'removeTree'
       | 'statMany'
       | 'symlink'
       | 'utimes'
@@ -176,13 +198,149 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     sql.value_limit === undefined
       ? defaultChunkBytes
       : Math.min(defaultChunkBytes, Math.max(4096, Math.floor(sql.value_limit / 2)))
+  const cached = options.cache === true
   let knownEmpty = options.empty === true
   let linkState: LinkState = knownEmpty ? { kind: 'ready', links: new Map() } : { kind: 'unknown' }
+  let treeState: TreeState =
+    cached && knownEmpty
+      ? { kind: 'ready', tree: { children: new Map([['/', new Set()]]), nodes: new Map() } }
+      : { kind: 'unknown' }
+  const contentCache = new Map<string, Uint8Array>()
+  let contentCacheBytes = 0
   const listed = new Map<string, Meta>()
   let listedAt = 0
   let version = 0
   let operations = 0
   let moved = 0
+
+  function contentGet(path: string): Uint8Array | undefined {
+    if (!cached) return undefined
+    const hit = contentCache.get(path)
+    if (!hit) return undefined
+    contentCache.delete(path)
+    contentCache.set(path, hit)
+    return hit
+  }
+
+  function contentDelete(path: string): void {
+    const prev = contentCache.get(path)
+    if (!prev) return
+    contentCache.delete(path)
+    contentCacheBytes -= prev.length
+  }
+
+  function contentDeleteSubtree(prefix: string): void {
+    contentDelete(prefix)
+    const slash = prefix + '/'
+    for (const [key, value] of contentCache) {
+      if (!key.startsWith(slash)) continue
+      contentCache.delete(key)
+      contentCacheBytes -= value.length
+    }
+  }
+
+  function contentPut(path: string, data: Uint8Array): void {
+    if (!cached) return
+    contentDelete(path)
+    if (data.length > contentCacheEntryMaxBytes) return
+    while (contentCacheBytes + data.length > contentCacheMaxBytes && contentCache.size > 0) {
+      const oldest = contentCache.keys().next().value
+      if (oldest === undefined) break
+      contentDelete(oldest)
+    }
+    if (contentCacheBytes + data.length <= contentCacheMaxBytes) {
+      contentCache.set(path, data)
+      contentCacheBytes += data.length
+    }
+  }
+
+  function clearCaches(): void {
+    if (!cached) return
+    treeState = { kind: 'unknown' }
+    contentCache.clear()
+    contentCacheBytes = 0
+  }
+
+  function treePut(tree: Tree, path: string, meta: Meta): void {
+    tree.nodes.set(path, meta)
+    const parent = parentOf(path)
+    let siblings = tree.children.get(parent)
+    if (!siblings) {
+      siblings = new Set()
+      tree.children.set(parent, siblings)
+    }
+    siblings.add(path)
+    if (meta.kind === 'directory' && !tree.children.has(path)) tree.children.set(path, new Set())
+  }
+
+  function treeDelete(tree: Tree, path: string): void {
+    tree.nodes.delete(path)
+    tree.children.get(parentOf(path))?.delete(path)
+    tree.children.delete(path)
+  }
+
+  function treeDeleteSubtree(tree: Tree, prefix: string): void {
+    treeDelete(tree, prefix)
+    const slash = prefix + '/'
+    for (const key of tree.nodes.keys()) {
+      if (key.startsWith(slash)) tree.nodes.delete(key)
+    }
+    for (const key of tree.children.keys()) {
+      if (key.startsWith(slash)) tree.children.delete(key)
+    }
+  }
+
+  async function loadTree(): Promise<Tree> {
+    if (treeState.kind === 'ready') return treeState.tree
+    if (treeState.kind === 'loading') return treeState.promise
+    const promise = run('tree', [
+      [
+        `SELECT f.path, f.parent, f.kind, ${sized}, f.data IS NULL, f.mtime, f.mode, s.source FROM ${filesTable} f LEFT JOIN ${sourcesTable} s ON s.scope = f.scope AND s.path = f.path WHERE f.scope = ?`,
+        scope,
+      ],
+    ]).then(
+      ([rows]) => {
+        const nodes = new Map<string, Meta>()
+        const children = new Map<string, Set<string>>([['/', new Set()]])
+        let hasLinks = false
+        for (const row of rows ?? []) {
+          const path = String(row[0])
+          const parent = String(row[1])
+          const kind = kindOf(row[2] ?? null)
+          if (kind === 'link') hasLinks = true
+          const chunked = kind === 'file' && Number(row[4]) === 1
+          const meta: Meta = {
+            chunked,
+            kind,
+            mode: Number(row[6]),
+            mtime: Number(row[5]),
+            size: Number(row[3] ?? 0),
+            ...(typeof row[7] === 'string' ? { source: row[7] } : {}),
+          }
+          nodes.set(path, meta)
+          let siblings = children.get(parent)
+          if (!siblings) {
+            siblings = new Set()
+            children.set(parent, siblings)
+          }
+          siblings.add(path)
+          if (kind === 'directory' && !children.has(path)) children.set(path, new Set())
+        }
+        if (!hasLinks && linkState.kind === 'unknown')
+          linkState = { kind: 'ready', links: new Map() }
+        const tree: Tree = { children, nodes }
+        treeState = { kind: 'ready', tree }
+        return tree
+      },
+      (error: unknown) => {
+        if (treeState.kind === 'loading' && treeState.promise === promise)
+          treeState = { kind: 'unknown' }
+        throw error
+      },
+    )
+    treeState = { kind: 'loading', promise }
+    return promise
+  }
 
   async function breathe(
     statements: Contracts.Statement[],
@@ -239,24 +397,44 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       version++
       listed.clear()
     }
-    const results = await sql.transaction(
-      'store',
-      `files.${operation}`,
-      statements,
-      read ? 'read' : 'write',
-    )
-    await breathe(statements, results)
-    return results
+    try {
+      const results = await sql.transaction(
+        'store',
+        `files.${operation}`,
+        statements,
+        read ? 'read' : 'write',
+      )
+      await breathe(statements, results)
+      return results
+    } catch (error) {
+      if (!read) clearCaches()
+      throw error
+    }
   }
 
   async function metaOf(path: string, inline = false): Promise<Meta | undefined> {
     if (path === '/')
       return { kind: 'directory', size: 4096, chunked: false, mtime: 0, mode: 0o755 }
     if (knownEmpty) return undefined
+    if (cached && !inline) {
+      const tree = await loadTree()
+      return tree.nodes.get(path)
+    }
+    if (cached && inline) {
+      const tree = await loadTree()
+      const meta = tree.nodes.get(path)
+      if (!meta) return undefined
+      if (meta.kind === 'file' && !meta.chunked && !meta.source) {
+        const hit = contentGet(path)
+        if (hit) return { ...meta, inline: hit }
+      } else {
+        return meta
+      }
+    }
     if (!inline && listed.size) {
       if (Date.now() - listedAt > listedMs) listed.clear()
-      const cached = listed.get(path)
-      if (cached) return cached
+      const cachedMeta = listed.get(path)
+      if (cachedMeta) return cachedMeta
     }
     const [rows] = await run('stat', [
       [
@@ -286,6 +464,30 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     inlinePath?: string,
   ): Promise<Map<string, Meta>> {
     const out = new Map<string, Meta>()
+    if (cached) {
+      const tree = await loadTree()
+      let needInline: string | undefined
+      for (const path of paths) {
+        if (path === '/') {
+          out.set('/', { kind: 'directory', size: 4096, chunked: false, mtime: 0, mode: 0o755 })
+          continue
+        }
+        const meta = tree.nodes.get(path)
+        if (!meta) continue
+        if (path === inlinePath && meta.kind === 'file' && !meta.chunked && !meta.source) {
+          const hit = contentGet(path)
+          if (hit) out.set(path, { ...meta, inline: hit })
+          else needInline = path
+        } else {
+          out.set(path, meta)
+        }
+      }
+      if (needInline !== undefined) {
+        const fetchedMeta = await metaOf(needInline, true)
+        if (fetchedMeta) out.set(needInline, fetchedMeta)
+      }
+      return out
+    }
     if (listed.size && Date.now() - listedAt > listedMs) listed.clear()
     const missing: string[] = []
     const seen = new Set<string>()
@@ -296,9 +498,9 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       }
       if (knownEmpty) continue
       if (path !== inlinePath) {
-        const cached = listed.get(path)
-        if (cached) {
-          out.set(path, cached)
+        const cachedMeta = listed.get(path)
+        if (cachedMeta) {
+          out.set(path, cachedMeta)
           continue
         }
       }
@@ -345,6 +547,20 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         mode: 0o755,
       }
     if (knownEmpty) return undefined
+    if (cached) {
+      const tree = await loadTree()
+      const meta = tree.nodes.get(path)
+      if (!meta) return undefined
+      if (meta.kind === 'directory') return { ...meta, data: new Uint8Array() }
+      if (meta.kind === 'file') {
+        const hit = contentGet(path)
+        if (hit) return { ...meta, data: hit }
+        if (meta.source) {
+          const data = await fetched(path, meta.source, meta.size)
+          return { ...meta, chunked: false, data, size: data.length }
+        }
+      }
+    }
     const knownChunked =
       listed.size > 0 && Date.now() - listedAt <= listedMs && listed.get(path)?.chunked === true
     const statements: Contracts.Statement[] = [
@@ -390,16 +606,19 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       const chunked = Boolean(chunks?.length)
       const parts = chunked ? chunks!.map((chunk) => bytes(chunk[0] ?? null)) : [new Uint8Array()]
       const size = parts.reduce((total, part) => total + part.length, 0)
+      const data = joined(parts, size)
+      contentPut(path, data)
       return {
         kind,
         size,
         chunked,
-        data: joined(parts, size),
+        data,
         mtime: Number(row[2]),
         mode: Number(row[3]),
       }
     }
     const data = bytes(row[1] ?? null)
+    if (kind === 'file') contentPut(path, data)
     return {
       kind,
       size: data.length,
@@ -413,6 +632,11 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
   async function loadLinks(): Promise<Map<string, string>> {
     if (linkState.kind === 'ready') return linkState.links
     if (linkState.kind === 'loading') return linkState.promise
+    if (cached && treeState.kind === 'unknown') {
+      await loadTree()
+      const updated = linkState as LinkState
+      if (updated.kind === 'ready') return updated.links
+    }
     const promise = run('links', [
       [`SELECT path, data FROM ${filesTable} WHERE scope = ? AND kind = 'link'`, scope],
     ]).then(
@@ -535,6 +759,15 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         insert(target, 'file', null, mode, mtime),
         [`UPDATE ${chunksTable} SET path = ? WHERE scope = ? AND path = ?`, target, scope, staging],
       ])
+      if (treeState.kind === 'ready')
+        treePut(treeState.tree, target, {
+          chunked: true,
+          kind: 'file',
+          mode,
+          mtime,
+          size: data.length,
+        })
+      contentDelete(target)
     } catch (error) {
       await run('write.unstage', drop(staging)).catch(() => {})
       throw error
@@ -564,7 +797,21 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         return targets.map((target) =>
           target === '/' ? { kind: 'directory', mode: 0o755, mtime: 0, size: 4096 } : null,
         )
-      const generation = version
+      if (cached) {
+        const tree = await loadTree()
+        return targets.map((target) => {
+          if (target === null) return null
+          if (target === '/') return { kind: 'directory', mode: 0o755, mtime: 0, size: 4096 }
+          const row = tree.nodes.get(target)
+          if (!row || row.kind === 'link') return null
+          return {
+            kind: row.kind,
+            mode: row.mode,
+            mtime: row.mtime,
+            size: row.kind === 'file' ? row.size : 4096,
+          }
+        })
+      }
       if (listed.size && Date.now() - listedAt > listedMs) listed.clear()
       const missing: string[] = []
       const seen = new Set<string>()
@@ -576,26 +823,20 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       const fetchedMeta = new Map<string, Meta>()
       if (missing.length) {
         const statements: Contracts.Statement[] = chunksOf(missing, batchParams).map((chunk) => [
-          `SELECT path, kind, ${sized}, data IS NULL, mtime, mode FROM ${filesTable} f WHERE scope = ? AND path IN (${placeholders(chunk.length)})`,
+          `SELECT f.path, f.kind, ${sized}, f.data IS NULL, f.mtime, f.mode FROM ${filesTable} f WHERE f.scope = ? AND f.path IN (${placeholders(chunk.length)})`,
           scope,
           ...chunk,
         ])
-        const results = await run('stat.many', statements)
-        if (Date.now() - listedAt > listedMs) listed.clear()
-        if (!listed.size) listedAt = Date.now()
-        for (const rows of results)
+        for (const rows of await run('stat.many', statements))
           for (const row of rows ?? []) {
-            const path = String(row[0])
             const kind = kindOf(row[1] ?? null)
-            const meta: Meta = {
+            fetchedMeta.set(String(row[0]), {
               chunked: kind === 'file' && Number(row[3]) === 1,
               kind,
               mode: Number(row[5]),
               mtime: Number(row[4]),
               size: Number(row[2] ?? 0),
-            }
-            fetchedMeta.set(path, meta)
-            if (generation === version) listed.set(path, meta)
+            })
           }
       }
       return targets.map((target) => {
@@ -623,67 +864,104 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       if (!paths.length) return []
       const targets = await Promise.all(paths.map((path) => resolved(path)))
       if (knownEmpty) return targets.map(() => null)
-      const unique = [...new Set(targets.filter((t): t is string => t !== null && t !== '/'))]
-      if (!unique.length) return targets.map(() => null)
-      const groups = chunksOf(unique, batchParams)
-      const statements: Contracts.Statement[] = groups.map((group) => [
-        `SELECT f.path, f.kind, f.data, s.source, s.size FROM ${filesTable} f LEFT JOIN ${sourcesTable} s ON s.scope = f.scope AND s.path = f.path WHERE f.scope = ? AND f.path IN (${placeholders(group.length)})`,
-        scope,
-        ...group,
-      ])
-      const results = await run('read.many', statements)
       const dataByPath = new Map<string, Uint8Array>()
-      const chunkedPaths: string[] = []
+      const unique: string[] = []
+      const seen = new Set<string>()
       const remotes: Promise<void>[] = []
-      for (const rows of results) {
-        for (const row of rows ?? []) {
-          const path = String(row[0])
-          const kind = kindOf(row[1] ?? null)
-          if (kind !== 'file') continue
-          if (typeof row[3] === 'string') {
+      if (cached) {
+        const tree = await loadTree()
+        for (const target of targets) {
+          if (target === null || target === '/' || seen.has(target)) continue
+          seen.add(target)
+          const meta = tree.nodes.get(target)
+          if (!meta || meta.kind !== 'file') continue
+          const hit = contentGet(target)
+          if (hit) {
+            dataByPath.set(target, hit)
+            continue
+          }
+          if (meta.source) {
             remotes.push(
-              fetched(path, row[3], Number(row[4] ?? 0)).then((data) => {
-                dataByPath.set(path, data)
+              fetched(target, meta.source, meta.size).then((data) => {
+                dataByPath.set(target, data)
               }),
             )
             continue
           }
-          if (row[2] === null) {
-            chunkedPaths.push(path)
-            continue
-          }
-          dataByPath.set(path, bytes(row[2]))
+          unique.push(target)
+        }
+      } else {
+        for (const target of targets) {
+          if (target === null || target === '/' || seen.has(target)) continue
+          seen.add(target)
+          unique.push(target)
         }
       }
-      if (chunkedPaths.length) {
-        const chunkGroups = chunksOf(chunkedPaths, batchParams)
-        const chunkResults = await run(
-          'read.many',
-          chunkGroups.map((group) => [
-            `SELECT path, data FROM ${chunksTable} WHERE scope = ? AND path IN (${placeholders(group.length)}) ORDER BY path, seq`,
-            scope,
-            ...group,
-          ]),
-        )
-        const chunksMap = new Map<string, Uint8Array[]>()
-        for (const rows of chunkResults) {
+      if (unique.length) {
+        const groups = chunksOf(unique, batchParams)
+        const statements: Contracts.Statement[] = groups.map((group) => [
+          `SELECT f.path, f.kind, f.data, s.source, s.size FROM ${filesTable} f LEFT JOIN ${sourcesTable} s ON s.scope = f.scope AND s.path = f.path WHERE f.scope = ? AND f.path IN (${placeholders(group.length)})`,
+          scope,
+          ...group,
+        ])
+        const results = await run('read.many', statements)
+        const chunkedPaths: string[] = []
+        for (const rows of results) {
           for (const row of rows ?? []) {
-            const key = String(row[0])
-            let parts = chunksMap.get(key)
-            if (!parts) {
-              parts = []
-              chunksMap.set(key, parts)
+            const path = String(row[0])
+            const kind = kindOf(row[1] ?? null)
+            if (kind !== 'file') continue
+            if (typeof row[3] === 'string') {
+              remotes.push(
+                fetched(path, row[3], Number(row[4] ?? 0)).then((data) => {
+                  dataByPath.set(path, data)
+                }),
+              )
+              continue
             }
-            parts.push(bytes(row[1] ?? null))
+            if (row[2] === null) {
+              chunkedPaths.push(path)
+              continue
+            }
+            const data = bytes(row[2])
+            dataByPath.set(path, data)
+            contentPut(path, data)
           }
         }
-        for (const path of chunkedPaths) {
-          const chunkParts = chunksMap.get(path)
-          if (chunkParts?.length) {
-            const size = chunkParts.reduce((total, part) => total + part.length, 0)
-            dataByPath.set(path, joined(chunkParts, size))
-          } else {
-            dataByPath.set(path, new Uint8Array())
+        if (chunkedPaths.length) {
+          const chunkGroups = chunksOf(chunkedPaths, batchParams)
+          const chunkResults = await run(
+            'read.many',
+            chunkGroups.map((group) => [
+              `SELECT path, data FROM ${chunksTable} WHERE scope = ? AND path IN (${placeholders(group.length)}) ORDER BY path, seq`,
+              scope,
+              ...group,
+            ]),
+          )
+          const chunksMap = new Map<string, Uint8Array[]>()
+          for (const rows of chunkResults) {
+            for (const row of rows ?? []) {
+              const key = String(row[0])
+              let parts = chunksMap.get(key)
+              if (!parts) {
+                parts = []
+                chunksMap.set(key, parts)
+              }
+              parts.push(bytes(row[1] ?? null))
+            }
+          }
+          for (const path of chunkedPaths) {
+            const chunkParts = chunksMap.get(path)
+            if (chunkParts?.length) {
+              const size = chunkParts.reduce((total, part) => total + part.length, 0)
+              const data = joined(chunkParts, size)
+              dataByPath.set(path, data)
+              contentPut(path, data)
+            } else {
+              const empty = new Uint8Array()
+              dataByPath.set(path, empty)
+              contentPut(path, empty)
+            }
           }
         }
       }
@@ -703,21 +981,42 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       if (existing?.kind === 'directory') throw new FsError('EISDIR', path)
       if (existing?.kind === 'link') throw new FsError('ENOENT', path)
       const mode = existing?.mode ?? 0o644
+      const mtime = Date.now()
       const needsDrop = Boolean(existing && (existing.chunked || existing.source))
       if (!append || !existing) {
         if (data.length > maxFileBytes) throw new FsError('EFBIG', path)
-        if (data.length <= chunkBytes)
+        if (data.length <= chunkBytes) {
           await run('write', [
             ...(needsDrop ? drop(target) : []),
-            insert(target, 'file', data, mode),
+            insert(target, 'file', data, mode, mtime),
           ])
-        else if (data.length <= stagedBytes)
+          if (treeState.kind === 'ready')
+            treePut(treeState.tree, target, {
+              chunked: false,
+              kind: 'file',
+              mode,
+              mtime,
+              size: data.length,
+            })
+          contentPut(target, data)
+        } else if (data.length <= stagedBytes) {
           await run('write', [
             ...(needsDrop ? drop(target) : []),
-            insert(target, 'file', null, mode),
+            insert(target, 'file', null, mode, mtime),
             ...chunkStatements(target, data, 0),
           ])
-        else await staged(target, data, mode)
+          if (treeState.kind === 'ready')
+            treePut(treeState.tree, target, {
+              chunked: true,
+              kind: 'file',
+              mode,
+              mtime,
+              size: data.length,
+            })
+          contentPut(target, data)
+        } else {
+          await staged(target, data, mode, mtime)
+        }
         if (InstructionsCache.isInstructionFile(target))
           InstructionsCache.invalidate(anchor, target)
         return
@@ -731,14 +1030,34 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       if (!existing.chunked) {
         const current = existing.inline ?? new Uint8Array()
         const content = joined([current, data], current.length + data.length)
-        if (content.length <= chunkBytes)
-          await run('write', [insert(target, 'file', content, mode)])
-        else if (content.length <= stagedBytes)
+        if (content.length <= chunkBytes) {
+          await run('write', [insert(target, 'file', content, mode, mtime)])
+          if (treeState.kind === 'ready')
+            treePut(treeState.tree, target, {
+              chunked: false,
+              kind: 'file',
+              mode,
+              mtime,
+              size: content.length,
+            })
+          contentPut(target, content)
+        } else if (content.length <= stagedBytes) {
           await run('append', [
-            insert(target, 'file', null, mode),
+            insert(target, 'file', null, mode, mtime),
             ...chunkStatements(target, content, 0),
           ])
-        else await staged(target, content, mode)
+          if (treeState.kind === 'ready')
+            treePut(treeState.tree, target, {
+              chunked: true,
+              kind: 'file',
+              mode,
+              mtime,
+              size: content.length,
+            })
+          contentPut(target, content)
+        } else {
+          await staged(target, content, mode, mtime)
+        }
         if (InstructionsCache.isInstructionFile(target))
           InstructionsCache.invalidate(anchor, target)
         return
@@ -754,65 +1073,181 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       const tail = last?.[0] ? bytes(last[0][1] ?? null) : new Uint8Array()
       const fill = tail.length < chunkBytes
       await run('append', [
-        [
-          `UPDATE ${filesTable} SET mtime = ? WHERE scope = ? AND path = ?`,
-          Date.now(),
-          scope,
-          target,
-        ],
+        [`UPDATE ${filesTable} SET mtime = ? WHERE scope = ? AND path = ?`, mtime, scope, target],
         ...chunkStatements(
           target,
           fill ? joined([tail, data], tail.length + data.length) : data,
           fill ? seq : seq + 1,
         ),
       ])
+      if (treeState.kind === 'ready')
+        treePut(treeState.tree, target, {
+          chunked: true,
+          kind: 'file',
+          mode,
+          mtime,
+          size: existing.size + data.length,
+        })
+      contentDelete(target)
       if (InstructionsCache.isInstructionFile(target)) InstructionsCache.invalidate(anchor, target)
     },
 
     async writeMany(dirs: string[], files: NewFile[]): Promise<string[]> {
       if ((await loadLinks()).size) return writeEach(fs, dirs, files)
+      const knownTree = treeState.kind === 'ready' ? treeState.tree : undefined
       const refused: string[] = []
+      const now = Date.now()
       let wasEmpty = knownEmpty
-      let batch: Contracts.Statement[] = dirs
-        .filter((dir) => dir !== '/')
-        .map((dir) => [
-          `INSERT OR IGNORE INTO ${filesTable} (scope, path, parent, kind, data, mtime, mode) VALUES (?, ?, ?, 'directory', NULL, ?, ?)`,
-          scope,
-          dir,
-          parentOf(dir),
-          Date.now(),
-          0o755,
-        ])
+      let batch: Contracts.Statement[] = []
       let batchPaths: string[] = []
       const seenInBatch = new Set<string>()
+      let pendingDirs: string[] = []
+      let pendingFiles: { meta: Meta; path: string; data?: Uint8Array }[] = []
+      const filteredDirs = dirs.filter((dir) => dir !== '/' && !knownTree?.nodes.has(dir))
+      for (const chunk of chunksOf(filteredDirs, multiRowMaxDirs)) {
+        const tuple = "(?, ?, ?, 'directory', NULL, ?, ?)"
+        const sqlText = `INSERT OR IGNORE INTO ${filesTable} (scope, path, parent, kind, data, mtime, mode) VALUES ${chunk.map(() => tuple).join(', ')}`
+        const params: Contracts.SqlValue[] = []
+        for (const dir of chunk) params.push(scope, dir, parentOf(dir), now, 0o755)
+        batch.push([sqlText, ...params])
+      }
+      pendingDirs.push(...filteredDirs)
       let batchBytes = 0
-      const flush = async () => {
-        if (!batch.length) return
-        const drops: Contracts.Statement[] = []
-        if (!wasEmpty && batchPaths.length) {
-          for (const group of chunksOf(batchPaths, batchParams)) {
-            const marks = placeholders(group.length)
-            drops.push(
-              [
-                `DELETE FROM ${chunksTable} WHERE scope = ? AND path IN (${marks})`,
-                scope,
-                ...group,
-              ],
-              [
-                `DELETE FROM ${sourcesTable} WHERE scope = ? AND path IN (${marks})`,
-                scope,
-                ...group,
-              ],
-            )
-          }
+      let sourcedQueue: { file: NewFile; mode: number; source: string }[] = []
+      let inlineQueue: { file: NewFile; mode: number }[] = []
+      let inlineBytes = 0
+
+      const trackPath = (path: string) => {
+        if (seenInBatch.has(path)) {
+          batch.push(...drop(path))
+          return
         }
-        await run('write.many', drops.length ? [...drops, ...batch] : batch)
-        wasEmpty = false
+        seenInBatch.add(path)
+        if (!wasEmpty && (!knownTree || knownTree.nodes.has(path))) batchPaths.push(path)
+      }
+
+      const flushSourcedQueue = () => {
+        if (!sourcedQueue.length) return
+        for (const chunk of chunksOf(sourcedQueue, multiRowMaxFiles)) {
+          const filesTuple = "(?, ?, ?, 'file', NULL, ?, ?)"
+          const filesSql = `INSERT OR REPLACE INTO ${filesTable} (scope, path, parent, kind, data, mtime, mode) VALUES ${chunk.map(() => filesTuple).join(', ')}`
+          const filesParams: Contracts.SqlValue[] = []
+          const sourcesTuple = '(?, ?, ?, ?)'
+          const sourcesSql = `INSERT OR REPLACE INTO ${sourcesTable} (scope, path, source, size) VALUES ${chunk.map(() => sourcesTuple).join(', ')}`
+          const sourcesParams: Contracts.SqlValue[] = []
+          for (const item of chunk) {
+            trackPath(item.file.path)
+            filesParams.push(
+              scope,
+              item.file.path,
+              parentOf(item.file.path),
+              item.file.mtime,
+              item.mode,
+            )
+            sourcesParams.push(scope, item.file.path, item.source, item.file.data.length)
+            pendingFiles.push({
+              meta: {
+                chunked: true,
+                kind: 'file',
+                mode: item.mode,
+                mtime: item.file.mtime,
+                size: item.file.data.length,
+                source: item.source,
+              },
+              path: item.file.path,
+            })
+          }
+          batch.push([filesSql, ...filesParams], [sourcesSql, ...sourcesParams])
+        }
+        sourcedQueue = []
+      }
+
+      const flushInlineQueue = () => {
+        if (!inlineQueue.length) return
+        const tuple = "(?, ?, ?, 'file', ?, ?, ?)"
+        const sqlText = `INSERT OR REPLACE INTO ${filesTable} (scope, path, parent, kind, data, mtime, mode) VALUES ${inlineQueue.map(() => tuple).join(', ')}`
+        const params: Contracts.SqlValue[] = []
+        for (const item of inlineQueue) {
+          trackPath(item.file.path)
+          params.push(
+            scope,
+            item.file.path,
+            parentOf(item.file.path),
+            blob(item.file.data),
+            item.file.mtime,
+            item.mode,
+          )
+          pendingFiles.push({
+            data: item.file.data,
+            meta: {
+              chunked: false,
+              kind: 'file',
+              mode: item.mode,
+              mtime: item.file.mtime,
+              size: item.file.data.length,
+            },
+            path: item.file.path,
+          })
+        }
+        batch.push([sqlText, ...params])
+        inlineQueue = []
+        inlineBytes = 0
+      }
+
+      const commitCache = () => {
+        if (treeState.kind === 'ready') {
+          for (const dir of pendingDirs) {
+            if (!treeState.tree.nodes.has(dir))
+              treePut(treeState.tree, dir, {
+                chunked: false,
+                kind: 'directory',
+                mode: 0o755,
+                mtime: now,
+                size: 4096,
+              })
+          }
+          for (const item of pendingFiles) treePut(treeState.tree, item.path, item.meta)
+        }
+        for (const item of pendingFiles) {
+          if (item.data) contentPut(item.path, item.data)
+          else contentDelete(item.path)
+        }
+        pendingDirs = []
+        pendingFiles = []
+      }
+
+      const flush = async () => {
+        flushSourcedQueue()
+        flushInlineQueue()
+        if (batch.length) {
+          const drops: Contracts.Statement[] = []
+          if (!wasEmpty && batchPaths.length) {
+            for (const group of chunksOf(batchPaths, batchParams)) {
+              const marks = placeholders(group.length)
+              drops.push(
+                [
+                  `DELETE FROM ${chunksTable} WHERE scope = ? AND path IN (${marks})`,
+                  scope,
+                  ...group,
+                ],
+                [
+                  `DELETE FROM ${sourcesTable} WHERE scope = ? AND path IN (${marks})`,
+                  scope,
+                  ...group,
+                ],
+              )
+            }
+          }
+          await run('write.many', drops.length ? [...drops, ...batch] : batch)
+          wasEmpty = false
+        }
+        commitCache()
         batch = []
         batchPaths = []
         seenInBatch.clear()
         batchBytes = 0
       }
+
       for (const file of files) {
         if (file.data.length > maxFileBytes) {
           refused.push(file.path)
@@ -821,18 +1256,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         const mode = file.mode !== undefined ? file.mode & 0o7777 : 0o644
         if (options.sources && file.source) {
           options.sources.prime(file.source, file.data)
-          if (seenInBatch.has(file.path)) batch.push(...drop(file.path))
-          else {
-            seenInBatch.add(file.path)
-            if (!wasEmpty) batchPaths.push(file.path)
-          }
-          batch.push(insert(file.path, 'file', null, mode, file.mtime), [
-            `INSERT INTO ${sourcesTable} (scope, path, source, size) VALUES (?, ?, ?, ?)`,
-            scope,
-            file.path,
-            file.source,
-            file.data.length,
-          ])
+          sourcedQueue.push({ file, mode, source: file.source })
           continue
         }
         if (file.data.length > stagedBytes) {
@@ -842,18 +1266,33 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
           continue
         }
         if (batchBytes + file.data.length > stagedBytes) await flush()
-        if (seenInBatch.has(file.path)) batch.push(...drop(file.path))
-        else {
-          seenInBatch.add(file.path)
-          if (!wasEmpty) batchPaths.push(file.path)
-        }
-        if (file.data.length <= chunkBytes)
-          batch.push(insert(file.path, 'file', file.data, mode, file.mtime))
-        else
+        if (file.data.length <= chunkBytes) {
+          if (
+            inlineQueue.length >= multiRowMaxFiles ||
+            inlineBytes + file.data.length > multiRowMaxInlineBytes
+          )
+            flushInlineQueue()
+          inlineQueue.push({ file, mode })
+          inlineBytes += file.data.length
+        } else {
+          flushInlineQueue()
+          trackPath(file.path)
           batch.push(
             insert(file.path, 'file', null, mode, file.mtime),
             ...chunkStatements(file.path, file.data, 0),
           )
+          pendingFiles.push({
+            data: file.data,
+            meta: {
+              chunked: true,
+              kind: 'file',
+              mode,
+              mtime: file.mtime,
+              size: file.data.length,
+            },
+            path: file.path,
+          })
+        }
         batchBytes += file.data.length
       }
       await flush()
@@ -869,9 +1308,25 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         if (target !== '/') throw new FsError('ENOENT', path)
         return []
       }
+      if (cached) {
+        const tree = await loadTree()
+        if (target !== '/') {
+          const meta = tree.nodes.get(target)
+          if (!meta) throw new FsError('ENOENT', path)
+          if (meta.kind !== 'directory') throw new FsError('ENOTDIR', path)
+        }
+        const entries = tree.children.get(target)
+        if (!entries) return []
+        const names: string[] = []
+        for (const child of entries) {
+          const name = baseOf(child)
+          if (name) names.push(name)
+        }
+        return names.sort()
+      }
       const generation = version
       const listQuery: Contracts.Statement = [
-        `SELECT path, kind, ${sized}, data IS NULL, mtime, mode FROM ${filesTable} f WHERE scope = ? AND parent = ?`,
+        `SELECT f.path, f.kind, ${sized}, f.data IS NULL, f.mtime, f.mode FROM ${filesTable} f WHERE f.scope = ? AND f.parent = ?`,
         scope,
         target,
       ]
@@ -880,9 +1335,9 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         const [children] = await run('list', [listQuery])
         rows = children
       } else {
-        const cached = Date.now() - listedAt <= listedMs ? listed.get(target) : undefined
-        if (cached) {
-          if (cached.kind !== 'directory') throw new FsError('ENOTDIR', path)
+        const cachedMeta = Date.now() - listedAt <= listedMs ? listed.get(target) : undefined
+        if (cachedMeta) {
+          if (cachedMeta.kind !== 'directory') throw new FsError('ENOTDIR', path)
           const [children] = await run('list', [listQuery])
           rows = children
         } else {
@@ -933,6 +1388,21 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       if (!paths.length) return []
       const targets = await Promise.all(paths.map((path) => resolved(path)))
       if (knownEmpty) return targets.map((target) => (target === '/' ? [] : null))
+      if (cached) {
+        const tree = await loadTree()
+        return targets.map((target) => {
+          if (target === null) return null
+          if (target !== '/' && tree.nodes.get(target)?.kind !== 'directory') return null
+          const entries = tree.children.get(target)
+          if (!entries) return []
+          const names: string[] = []
+          for (const child of entries) {
+            const name = baseOf(child)
+            if (name) names.push(name)
+          }
+          return names.sort()
+        })
+      }
       const generation = version
       if (listed.size && Date.now() - listedAt > listedMs) listed.clear()
       const unique = [...new Set(targets.filter((t): t is string => t !== null))]
@@ -944,9 +1414,9 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
           needChildren.push(target)
           continue
         }
-        const cached = listed.get(target)
-        if (cached) {
-          if (cached.kind === 'directory') {
+        const cachedMeta = listed.get(target)
+        if (cachedMeta) {
+          if (cachedMeta.kind === 'directory') {
             validDirs.add(target)
             needChildren.push(target)
           }
@@ -967,7 +1437,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         ),
         ...childChunks.map(
           (chunk): Contracts.Statement => [
-            `SELECT parent, path, kind, ${sized}, data IS NULL, mtime, mode FROM ${filesTable} f WHERE scope = ? AND parent IN (${placeholders(chunk.length)})`,
+            `SELECT f.parent, f.path, f.kind, ${sized}, f.data IS NULL, f.mtime, f.mode FROM ${filesTable} f WHERE f.scope = ? AND f.parent IN (${placeholders(chunk.length)})`,
             scope,
             ...chunk,
           ],
@@ -1032,7 +1502,16 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       if (!parentRow) throw new FsError('ENOENT', parent)
       if (parentRow.kind !== 'directory') throw new FsError('ENOTDIR', parent)
       if (metas.has(target)) throw new FsError('EEXIST', path)
-      await run('mkdir', [insert(target, 'directory', null, 0o755)])
+      const mtime = Date.now()
+      await run('mkdir', [insert(target, 'directory', null, 0o755, mtime)])
+      if (treeState.kind === 'ready')
+        treePut(treeState.tree, target, {
+          chunked: false,
+          kind: 'directory',
+          mode: 0o755,
+          mtime,
+          size: 4096,
+        })
     },
 
     async remove(path: string): Promise<void> {
@@ -1041,29 +1520,35 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       let row: Meta | undefined
       let hasChild = false
       if (!knownEmpty) {
-        if (listed.size && Date.now() - listedAt > listedMs) listed.clear()
-        const cached = listed.get(target)
-        if (cached && cached.kind !== 'directory') {
-          row = cached
+        if (cached) {
+          const tree = await loadTree()
+          row = tree.nodes.get(target)
+          hasChild = (tree.children.get(target)?.size ?? 0) > 0
         } else {
-          const [rows] = await run('stat', [
-            [
-              `SELECT f.kind, f.data IS NULL, EXISTS(SELECT 1 FROM ${filesTable} c WHERE c.scope = f.scope AND c.parent = f.path) FROM ${filesTable} f WHERE f.scope = ? AND f.path = ?`,
-              scope,
-              target,
-            ],
-          ])
-          const found = rows?.[0]
-          if (found) {
-            const kind = kindOf(found[0] ?? null)
-            row = {
-              kind,
-              size: 0,
-              chunked: kind === 'file' && Number(found[1]) === 1,
-              mtime: 0,
-              mode: 0,
+          if (listed.size && Date.now() - listedAt > listedMs) listed.clear()
+          const cachedMeta = listed.get(target)
+          if (cachedMeta && cachedMeta.kind !== 'directory') {
+            row = cachedMeta
+          } else {
+            const [rows] = await run('stat', [
+              [
+                `SELECT f.kind, f.data IS NULL, EXISTS(SELECT 1 FROM ${filesTable} c WHERE c.scope = f.scope AND c.parent = f.path) FROM ${filesTable} f WHERE f.scope = ? AND f.path = ?`,
+                scope,
+                target,
+              ],
+            ])
+            const found = rows?.[0]
+            if (found) {
+              const kind = kindOf(found[0] ?? null)
+              row = {
+                kind,
+                size: 0,
+                chunked: kind === 'file' && Number(found[1]) === 1,
+                mtime: 0,
+                mode: 0,
+              }
+              hasChild = Number(found[2]) === 1
             }
-            hasChild = Number(found[2]) === 1
           }
         }
       }
@@ -1073,37 +1558,62 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         [`DELETE FROM ${filesTable} WHERE scope = ? AND path = ?`, scope, target],
         ...(row.chunked || row.source ? drop(target) : []),
       ])
+      if (treeState.kind === 'ready') treeDelete(treeState.tree, target)
+      contentDelete(target)
       if (row.kind === 'link' && linkState.kind === 'ready') linkState.links.delete(target)
       if (row.kind === 'directory' || InstructionsCache.isInstructionFile(target))
         InstructionsCache.invalidate(anchor, target)
+    },
+
+    async removeTree(path: string): Promise<void> {
+      const target = await real(path, false)
+      if (target === '/') throw new FsError('EINVAL', path)
+      if (knownEmpty) return
+      if (treeState.kind === 'ready' && !treeState.tree.nodes.has(target)) return
+      const within = '(path = ? OR substr(path, 1, ?) = ?)'
+      const subtree = [target, target.length + 1, target + '/']
+      await run('remove.tree', [
+        [`DELETE FROM ${filesTable} WHERE scope = ? AND ${within}`, scope, ...subtree],
+        [`DELETE FROM ${chunksTable} WHERE scope = ? AND ${within}`, scope, ...subtree],
+        [`DELETE FROM ${sourcesTable} WHERE scope = ? AND ${within}`, scope, ...subtree],
+      ])
+      if (treeState.kind === 'ready') treeDeleteSubtree(treeState.tree, target)
+      contentDeleteSubtree(target)
+      if (linkState.kind === 'ready') {
+        linkState.links.delete(target)
+        const slash = target + '/'
+        for (const key of linkState.links.keys())
+          if (key.startsWith(slash)) linkState.links.delete(key)
+      }
+      InstructionsCache.invalidate(anchor, target)
     },
 
     async chmod(path: string, mode: number): Promise<void> {
       const target = await real(path)
       const row = await metaOf(target)
       if (!row || row.kind === 'link') throw new FsError('ENOENT', path)
+      const masked = mode & 0o7777
       await run('chmod', [
-        [
-          `UPDATE ${filesTable} SET mode = ? WHERE scope = ? AND path = ?`,
-          mode & 0o7777,
-          scope,
-          target,
-        ],
+        [`UPDATE ${filesTable} SET mode = ? WHERE scope = ? AND path = ?`, masked, scope, target],
       ])
+      if (treeState.kind === 'ready') {
+        const entry = treeState.tree.nodes.get(target)
+        if (entry) entry.mode = masked
+      }
     },
 
     async utimes(path: string, mtime: number): Promise<void> {
       const target = await real(path)
       const row = await metaOf(target)
       if (!row || row.kind === 'link') throw new FsError('ENOENT', path)
+      const floored = Math.floor(mtime)
       await run('utimes', [
-        [
-          `UPDATE ${filesTable} SET mtime = ? WHERE scope = ? AND path = ?`,
-          Math.floor(mtime),
-          scope,
-          target,
-        ],
+        [`UPDATE ${filesTable} SET mtime = ? WHERE scope = ? AND path = ?`, floored, scope, target],
       ])
+      if (treeState.kind === 'ready') {
+        const entry = treeState.tree.nodes.get(target)
+        if (entry) entry.mtime = floored
+      }
     },
 
     async symlink(target: string, path: string): Promise<void> {
@@ -1115,7 +1625,17 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       if (!parentRow) throw new FsError('ENOENT', parent)
       if (parentRow.kind !== 'directory') throw new FsError('ENOTDIR', parent)
       if (metas.has(link)) throw new FsError('EEXIST', path)
-      await run('symlink', [insert(link, 'link', encode(target), 0o777)])
+      const encoded = encode(target)
+      const mtime = Date.now()
+      await run('symlink', [insert(link, 'link', encoded, 0o777, mtime)])
+      if (treeState.kind === 'ready')
+        treePut(treeState.tree, link, {
+          chunked: false,
+          kind: 'link',
+          mode: 0o777,
+          mtime,
+          size: encoded.length,
+        })
       if (linkState.kind === 'ready') linkState.links.set(link, target)
       else linkState = { kind: 'unknown' }
     },
@@ -1201,7 +1721,36 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         )
       }
       await run('rename', statements)
-      if (node.kind === 'link' || node.kind === 'directory' || existing?.kind === 'link')
+      if (treeState.kind === 'ready') {
+        const tree = treeState.tree
+        treeDelete(tree, target)
+        const slash = source + '/'
+        const movedNodes: [string, Meta][] = []
+        for (const [key, meta] of tree.nodes) {
+          if (key === source || key.startsWith(slash)) {
+            treeDelete(tree, key)
+            movedNodes.push([key === source ? target : target + key.slice(source.length), meta])
+          }
+        }
+        for (const [nextPath, meta] of movedNodes) treePut(tree, nextPath, meta)
+      }
+      if (cached) {
+        contentDelete(target)
+        const slash = source + '/'
+        const movedContent: [string, Uint8Array][] = []
+        for (const [key, data] of contentCache) {
+          if (key === source || key.startsWith(slash)) {
+            contentDelete(key)
+            movedContent.push([key === source ? target : target + key.slice(source.length), data])
+          }
+        }
+        for (const [nextPath, data] of movedContent) contentPut(nextPath, data)
+      }
+      if (
+        node.kind === 'link' ||
+        existing?.kind === 'link' ||
+        (node.kind === 'directory' && (linkState.kind !== 'ready' || linkState.links.size > 0))
+      )
         linkState = { kind: 'unknown' }
       if (
         node.kind === 'directory' ||
@@ -1220,6 +1769,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
 
 export declare namespace create {
   type Options = {
+    cache?: boolean | undefined
     empty?: boolean | undefined
     maxFileBytes?: number | undefined
     scope?: string | undefined
