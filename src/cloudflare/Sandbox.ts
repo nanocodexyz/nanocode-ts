@@ -235,13 +235,20 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
             cpuMs: options.pythonCpuMs ?? defaultPythonCpuMs,
             module: false as const,
             sci: {
-              ...PythonSci.rpc({
-                run: (request, spawn) => {
-                  const service = options.python?.(ref.env)
-                  if (!service) throw new Error('PYTHON binding is not configured')
-                  return service.run(request, spawn)
+              ...PythonSci.rpc(
+                {
+                  cancel: (runId) => {
+                    const service = options.python?.(ref.env)
+                    return service?.cancel?.(runId) ?? Promise.resolve()
+                  },
+                  run: (request, spawn, vfs) => {
+                    const service = options.python?.(ref.env)
+                    if (!service) throw new Error('PYTHON binding is not configured')
+                    return service.run(request, spawn, vfs)
+                  },
                 },
-              }),
+                { demandPaged: true },
+              ),
               mode: 'all' as const,
             },
             stepsPerMs,

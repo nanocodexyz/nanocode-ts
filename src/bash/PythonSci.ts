@@ -4,7 +4,16 @@ import type { FileSystem, SyncFileSystem } from './FileSystem.ts'
 import * as Fs from './internal/Fs.ts'
 import * as MemoryFileSystem from './MemoryFileSystem.ts'
 import * as Node from './Node.ts'
-import type { Data, Sci, SciRequest, SciResult, Spawn, SpawnRequest, Subprocess } from './Python.ts'
+import type {
+  Data,
+  Sci,
+  SciRequest,
+  SciResult,
+  Spawn,
+  SpawnRequest,
+  Subprocess,
+  Vfs,
+} from './Python.ts'
 
 type Fetcher = { fetch(input: string, init?: RequestInit): Promise<Response> }
 
@@ -95,15 +104,27 @@ export function remote(target: Fetcher, options: { url?: string } = {}): Sci {
 
 // A runner behind a Workers RPC binding (a WorkerEntrypoint whose run calls PythonSci.run with spawn):
 // the run can call spawn back, so subprocess and os.system run their commands in the calling shell.
-export type Service = { run(request: SciRequest, spawn?: Spawn): Promise<SciResult> }
+export type Service = {
+  cancel?(runId: string): Promise<void>
+  run(request: SciRequest, spawn?: Spawn, vfs?: Vfs): Promise<SciResult>
+}
 
-export function rpc(target: Service): Sci {
+let rpcRunSeq = 0
+
+export function rpc(target: Service, options?: { demandPaged?: boolean | undefined }): Sci {
+  const demandPaged = options?.demandPaged ?? target.run.length >= 3
   return {
-    run(request, signal, spawn) {
-      const ran = target.run(request, spawn)
+    ...(demandPaged ? { demandPaged: true } : {}),
+    run(request, signal, spawn, vfs) {
+      const runId = signal ? 'py-' + ++rpcRunSeq : undefined
+      const payload = runId ? { ...request, runId } : request
+      const ran = target.run(payload, spawn, vfs)
       if (!signal) return ran
       return new Promise<SciResult>((resolve, reject) => {
-        const abort = () => reject(signal.reason ?? new Error('python-sci: cancelled'))
+        const abort = () => {
+          if (runId) void target.cancel?.(runId)?.catch(() => undefined)
+          reject(signal.reason ?? new Error('python-sci: cancelled'))
+        }
         if (signal.aborted) return abort()
         signal.addEventListener('abort', abort, { once: true })
         ran.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
@@ -409,53 +430,198 @@ function dropBaselineTree(baseline: Snapshot, root: string) {
 function applySyncTracked(
   fs: SyncFileSystem,
   changes: Omit<SpawnRequest, 'cwd' | 'env' | 'script' | 'stdin'>,
-  baseline: Snapshot,
-  runLog: DirtyLog,
+  baselines: readonly Snapshot[],
+  unfetched?: Map<string, { mode: number; size: number }>,
 ) {
   for (const raw of [...(changes.deleted ?? [])].sort((a, b) => b.length - a.length)) {
     const path = cleanPath(raw)
+    unfetched?.delete(path)
     eraseSync(fs, path)
-    dropBaselineTree(baseline, path)
-    runLog.trees.add(path)
+    for (const baseline of baselines) dropBaselineTree(baseline, path)
   }
   const createdDirs = new Set<string>()
   for (const dir of changes.dirs ?? []) mkdirpSync(fs, dir, createdDirs)
   for (const [raw, bytes] of changes.files) {
     const path = cleanPath(raw)
+    unfetched?.delete(path)
     mkdirpSync(fs, parentDir(path), createdDirs)
     const was = fs.lstat?.(path)
     if (was?.kind === 'symlink') fs.remove(path)
     fs.write(path, bytes)
     const stat = fs.stat(path)
-    baseline.files.set(path, bytes)
-    baseline.dirs.delete(path)
-    baseline.links.delete(path)
-    if (stat?.mode !== undefined) baseline.modes.set(path, stat.mode & 0o777)
-    runLog.paths.add(path)
+    for (const baseline of baselines) {
+      baseline.files.set(path, bytes)
+      baseline.dirs.delete(path)
+      baseline.links.delete(path)
+      if (stat?.mode !== undefined) baseline.modes.set(path, stat.mode & 0o777)
+    }
   }
   for (const [raw, target] of changes.links ?? []) {
     const path = cleanPath(raw)
+    unfetched?.delete(path)
     mkdirpSync(fs, parentDir(path), createdDirs)
     try {
       if (fs.lstat?.(path)) fs.remove(path)
     } catch {}
     fs.symlink?.(target, path)
-    baseline.links.set(path, target)
-    baseline.files.delete(path)
-    baseline.dirs.delete(path)
-    baseline.modes.delete(path)
-    runLog.paths.add(path)
+    for (const baseline of baselines) {
+      baseline.links.set(path, target)
+      baseline.files.delete(path)
+      baseline.dirs.delete(path)
+      baseline.modes.delete(path)
+    }
   }
   for (const [raw, mode] of Object.entries(changes.modes ?? {})) {
     const path = cleanPath(raw)
     const masked = mode & 0o777
     fs.chmod?.(path, masked)
-    baseline.modes.set(path, masked)
-    runLog.paths.add(path)
+    for (const baseline of baselines) baseline.modes.set(path, masked)
   }
   for (const dir of createdDirs) {
-    baseline.dirs.add(dir)
-    runLog.paths.add(dir)
+    for (const baseline of baselines) baseline.dirs.add(dir)
+  }
+}
+
+async function eraseAsync(fs: FileSystem, path: string): Promise<void> {
+  const stat = fs.lstat
+    ? await fs.lstat(path).catch(() => null)
+    : await fs.stat(path).catch(() => null)
+  if (!stat) return
+  if (stat.kind === 'directory') {
+    for (const name of await fs.list(path).catch(() => [] as string[]))
+      await eraseAsync(fs, (path === '/' ? '' : path) + '/' + name)
+  }
+  await fs.remove(path).catch(() => undefined)
+}
+
+async function mkdirpAsync(fs: FileSystem, dir: string, created?: Set<string>): Promise<void> {
+  const parts = dir.split('/').filter(Boolean)
+  for (let i = 1; i <= parts.length; i++) {
+    const cur = '/' + parts.slice(0, i).join('/')
+    if (!(await fs.stat(cur).catch(() => null))) {
+      await fs.mkdir(cur).catch(() => undefined)
+      created?.add(cur)
+    }
+  }
+}
+
+async function diffDirtyAsync(
+  fs: FileSystem,
+  baseline: Snapshot,
+  paths: Iterable<string>,
+): Promise<Omit<SpawnRequest, 'cwd' | 'env' | 'script' | 'stdin'>> {
+  const files: [string, Uint8Array][] = []
+  const dirs: string[] = []
+  const links: [string, string][] = []
+  const modes: Record<string, number> = {}
+  const deleted: string[] = []
+  const checked = new Set<string>()
+  for (const raw of paths) {
+    const path = cleanPath(raw)
+    if (!path || path === '/' || checked.has(path)) continue
+    checked.add(path)
+    const stat = fs.lstat
+      ? await fs.lstat(path).catch(() => null)
+      : await fs.stat(path).catch(() => null)
+    if (!stat) {
+      if (baseline.files.has(path) || baseline.links.has(path) || baseline.dirs.has(path)) {
+        deleted.push(path)
+        dropBaselineTree(baseline, path)
+      }
+      continue
+    }
+    if (stat.kind === 'directory') {
+      if (!baseline.dirs.has(path)) {
+        dirs.push(path)
+        baseline.dirs.add(path)
+      }
+    } else if (stat.kind === 'symlink') {
+      const target = stat.target ?? (await fs.readlink?.(path).catch(() => null))
+      if (target && baseline.links.get(path) !== target) {
+        links.push([path, target])
+        baseline.links.set(path, target)
+        baseline.files.delete(path)
+        baseline.dirs.delete(path)
+        baseline.modes.delete(path)
+      }
+    } else {
+      const bytes = await fs.read(path)
+      const mode = stat.mode & 0o777
+      const prev = baseline.files.get(path)
+      const prevMode = baseline.modes.get(path)
+      if (!prev || !same(bytes, prev)) {
+        files.push([path, bytes])
+        modes[path] = mode
+        baseline.files.set(path, bytes)
+        baseline.modes.set(path, mode)
+        baseline.dirs.delete(path)
+        baseline.links.delete(path)
+      } else if (prevMode !== mode) {
+        modes[path] = mode
+        baseline.modes.set(path, mode)
+      }
+    }
+  }
+  return {
+    ...(deleted.length ? { deleted } : {}),
+    ...(dirs.length ? { dirs: dirs.sort() } : {}),
+    files,
+    ...(links.length ? { links } : {}),
+    ...(Object.keys(modes).length ? { modes } : {}),
+  }
+}
+
+async function applyAsyncTracked(
+  fs: FileSystem,
+  changes: Omit<SpawnRequest, 'cwd' | 'env' | 'script' | 'stdin'>,
+  baselines: readonly Snapshot[],
+  unfetched?: Map<string, { mode: number; size: number }>,
+): Promise<void> {
+  for (const raw of [...(changes.deleted ?? [])].sort((a, b) => b.length - a.length)) {
+    const path = cleanPath(raw)
+    unfetched?.delete(path)
+    await eraseAsync(fs, path)
+    for (const baseline of baselines) dropBaselineTree(baseline, path)
+  }
+  const createdDirs = new Set<string>()
+  for (const dir of changes.dirs ?? []) await mkdirpAsync(fs, dir, createdDirs)
+  for (const [raw, bytes] of changes.files) {
+    const path = cleanPath(raw)
+    unfetched?.delete(path)
+    await mkdirpAsync(fs, parentDir(path), createdDirs)
+    const was = fs.lstat ? await fs.lstat(path).catch(() => null) : null
+    if (was?.kind === 'symlink') await fs.remove(path).catch(() => undefined)
+    await fs.write(path, bytes)
+    const stat = await fs.stat(path).catch(() => null)
+    for (const baseline of baselines) {
+      baseline.files.set(path, bytes)
+      baseline.dirs.delete(path)
+      baseline.links.delete(path)
+      if (stat?.mode !== undefined) baseline.modes.set(path, stat.mode & 0o777)
+    }
+  }
+  for (const [raw, target] of changes.links ?? []) {
+    const path = cleanPath(raw)
+    unfetched?.delete(path)
+    await mkdirpAsync(fs, parentDir(path), createdDirs)
+    if (fs.lstat && (await fs.lstat(path).catch(() => null)))
+      await fs.remove(path).catch(() => undefined)
+    await fs.symlink?.(target, path)
+    for (const baseline of baselines) {
+      baseline.links.set(path, target)
+      baseline.files.delete(path)
+      baseline.dirs.delete(path)
+      baseline.modes.delete(path)
+    }
+  }
+  for (const [raw, mode] of Object.entries(changes.modes ?? {})) {
+    const path = cleanPath(raw)
+    const masked = mode & 0o777
+    await fs.chmod?.(path, masked)
+    for (const baseline of baselines) baseline.modes.set(path, masked)
+  }
+  for (const dir of createdDirs) {
+    for (const baseline of baselines) baseline.dirs.add(dir)
   }
 }
 
@@ -463,13 +629,19 @@ function forward(
   spawn: Spawn,
   mute: MuteState,
   seen: Snapshot,
+  given: Snapshot,
   subLog: DirtyLog,
-  runLog: DirtyLog,
+  unfetched?: Map<string, { mode: number; size: number }>,
 ): Subprocess {
   return async (request) => {
-    const fs = request.fs.sync
-    if (!fs) throw new Error("python-sci: a subprocess needs the run's synchronous file system")
-    const delta = diffDirty(fs, seen, subLog, true)
+    const syncFs = request.fs.sync
+    const delta = syncFs
+      ? diffDirty(syncFs, seen, subLog, true)
+      : await diffDirtyAsync(
+          request.fs,
+          seen,
+          (request.fs as FileSystem & { dirty?: () => Iterable<string> }).dirty?.() ?? subLog.paths,
+        )
     subLog.paths.clear()
     subLog.trees.clear()
     const result = await spawn({
@@ -488,12 +660,170 @@ function forward(
     if (mutated) {
       mute.active = true
       try {
-        applySyncTracked(fs, result, seen, runLog)
+        if (syncFs) applySyncTracked(syncFs, result, [seen, given], unfetched)
+        else await applyAsyncTracked(request.fs, result, [seen, given], unfetched)
       } finally {
         mute.active = false
       }
     }
     return { status: result.status, stderr: result.stderr, stdout: result.stdout }
+  }
+}
+
+function demandPagedFs(
+  tracked: FileSystem,
+  syncFs: SyncFileSystem,
+  vfs: Vfs,
+  unfetched: Map<string, { mode: number; size: number }>,
+  mute: MuteState,
+  given: Snapshot,
+  seen: Snapshot | undefined,
+  runLog: DirtyLog,
+  subLog: DirtyLog | undefined,
+): FileSystem {
+  const inFlight = new Map<string, Promise<Uint8Array | null>>()
+  const ensure = async (rawPath: string): Promise<boolean> => {
+    const path = cleanPath(rawPath)
+    const meta = unfetched.get(path)
+    if (!meta) return false
+    let pending = inFlight.get(path)
+    if (!pending) {
+      pending = vfs.read(path).finally(() => inFlight.delete(path))
+      inFlight.set(path, pending)
+    }
+    const data = await pending
+    if (!unfetched.has(path)) return true
+    unfetched.delete(path)
+    if (!data) return false
+    mute.active = true
+    try {
+      mkdirpSync(syncFs, parentDir(path))
+      syncFs.write(path, data)
+      syncFs.chmod?.(path, meta.mode & 0o777)
+    } finally {
+      mute.active = false
+    }
+    given.files.set(path, data)
+    given.modes.set(path, meta.mode & 0o777)
+    seen?.files.set(path, data)
+    seen?.modes.set(path, meta.mode & 0o777)
+    return true
+  }
+  const childNames = (dir: string): string[] => {
+    const prefix = dir === '/' ? '/' : dir + '/'
+    const names: string[] = []
+    for (const path of unfetched.keys()) {
+      if (!path.startsWith(prefix)) continue
+      const rest = path.slice(prefix.length)
+      if (!rest.includes('/')) names.push(rest)
+    }
+    return names
+  }
+  const markDeletedUnfetched = (path: string) => {
+    const meta = unfetched.get(path)
+    if (!meta) return false
+    unfetched.delete(path)
+    const placeholder = new Uint8Array(0)
+    given.files.set(path, placeholder)
+    given.modes.set(path, meta.mode & 0o777)
+    seen?.files.set(path, placeholder)
+    seen?.modes.set(path, meta.mode & 0o777)
+    runLog.paths.add(path)
+    subLog?.paths.add(path)
+    return true
+  }
+  return {
+    async chmod(path, mode) {
+      await ensure(path)
+      return tracked.chmod?.(path, mode)
+    },
+    async link(existing, next) {
+      await ensure(existing)
+      return tracked.link?.(existing, next)
+    },
+    async list(path) {
+      const dir = cleanPath(path)
+      const base = await tracked.list(dir)
+      const extra = childNames(dir)
+      if (!extra.length) return base
+      return [...new Set([...base, ...extra])].sort()
+    },
+    async listMany(paths) {
+      const base = tracked.listMany
+        ? await tracked.listMany(paths)
+        : await Promise.all(paths.map((p) => tracked.list(p).catch(() => null)))
+      return paths.map((raw, i) => {
+        const entries = base[i]
+        if (!entries) return null
+        const extra = childNames(cleanPath(raw))
+        return extra.length ? [...new Set([...entries, ...extra])].sort() : entries
+      })
+    },
+    async lstat(path) {
+      const clean = cleanPath(path)
+      const meta = unfetched.get(clean)
+      if (meta) return { kind: 'file', mode: meta.mode, mtime: 0, size: meta.size }
+      return tracked.lstat ? tracked.lstat(path) : tracked.stat(path)
+    },
+    mkdir: (path) => tracked.mkdir(path),
+    async read(path) {
+      await ensure(path)
+      return tracked.read(path)
+    },
+    async readMany(paths) {
+      const missing = paths.filter((p) => unfetched.has(cleanPath(p)))
+      if (missing.length) await Promise.all(missing.map((p) => ensure(p)))
+      return tracked.readMany
+        ? tracked.readMany(paths)
+        : Promise.all(paths.map((p) => tracked.read(p).catch(() => null)))
+    },
+    readlink: tracked.readlink ? (path) => tracked.readlink!(path) : undefined,
+    async remove(path) {
+      const clean = cleanPath(path)
+      if (markDeletedUnfetched(clean)) return
+      const prefix = clean === '/' ? '/' : clean + '/'
+      for (const key of unfetched.keys()) {
+        if (key.startsWith(prefix)) markDeletedUnfetched(key)
+      }
+      return tracked.remove(path)
+    },
+    async rename(from, to) {
+      await ensure(from)
+      const cleanTo = cleanPath(to)
+      if (unfetched.has(cleanTo)) markDeletedUnfetched(cleanTo)
+      return tracked.rename(from, to)
+    },
+    async stat(path) {
+      const clean = cleanPath(path)
+      const meta = unfetched.get(clean)
+      if (meta) return { kind: 'file', mode: meta.mode, mtime: 0, size: meta.size }
+      return tracked.stat(path)
+    },
+    async statMany(paths) {
+      const results = await Promise.all(
+        paths.map(async (raw) => {
+          const clean = cleanPath(raw)
+          const meta = unfetched.get(clean)
+          if (meta) return { kind: 'file' as const, mode: meta.mode, mtime: 0, size: meta.size }
+          return tracked.stat(raw)
+        }),
+      )
+      return results
+    },
+    symlink: tracked.symlink ? (target, path) => tracked.symlink!(target, path) : undefined,
+    async utimes(path, mtime) {
+      await ensure(path)
+      return tracked.utimes?.(path, mtime)
+    },
+    async write(path, data, append) {
+      const clean = cleanPath(path)
+      if (append) {
+        await ensure(clean)
+      } else if (unfetched.has(clean)) {
+        unfetched.delete(clean)
+      }
+      return tracked.write(path, data, append)
+    },
   }
 }
 
@@ -506,6 +836,7 @@ export async function run(
     maxRetainBytes?: number | undefined
     module: WebAssembly.Module | (() => Promise<WebAssembly.Module>)
     spawn?: Spawn | undefined
+    vfs?: Vfs | undefined
   },
   signal?: AbortSignal,
 ): Promise<SciResult> {
@@ -569,11 +900,24 @@ export async function run(
         modes: new Map(initialModes),
       }
     : undefined
+  const unfetched = new Map<string, { mode: number; size: number }>()
+  if (options.vfs && request.manifest?.length) {
+    for (const [raw, size, mode] of request.manifest) {
+      const path = cleanPath(raw)
+      if (initialFiles.has(path) || initialLinks.has(path)) continue
+      mkdirpSync(fs, parentDir(path), createdDirs)
+      unfetched.set(path, { mode: mode & 0o777, size })
+    }
+  }
   const mute: MuteState = { active: false }
   const tracked = trackFileSystem(memory, subLog ? [subLog, runLog] : [runLog], mute)
+  const runtimeFs =
+    options.vfs && unfetched.size > 0
+      ? demandPagedFs(tracked, fs, options.vfs, unfetched, mute, given, seen, runLog, subLog)
+      : tracked
   const shell = await Bash.create({
     commands: Node.commands({ fetch: safeGlobalFetch }),
-    fs: tracked,
+    fs: runtimeFs,
     cwd: request.cwd,
     env: request.env,
     fetch: safeGlobalFetch,
@@ -586,7 +930,7 @@ export async function run(
       module: options.module,
       ...(request.stepsPerMs === undefined ? {} : { stepsPerMs: request.stepsPerMs }),
       ...(options.spawn && seen && subLog
-        ? { subprocess: forward(options.spawn, mute, seen, subLog, runLog) }
+        ? { subprocess: forward(options.spawn, mute, seen, given, subLog, unfetched) }
         : {}),
     },
   })
