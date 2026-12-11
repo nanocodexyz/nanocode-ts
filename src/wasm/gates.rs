@@ -214,14 +214,14 @@ pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     Ok(opened)
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 async fn log_store() -> Result<SharedGates, StoreError> {
     Ok(Arc::new(
         SqlGates::log(Arc::new(GateWorker::log()) as Arc<dyn Sql + Send + Sync>).await?,
     ))
 }
 
-#[cfg(not(feature = "full"))]
+#[cfg(not(feature = "front"))]
 async fn log_store() -> Result<SharedGates, StoreError> {
     Err(StoreError::Backend(
         "nanocode_wasm_gates.wasm opens gate sessions only on a sole_writer or sharded host; \
@@ -326,7 +326,7 @@ impl Gates {
             .ok_or_else(|| StoreError::NotCommitted("the gate log session is not open".to_owned()))
     }
 
-    #[cfg(not(nanocode_gates_only))]
+    #[cfg(all(not(nanocode_gates_only), feature = "log-query"))]
     pub async fn log_query(
         &self,
         session_id: &str,

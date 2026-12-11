@@ -1,5 +1,5 @@
 use std::cell::Cell;
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 use std::{
     sync::{
         Arc,
@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 use nanocode::codex::transport::host::{
     ConnectedHost, HostConnectRequest, HostConnection, HostConnectionMetadata, HostError,
     HostFuture, HostHttpResponse, HostMessage, HostTransport, send_http, send_http_body,
@@ -36,7 +36,7 @@ impl WorkerTransport {
     pub const MCP: Self = Self(None);
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 fn host_error(value: impl std::fmt::Display) -> HostError {
     HostError::new(value.to_string())
 }
@@ -65,7 +65,7 @@ fn transport_layer_error(value: impl std::fmt::Display) -> Error {
     Error::new(detail).retryable(transient)
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 fn transport_host_error(value: impl std::fmt::Display) -> HostError {
     let detail = value.to_string();
     let transient = is_transient_host_error(&detail);
@@ -455,21 +455,21 @@ impl Sender for WorkerTransport {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 struct Socket {
     id: u32,
     open: bool,
     closed: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 #[derive(Serialize)]
 struct SocketIdOp {
     op: &'static str,
     id: u32,
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 #[derive(Serialize)]
 struct SocketSend<'a> {
     op: &'static str,
@@ -478,7 +478,7 @@ struct SocketSend<'a> {
     subagent: &'a Option<Value>,
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 #[derive(Serialize)]
 struct SocketOpen<'a> {
     op: &'static str,
@@ -488,7 +488,7 @@ struct SocketOpen<'a> {
     subagent: &'a Option<Value>,
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 impl HostConnection for Socket {
     fn send<'a>(&'a self, message: &'a str) -> HostFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
@@ -560,14 +560,14 @@ impl HostConnection for Socket {
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 impl Drop for Socket {
     fn drop(&mut self) {
         self.close();
     }
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 impl HostTransport for WorkerTransport {
     fn connect<'a>(
         &'a self,

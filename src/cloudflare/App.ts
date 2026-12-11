@@ -5,6 +5,7 @@ import type * as FileSystem from '../bash/FileSystem.ts'
 import type * as GitHub from '../bash/GitHub.ts'
 import type * as Python from '../bash/Python.ts'
 import * as Contracts from '../Contracts.ts'
+import type * as HostCells from '../HostCells.ts'
 import * as EventHub from '../EventHub.ts'
 import * as Remote from '../Remote.ts'
 import type * as AppRunner from './internal/AppRunner.ts'
@@ -3871,6 +3872,7 @@ export declare namespace create {
       env: E,
     ): Promise<string | Principal | null> | string | Principal | null
     backgroundSliceMs?: number
+    cells?: HostCells.Cells | (() => HostCells.Cells)
     cellYieldMs?: number
     chaos?: boolean
     codeMode?: {

@@ -98,13 +98,17 @@ impl ToolSelections {
                     exclude: Vec::new(),
                 });
         }
+        #[cfg(feature = "pi")]
+        let pi_tools: &[&str] = &nanocode::pi::HAND_TOOLS;
+        #[cfg(not(feature = "pi"))]
+        let pi_tools: &[&str] = &[];
         selections
             .entry("codex".to_owned())
             .or_insert_with(|| ToolSelection {
                 include: None,
                 exclude: nanocode::claude::HAND_TOOLS
                     .iter()
-                    .chain(nanocode::pi::HAND_TOOLS.iter())
+                    .chain(pi_tools.iter())
                     .map(|name| (*name).to_owned())
                     .collect(),
             });
@@ -115,9 +119,10 @@ impl ToolSelections {
             .extend(
                 nanocode::process::JOB_TOOLS
                     .iter()
-                    .chain(nanocode::pi::HAND_TOOLS.iter())
+                    .chain(pi_tools.iter())
                     .map(|name| (*name).to_owned()),
             );
+        #[cfg(feature = "pi")]
         selections
             .entry("pi".to_owned())
             .or_insert_with(|| ToolSelection {
