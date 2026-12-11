@@ -1,5 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import * as Bash from '../bash/Bash.ts'
+import * as FileSystem from '../bash/FileSystem.ts'
 import * as GitHub from '../bash/GitHub.ts'
 import * as PythonSci from '../bash/PythonSci.ts'
 import * as Sources from '../bash/Sources.ts'
@@ -47,9 +48,10 @@ export type Service = {
   writeBytes(call: Call, path: string, data: Uint8Array, append?: boolean): Promise<void>
 }
 
-type CachedEntry = {
+type CachedEntry<E extends Env> = {
   epoch: number
   host: Contracts.WorkspaceHost
+  ref: { env: E }
 }
 
 const directFetch = Egress.guard((input, init) => globalThis.fetch(input, init))
@@ -64,17 +66,44 @@ function abortable<T>(pending: Promise<T>, signal: AbortSignal | undefined): Pro
   })
 }
 
-export function workspace(service: Service, call: Call): Pick<Bash.Bash, 'cwd' | 'workspace'> {
+export function workspace(
+  service: Service | (() => Service),
+  call: Call,
+  options?: { knownReads?: Map<string, string | null> | undefined },
+): Pick<Bash.Bash, 'cwd' | 'workspace'> {
+  const current = typeof service === 'function' ? service : () => service
   const cwd = call.cwd ?? '/workspace'
+  const knownReads = options?.knownReads
   const host: Contracts.WorkspaceHost = {
     instructions: Bash.instructions,
-    read: (path) => service.read(call, path),
-    readBytes: (path) => service.readBytes(call, path),
-    remove: (path) => service.remove(call, path),
-    run: (request, signal) => abortable(service.run(call, request), signal),
-    wasm: (request, signal) => abortable(service.wasm(call, request), signal),
-    write: (path, contents) => service.write(call, path, contents),
-    writeBytes: (path, data, append) => service.writeBytes(call, path, data, append),
+    read: (path) => {
+      if (knownReads && knownReads.size > 0) {
+        const resolved = FileSystem.resolvePath(cwd, path)
+        if (knownReads.has(resolved)) return Promise.resolve(knownReads.get(resolved) ?? null)
+      }
+      return current().read(call, path)
+    },
+    readBytes: (path) => current().readBytes(call, path),
+    remove: (path) => {
+      knownReads?.clear()
+      return current().remove(call, path)
+    },
+    run: (request, signal) => {
+      knownReads?.clear()
+      return abortable(current().run(call, request), signal)
+    },
+    wasm: (request, signal) => {
+      knownReads?.clear()
+      return abortable(current().wasm(call, request), signal)
+    },
+    write: (path, contents) => {
+      knownReads?.clear()
+      return current().write(call, path, contents)
+    },
+    writeBytes: (path, data, append) => {
+      knownReads?.clear()
+      return current().writeBytes(call, path, data, append)
+    },
   }
   return {
     cwd,
@@ -83,118 +112,149 @@ export function workspace(service: Service, call: Call): Pick<Bash.Bash, 'cwd' |
 }
 
 export function create<E extends Env = Env>(options: create.Options<E>): create.ReturnType<E> {
-  const cache = new Map<string, CachedEntry>()
+  const idleCache = new Map<string, CachedEntry<E>>()
 
-  async function hostFor(env: E, call: Call): Promise<Contracts.WorkspaceHost> {
+  async function withHost<T>(
+    env: E,
+    call: Call,
+    fn: (host: Contracts.WorkspaceHost) => Promise<T>,
+  ): Promise<T> {
     const key = `${call.object}:${call.scope}`
-    const existing = cache.get(key)
-    if (existing && existing.epoch === call.epoch) {
-      cache.delete(key)
-      cache.set(key, existing)
-      return existing.host
+    let entry = idleCache.get(key)
+    if (entry) {
+      idleCache.delete(key)
+      if (entry.epoch !== call.epoch) entry = undefined
     }
-    if (existing) cache.delete(key)
-    const stub = env.SESSIONS.get(
-      env.SESSIONS.idFromString(call.object),
-    ) as unknown as RemoteSql.Stub
-    const sql = RemoteSql.create(stub, {
-      epoch: call.epoch,
-      valueLimit: call.valueLimit ?? 1_800_000,
-    })
-    const cellFetch = options.fetch ? options.fetch(call.account, env) : directFetch
-    const maxFileBytes = call.maxFileBytes ?? options.maxFileBytes ?? defaultWorkspaceFileBytes
-    const sources = Sources.create({
-      archive:
-        options.github?.archive === false
-          ? undefined
-          : (options.github?.archive ??
-            ((owner, repo, ref) => GitHub.codeload({ owner, ref, repo }))),
-      fetch: cellFetch,
-      maxBytes: 32 * 1024 * 1024,
-      maxFileBytes,
-      token: options.github?.token,
-    })
-    const fs = SqlFileSystem.create(sql, {
-      cache: true,
-      ...(call.workspaceEmpty ? { empty: true } : {}),
-      maxFileBytes,
-      scope: call.scope,
-      sources,
-    })
-    const pythonService = options.python?.(env)
-    const python = pythonService
-      ? {
-          cpuMs: options.pythonCpuMs ?? defaultPythonCpuMs,
-          module: false as const,
-          sci: { ...PythonSci.rpc(pythonService), mode: 'all' as const },
-        }
-      : options.pythonModule
+    if (entry) {
+      entry.ref.env = env
+    } else {
+      const ref = { env }
+      const sql = RemoteSql.create(
+        () =>
+          ref.env.SESSIONS.get(
+            ref.env.SESSIONS.idFromString(call.object),
+          ) as unknown as RemoteSql.Stub,
+        {
+          epoch: call.epoch,
+          valueLimit: call.valueLimit ?? 1_800_000,
+        },
+      )
+      const cellFetch: typeof fetch = (input, init) =>
+        (options.fetch ? options.fetch(call.account, ref.env) : directFetch)(input, init)
+      const maxFileBytes = call.maxFileBytes ?? options.maxFileBytes ?? defaultWorkspaceFileBytes
+      const sources = Sources.create({
+        archive:
+          options.github?.archive === false
+            ? undefined
+            : (options.github?.archive ??
+              ((owner, repo, refName) => GitHub.codeload({ owner, ref: refName, repo }))),
+        fetch: cellFetch,
+        maxBytes: 32 * 1024 * 1024,
+        maxFileBytes,
+        token: options.github?.token,
+      })
+      const fs = SqlFileSystem.create(sql, {
+        cache: true,
+        ...(call.workspaceEmpty ? { empty: true } : {}),
+        maxFileBytes,
+        scope: call.scope,
+        sources,
+      })
+      const hasPythonService = Boolean(options.python?.(env))
+      const python = hasPythonService
         ? {
             cpuMs: options.pythonCpuMs ?? defaultPythonCpuMs,
-            module: options.pythonModule,
+            module: false as const,
+            sci: {
+              ...PythonSci.rpc({
+                run: (request, spawn) => {
+                  const service = options.python?.(ref.env)
+                  if (!service) throw new Error('PYTHON binding is not configured')
+                  return service.run(request, spawn)
+                },
+              }),
+              mode: 'all' as const,
+            },
           }
-        : options.pythonUnavailable
-          ? { unavailable: options.pythonUnavailable }
-          : undefined
-    const bash = await Bash.create({
-      cwd: call.cwd ?? options.cwd ?? '/workspace',
-      ...(call.env ? { env: call.env } : {}),
-      fetch: cellFetch,
-      fs,
-      github: { archive: false, ...options.github },
-      limits: { maxMemoryBytes: defaultWorkspaceMemoryBytes, ...options.limits },
-      ...(options.psh ? { psh: options.psh } : {}),
-      ...(python ? { python } : {}),
-      ...(options.interpreter ? { wasm: { interpreter: options.interpreter } } : {}),
-    })
-    const host = bash.workspace()
-    while (cache.size >= maxCachedWorkspaces) {
-      const oldest = cache.keys().next().value
-      if (oldest === undefined) break
-      cache.delete(oldest)
+        : options.pythonModule
+          ? {
+              cpuMs: options.pythonCpuMs ?? defaultPythonCpuMs,
+              module: options.pythonModule,
+            }
+          : options.pythonUnavailable
+            ? { unavailable: options.pythonUnavailable }
+            : undefined
+      const bash = await Bash.create({
+        cwd: call.cwd ?? options.cwd ?? '/workspace',
+        ...(call.env ? { env: call.env } : {}),
+        fetch: cellFetch,
+        fs,
+        github: { archive: false, ...options.github },
+        limits: { maxMemoryBytes: defaultWorkspaceMemoryBytes, ...options.limits },
+        ...(options.psh ? { psh: options.psh } : {}),
+        ...(python ? { python } : {}),
+        ...(options.interpreter ? { wasm: { interpreter: options.interpreter } } : {}),
+      })
+      entry = { epoch: call.epoch, host: bash.workspace(), ref }
     }
-    cache.set(key, { epoch: call.epoch, host })
-    return host
+    let failed = false
+    try {
+      return await fn(entry.host)
+    } catch (error) {
+      failed = true
+      throw error
+    } finally {
+      if (!failed && !idleCache.has(key)) {
+        while (idleCache.size >= maxCachedWorkspaces) {
+          const oldest = idleCache.keys().next().value
+          if (oldest === undefined) break
+          idleCache.delete(oldest)
+        }
+        idleCache.set(key, entry)
+      }
+    }
   }
 
   class SandboxRunner extends WorkerEntrypoint<E> implements Service {
     async invalidate(call: Pick<Call, 'object' | 'scope'>): Promise<void> {
-      cache.delete(`${call.object}:${call.scope}`)
+      idleCache.delete(`${call.object}:${call.scope}`)
     }
 
-    async read(call: Call, path: string): Promise<string | null> {
-      return (await hostFor(this.env, call)).read(path)
+    read(call: Call, path: string): Promise<string | null> {
+      return withHost(this.env, call, (host) => host.read(path))
     }
 
-    async readBytes(call: Call, path: string): Promise<Uint8Array> {
-      const host = await hostFor(this.env, call)
-      if (!host.readBytes) throw new Error('sandbox has no readBytes support')
-      return host.readBytes(path)
+    readBytes(call: Call, path: string): Promise<Uint8Array> {
+      return withHost(this.env, call, (host) => {
+        if (!host.readBytes) throw new Error('sandbox has no readBytes support')
+        return host.readBytes(path)
+      })
     }
 
-    async remove(call: Call, path: string): Promise<void> {
-      return (await hostFor(this.env, call)).remove(path)
+    remove(call: Call, path: string): Promise<void> {
+      return withHost(this.env, call, (host) => host.remove(path))
     }
 
-    async run(call: Call, request: ShellRun): Promise<ShellRunResult> {
-      const host = await hostFor(this.env, call)
-      return host.run(request, new AbortController().signal)
+    run(call: Call, request: ShellRun): Promise<ShellRunResult> {
+      return withHost(this.env, call, (host) => host.run(request, new AbortController().signal))
     }
 
-    async wasm(call: Call, request: WasmRun): Promise<WasmRunResult> {
-      const host = await hostFor(this.env, call)
-      if (!host.wasm) throw new Error('sandbox has no wasm interpreter configured')
-      return host.wasm(request, new AbortController().signal)
+    wasm(call: Call, request: WasmRun): Promise<WasmRunResult> {
+      return withHost(this.env, call, (host) => {
+        if (!host.wasm) throw new Error('sandbox has no wasm interpreter configured')
+        return host.wasm(request, new AbortController().signal)
+      })
     }
 
-    async write(call: Call, path: string, contents: string): Promise<void> {
-      return (await hostFor(this.env, call)).write(path, contents)
+    write(call: Call, path: string, contents: string): Promise<void> {
+      return withHost(this.env, call, (host) => host.write(path, contents))
     }
 
-    async writeBytes(call: Call, path: string, data: Uint8Array, append?: boolean): Promise<void> {
-      const host = await hostFor(this.env, call)
-      if (!host.writeBytes) throw new Error('sandbox has no writeBytes support')
-      return host.writeBytes(path, data, append ?? false)
+    writeBytes(call: Call, path: string, data: Uint8Array, append?: boolean): Promise<void> {
+      return withHost(this.env, call, (host) => {
+        if (!host.writeBytes) throw new Error('sandbox has no writeBytes support')
+        return host.writeBytes(path, data, append ?? false)
+      })
     }
   }
 
