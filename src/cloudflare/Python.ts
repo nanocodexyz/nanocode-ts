@@ -14,19 +14,20 @@ function assetLoader(
   options: create.Options<Env>,
 ): (env: Env) => () => Promise<Uint8Array | ArrayBuffer> {
   const path = options.assetPath ?? defaultAssetPath
-  let cached: Promise<Uint8Array | ArrayBuffer> | undefined
-  return (env) => () => {
-    if (options.data) return Promise.resolve(options.data(env))
-    cached ??= (async () => {
-      if (!env.ASSETS) throw new Error('ASSETS binding is required for python.data')
-      const response = await env.ASSETS.fetch(new Request('https://assets.invalid' + path))
-      if (!response.ok) throw new Error(`ASSETS answered ${response.status} for ${path}`)
-      return new Uint8Array(await response.arrayBuffer())
-    })()
-    cached.catch(() => {
-      cached = undefined
-    })
-    return cached
+  let cached: Uint8Array | ArrayBuffer | undefined
+  return (env) => async () => {
+    if (cached !== undefined) return cached
+    if (options.data) {
+      const loaded = await options.data(env)
+      cached = loaded
+      return loaded
+    }
+    if (!env.ASSETS) throw new Error('ASSETS binding is required for python.data')
+    const response = await env.ASSETS.fetch(new Request('https://assets.invalid' + path))
+    if (!response.ok) throw new Error(`ASSETS answered ${response.status} for ${path}`)
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    cached = bytes
+    return bytes
   }
 }
 

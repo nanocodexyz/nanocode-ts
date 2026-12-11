@@ -1511,6 +1511,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     cellFetch: typeof fetch,
     epoch: number,
     stub: AgentSessionStub,
+    ref: RunnerRef<E>,
     workspaceEmpty?: boolean,
     workspaceInstructions?: string | null,
   ): Promise<Pick<Bash.Bash, 'cwd' | 'workspace'> | undefined> {
@@ -1520,19 +1521,35 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const sandbox = workspace?.sandbox?.(env)
     const objectId = stub.id?.toString()
     if (sandbox && objectId && plainWorkspace) {
+      const cwd = workspace?.cwd ?? '/workspace'
       const baseEnv =
         typeof workspace?.env === 'function' ? await workspace.env(authority, env) : workspace?.env
-      return Sandbox.workspace(sandbox, {
-        account: authority.account_id,
-        cwd: workspace?.cwd ?? '/workspace',
-        ...(baseEnv ? { env: baseEnv } : {}),
-        epoch,
-        maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
-        object: objectId,
-        scope,
-        ...(sql.value_limit !== undefined ? { valueLimit: sql.value_limit } : {}),
-        ...(workspaceEmpty ? { workspaceEmpty: true } : {}),
-      })
+      const knownReads =
+        cwd === '/workspace' && (workspaceEmpty || workspaceInstructions !== undefined)
+          ? new Map<string, string | null>([
+              ['/workspace/AGENTS.override.md', null],
+              ['/workspace/AGENTS.md', workspaceInstructions ?? null],
+            ])
+          : undefined
+      return Sandbox.workspace(
+        () => {
+          const current = workspace?.sandbox?.(ref.env)
+          if (!current) throw new Error('SANDBOX binding is not configured')
+          return current
+        },
+        {
+          account: authority.account_id,
+          cwd,
+          ...(baseEnv ? { env: baseEnv } : {}),
+          epoch,
+          maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
+          object: objectId,
+          scope,
+          ...(sql.value_limit !== undefined ? { valueLimit: sql.value_limit } : {}),
+          ...(workspaceEmpty ? { workspaceEmpty: true } : {}),
+        },
+        { knownReads },
+      )
     }
     const sources = Sources.create({
       archive:
@@ -1749,6 +1766,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           cellFetch.cell,
           openOptions.epoch,
           openOptions.stub,
+          ref,
           openOptions.workspaceEmpty,
           openOptions.workspaceInstructions,
         )
