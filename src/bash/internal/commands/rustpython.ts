@@ -171,6 +171,12 @@ const imageMagic = 'NCPYDAT2'
 
 const images = new WeakMap<WebAssembly.Module, Image>()
 
+const imageTimers = new WeakMap<WebAssembly.Module, ReturnType<typeof setTimeout>>()
+
+const isNode =
+  typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node ===
+  'string'
+
 const sectionData = new WeakMap<WebAssembly.Module, Uint8Array>()
 
 function descriptor(module: WebAssembly.Module): Uint8Array | undefined {
@@ -229,9 +235,18 @@ async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer())
 }
 
+function clearImageTimer(module: WebAssembly.Module): void {
+  const timer = imageTimers.get(module)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    imageTimers.delete(module)
+  }
+}
+
 function liveImageMemory(module: WebAssembly.Module, image: Image): Uint8Array | undefined {
   if (image.kind !== 'ready') return undefined
   if (Date.now() < image.expiresAt) return image.memory
+  clearImageTimer(module)
   images.set(module, {
     base: image.base,
     bytes: image.bytes,
@@ -243,6 +258,7 @@ function liveImageMemory(module: WebAssembly.Module, image: Image): Uint8Array |
 }
 
 function retainImageMemory(module: WebAssembly.Module, image: Image, memory: Uint8Array): Image {
+  clearImageTimer(module)
   const ready: Image = {
     base: image.base,
     bytes: image.bytes,
@@ -253,10 +269,24 @@ function retainImageMemory(module: WebAssembly.Module, image: Image, memory: Uin
     memory,
   }
   images.set(module, ready)
+  if (isNode) {
+    const ref = new WeakRef(module)
+    const timer = setTimeout(() => {
+      const target = ref.deref()
+      if (!target) return
+      imageTimers.delete(target)
+      const current = images.get(target)
+      if (current?.kind === 'ready' && Date.now() >= current.expiresAt) releaseImageMemory(target)
+    }, memoryRetainMs)
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer)
+      (timer as { unref?: () => void }).unref?.()
+    imageTimers.set(module, timer)
+  }
   return ready
 }
 
 function releaseImageMemory(module: WebAssembly.Module): void {
+  clearImageTimer(module)
   const current = images.get(module)
   if (!current || current.kind !== 'ready') return
   images.set(module, {
@@ -710,6 +740,7 @@ export function layered(
 } {
   const stats = new Map<string, FileStat | null>()
   const names = new Map<string, string[]>()
+  const nameSets = new Map<string, Set<string>>()
   const bytes = new Map<string, Uint8Array>()
   const trees = new Set<string>()
   const asked = new Set<string>()
@@ -722,24 +753,63 @@ export function layered(
   let held = 0
   let missing = false
   let files = new Map<string, Uint8Array>()
+  let chunks = new Map<string, { parts: Uint8Array[]; total: number }>()
+  let createdChildren = new Map<string, Set<string>>()
   let dirs = new Set<string>()
   let gone = new Set<string>()
   let touched = new Set<string>()
   let made = new Set<string>()
+  const hasOwnFile = (path: string) => files.has(path) || chunks.has(path)
+  const ownFileSize = (path: string) => files.get(path)?.length ?? chunks.get(path)?.total ?? 0
+  const materialize = (path: string): Uint8Array | undefined => {
+    const own = files.get(path)
+    if (own) return own
+    const pending = chunks.get(path)
+    if (!pending) return undefined
+    const joined = pending.parts.length === 1 ? pending.parts[0]! : new Uint8Array(pending.total)
+    if (pending.parts.length > 1) {
+      let offset = 0
+      for (const part of pending.parts) {
+        joined.set(part, offset)
+        offset += part.length
+      }
+    }
+    chunks.delete(path)
+    files.set(path, joined)
+    return joined
+  }
+  const trackChild = (path: string) => {
+    if (path === '/') return
+    const up = parentOf(path)
+    let set = createdChildren.get(up)
+    if (!set) {
+      set = new Set()
+      createdChildren.set(up, set)
+    }
+    set.add(path.slice(up === '/' ? 1 : up.length + 1))
+  }
+  const untrackChild = (path: string) => {
+    if (path === '/') return
+    const up = parentOf(path)
+    const set = createdChildren.get(up)
+    if (!set) return
+    set.delete(path.slice(up === '/' ? 1 : up.length + 1))
+    if (set.size === 0) createdChildren.delete(up)
+  }
   const miss = (set: Set<string>, path: string) => {
     set.add(path)
     missing = true
     return new FsError('EIO', path)
   }
   const hidden = (path: string) => {
-    if (files.has(path) || dirs.has(path)) return false
+    if (hasOwnFile(path) || dirs.has(path)) return false
     for (let at = path; ; at = parentOf(at)) {
       if (gone.has(at)) return true
       if (at === '/') return false
     }
   }
   const kind = (path: string): 'file' | 'directory' | undefined => {
-    if (files.has(path)) return 'file'
+    if (hasOwnFile(path)) return 'file'
     if (dirs.has(path)) return 'directory'
     if (hidden(path)) return undefined
     if (!stats.has(path) && !absent(path)) throw miss(wanted.stat, path)
@@ -816,15 +886,15 @@ export function layered(
   const absent = (path: string): boolean => {
     if (path === '/') return false
     const up = parentOf(path)
-    if (files.has(up)) return true
+    if (hasOwnFile(up)) return true
     if (dirs.has(up)) return false
     if (stats.has(up) && stats.get(up)?.kind !== 'directory') return true
-    const listed = names.get(up)
-    if (listed) return !listed.includes(path.slice(up === '/' ? 1 : up.length + 1))
+    const listed = nameSets.get(up)
+    if (listed) return !listed.has(path.slice(up === '/' ? 1 : up.length + 1))
     return absent(up)
   }
   const read = (path: string) => {
-    const own = files.get(path)
+    const own = materialize(path)
     if (own) return own
     const found = kind(path)
     if (found !== 'file') throw new FsError(found ? 'EISDIR' : 'ENOENT', path)
@@ -841,9 +911,8 @@ export function layered(
       if (!base) throw miss(wanted.list, path)
       for (const name of base) if (!hidden(join(path, name))) listed.add(name)
     }
-    for (const key of [...files.keys(), ...dirs])
-      if (key !== '/' && parentOf(key) === path)
-        listed.add(key.slice(path === '/' ? 1 : path.length + 1))
+    const own = createdChildren.get(path)
+    if (own) for (const name of own) listed.add(name)
     return [...listed].sort()
   }
   const parent = (path: string) => {
@@ -851,7 +920,9 @@ export function layered(
   }
   const remove = (path: string) => {
     files.delete(path)
+    chunks.delete(path)
     dirs.delete(path)
+    untrackChild(path)
     touched.delete(path)
     made.delete(path)
     gone.add(path)
@@ -859,22 +930,37 @@ export function layered(
   const write = (path: string, data: Uint8Array, append?: boolean) => {
     if (kind(path) === 'directory') throw new FsError('EISDIR', path)
     parent(path)
-    const before = append && kind(path) === 'file' ? read(path) : undefined
-    const total = (before ? before.length : 0) + data.length
-    if (options.maxFileBytes !== undefined && total > options.maxFileBytes)
-      throw new FsError('EFBIG', path)
-    const joined = before ? new Uint8Array(total) : data
-    if (before) {
-      joined.set(before)
-      joined.set(data, before.length)
+    if (append && kind(path) === 'file') {
+      const existing = chunks.get(path)
+      const before = existing ? undefined : (files.get(path) ?? read(path))
+      const total = (existing ? existing.total : before!.length) + data.length
+      if (options.maxFileBytes !== undefined && total > options.maxFileBytes)
+        throw new FsError('EFBIG', path)
+      if (existing) {
+        if (data.length) {
+          existing.parts.push(data)
+          existing.total = total
+        }
+      } else {
+        files.delete(path)
+        const parts = before!.length ? [before!] : []
+        if (data.length) parts.push(data)
+        chunks.set(path, { parts, total })
+      }
+    } else {
+      if (options.maxFileBytes !== undefined && data.length > options.maxFileBytes)
+        throw new FsError('EFBIG', path)
+      chunks.delete(path)
+      files.set(path, data)
     }
-    files.set(path, joined)
+    trackChild(path)
     touched.add(path)
   }
   const copy = (from: string, to: string) => {
     if (kind(from) === 'file') return write(to, read(from))
     dirs.add(to)
     made.add(to)
+    trackChild(to)
     for (const name of list(from)) copy(join(from, name), join(to, name))
   }
   const weight = (paths: readonly string[]) =>
@@ -886,6 +972,7 @@ export function layered(
   const keepNames = (path: string, children: string[]) => {
     held += weight(children) - weight(names.get(path) ?? [])
     names.set(path, children)
+    nameSets.set(path, new Set(children))
   }
   const keepBytes = (path: string, data: Uint8Array) => {
     held += data.length - (bytes.get(path)?.length ?? 0)
@@ -952,14 +1039,27 @@ export function layered(
     const pool = pools.find((files) => files.includes(path) && fits(sizeOf(files)))
     return pool ?? [path]
   }
-  const fetchTree = async (path: string): Promise<void> => {
-    const stat = stats.has(path) ? stats.get(path) : await fs.stat(path)
-    keepStat(path, stat ?? null)
-    if (stat?.kind === 'file' && !bytes.has(path)) keepBytes(path, await fs.read(path))
-    if (stat?.kind !== 'directory') return
-    const children = names.get(path) ?? (await fs.list(path))
-    keepNames(path, children)
-    for (const name of children) await fetchTree(join(path, name))
+  const fetchTree = async (root: string): Promise<void> => {
+    let level = [root]
+    while (level.length) {
+      const needStat = level.filter((path) => !stats.has(path))
+      if (needStat.length) {
+        const found = await batchStat(needStat)
+        for (let i = 0; i < needStat.length; i++) keepStat(needStat[i]!, found[i] ?? null)
+      }
+      const needRead = level.filter((path) => stats.get(path)?.kind === 'file' && !bytes.has(path))
+      if (needRead.length) await fetchAll(needRead)
+      const dirsAtLevel = level.filter((path) => stats.get(path)?.kind === 'directory')
+      const needList = dirsAtLevel.filter((path) => !names.has(path))
+      if (needList.length) {
+        const lists = await batchList(needList)
+        for (let i = 0; i < needList.length; i++) keepNames(needList[i]!, lists[i] ?? [])
+      }
+      const next: string[] = []
+      for (const dir of dirsAtLevel)
+        for (const name of names.get(dir) ?? []) next.push(join(dir, name))
+      level = next
+    }
   }
   const fetchAll = async (paths: readonly string[]) => {
     if (!paths.length) return
@@ -981,7 +1081,7 @@ export function layered(
       dirs: [...made].filter((path) => dirs.has(path)),
       files: new Map(
         [...touched].flatMap((path) => {
-          const data = files.get(path)
+          const data = materialize(path)
           return data ? [[path, data] as const] : []
         }),
       ),
@@ -1030,7 +1130,7 @@ export function layered(
       checked()
     },
     hasFile(path: string): boolean | undefined {
-      if (files.has(path)) return true
+      if (hasOwnFile(path)) return true
       if (dirs.has(path) || hidden(path)) return false
       if (stats.has(path)) return stats.get(path)?.kind === 'file'
       if (absent(path)) return false
@@ -1043,6 +1143,7 @@ export function layered(
         parent(path)
         dirs.add(path)
         made.add(path)
+        trackChild(path)
       },
       read,
       remove: (path) => {
@@ -1068,12 +1169,12 @@ export function layered(
       stat: (path) => {
         const found = kind(path)
         if (!found) return null
-        if (files.has(path))
+        if (hasOwnFile(path))
           return {
             kind: 'file',
             mode: 0o644,
             mtime: Date.now(),
-            size: files.get(path)?.length ?? 0,
+            size: ownFileSize(path),
           }
         if (dirs.has(path)) return { kind: 'directory', mode: 0o755, mtime: Date.now(), size: 0 }
         return stats.get(path) ?? null
@@ -1088,6 +1189,8 @@ export function layered(
     reset() {
       missing = false
       files = new Map()
+      chunks = new Map()
+      createdChildren = new Map()
       dirs = new Set()
       gone = new Set()
       touched = new Set()

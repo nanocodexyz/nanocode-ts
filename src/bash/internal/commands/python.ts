@@ -359,6 +359,7 @@ export function pythonCommands(
       resolved && !RustPython.needsImage(resolved) ? undefined : startPreparedData(options)
     const compiled = await modulePromise
     if (!compiled) {
+      dropPreparedData(options, eagerData)
       ctx.stderr.write(NO_MODULE + '\n')
       return 126
     }
@@ -499,8 +500,21 @@ async function packagedData(): Promise<Data | undefined> {
   return fs.promises.readFile(url)
 }
 
+function preparedDataKey(options: PythonOptions): object {
+  return options.data === undefined ? packagedDataKey : (options.data as object)
+}
+
+function dropPreparedData(
+  options: PythonOptions,
+  pending: Promise<RustPython.PreparedImage | undefined> | undefined,
+): void {
+  if (!pending) return
+  const key = preparedDataKey(options)
+  if (preparedDataLoads.get(key) === pending) preparedDataLoads.delete(key)
+}
+
 function startPreparedData(options: PythonOptions): Promise<RustPython.PreparedImage | undefined> {
-  const key = options.data === undefined ? packagedDataKey : (options.data as object)
+  const key = preparedDataKey(options)
   const existing = preparedDataLoads.get(key)
   if (existing) return existing
   const promise = (async () => {
@@ -527,21 +541,29 @@ function rustImage(
   module: WebAssembly.Module,
   prepared?: Promise<RustPython.PreparedImage | undefined>,
 ): Promise<string | undefined> {
-  if (!RustPython.needsImage(module)) return Promise.resolve(undefined)
+  if (!RustPython.needsImage(module)) {
+    dropPreparedData(options, prepared)
+    return Promise.resolve(undefined)
+  }
   let loading = imageLoads.get(module)
   if (!loading) {
     loading = (async () => {
-      const ready = await (prepared ?? startPreparedData(options))
-      if (!ready) return NO_IMAGE
-      await RustPython.provide(module, ready)
-      return undefined
+      const pending = prepared ?? startPreparedData(options)
+      try {
+        const ready = await pending
+        if (!ready) return NO_IMAGE
+        await RustPython.provide(module, ready)
+        return undefined
+      } finally {
+        dropPreparedData(options, pending)
+      }
     })().catch(
       (error: unknown) =>
         NO_IMAGE + ': ' + (error instanceof Error ? error.message : String(error)),
     )
     imageLoads.set(module, loading)
-    void loading.then((failed) => {
-      if (failed) imageLoads.delete(module)
+    void loading.finally(() => {
+      if (imageLoads.get(module) === loading) imageLoads.delete(module)
     })
   }
   return loading
