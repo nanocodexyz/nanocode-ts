@@ -291,6 +291,7 @@ type Subscribing = {
 }
 
 type RunnerRef<E extends App.Env> = {
+  hadRecovery?: boolean | undefined
   abort: AbortController
   attachedHands: Lease.AttachedHand[]
   cancelled: Set<string>
