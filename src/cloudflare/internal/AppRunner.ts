@@ -67,6 +67,7 @@ export type ReadMeta = {
   /** Persisted settled TurnReport JSON when the requested turn has already reached a terminal state. */
   turn_report?: string | undefined
   value_limit: number
+  hadRecovery?: boolean | undefined
   watched: boolean
 }
 
@@ -3179,7 +3180,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (missed === undefined && (!ref.watched || Published.unread(event))) missed = event.seq
       }
       declare()
-      if (!ref.watched) return
+      if (!ref.watched) {
+        if (ref.hadRecovery && events.some((entry) => { let o: unknown = entry.event; if (typeof o === 'string') { try { o = JSON.parse(o) } catch { return false } } const ev = o && typeof o === 'object' && (o as { source?: unknown }).source === 'agent' && (o as { event?: unknown }).event ? (o as { event: Record<string, unknown> }).event : (o as Record<string, unknown> | null); const t = ev?.type; return t === 'tool.result' || t === 'turn.completed' || t === 'assistant.message' || (t === 'model.call.completed' && Number(((ev?.payload as { usage?: { output_tokens?: unknown } } | undefined)?.usage?.output_tokens) ?? 0) > 0) })) {
+          ref.hadRecovery = false
+          enqueuePublished(() => ({ bytes, events }))
+        }
+        return
+      }
       if (missed === undefined) {
         enqueuePublished(() => ({ events, bytes }))
         return
@@ -4885,6 +4892,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       const session = acquired.session
       acquiredSession = session
+      session.ref.hadRecovery = true
       const deferredQueued = acquired.deferredQueued ?? []
       const delivery = attachEventDelivery(session.ref, session.runtime, stub, scope)
       let pending: Awaited<ReturnType<typeof session.runtime.pending>>

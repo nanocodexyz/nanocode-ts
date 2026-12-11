@@ -5,7 +5,10 @@ export type PackedSqlValue = null | number | string | { readonly $b: string }
 
 export type PackedStatement = [string, ...PackedSqlValue[]]
 
-export type PackedSqlRequest = Omit<Lease.transaction.Request, 'statements'> & {
+export type PackedOpenRead = { kind: Lease.OpenRead['kind']; statements: PackedStatement[] }
+
+export type PackedSqlRequest = Omit<Lease.transaction.Request, 'open_reads' | 'statements'> & {
+  open_reads?: PackedOpenRead[] | undefined
   statements: PackedStatement[]
 }
 
@@ -81,23 +84,27 @@ export function unpackSqlValue(value: PackedSqlValue): Contracts.SqlValue {
   return value
 }
 
+function packStatement(statement: Contracts.Statement): PackedStatement {
+  return [statement[0], ...statement.slice(1).map((value) => packSqlValue(value as Contracts.SqlValue))]
+}
+
+function unpackStatement(statement: PackedStatement): Contracts.Statement {
+  return [statement[0], ...statement.slice(1).map((value) => unpackSqlValue(value))]
+}
+
 export function packSqlRequest(request: Lease.transaction.Request): PackedSqlRequest {
   return {
     ...request,
-    statements: request.statements.map((statement) => [
-      statement[0],
-      ...statement.slice(1).map((value) => packSqlValue(value as Contracts.SqlValue)),
-    ]),
+    ...(request.open_reads === undefined ? {} : { open_reads: request.open_reads.map((read) => ({ kind: read.kind, statements: read.statements.map(packStatement) })) }),
+    statements: request.statements.map(packStatement),
   }
 }
 
 export function unpackSqlRequest(request: PackedSqlRequest): Lease.transaction.Request {
   return {
     ...request,
-    statements: request.statements.map((statement) => [
-      statement[0],
-      ...statement.slice(1).map((value) => unpackSqlValue(value)),
-    ]),
+    ...(request.open_reads === undefined ? {} : { open_reads: request.open_reads.map((read) => ({ kind: read.kind, statements: read.statements.map(unpackStatement) })) }),
+    statements: request.statements.map(unpackStatement),
   }
 }
 

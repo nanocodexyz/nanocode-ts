@@ -509,6 +509,7 @@ export function packValue(value: Contracts.SqlValue | ArrayBufferView): PackedVa
 
 function unpackValue(value: PackedValue): Contracts.SqlValue {
   if (value === null || typeof value !== 'object') return value
+  if (typeof value.bytes !== 'string') throw new Error('invalid packed open_reads value')
   const bytes = new Uint8Array(value.bytes.length / 2)
   for (let i = 0; i < bytes.length; i++)
     bytes[i] = Number.parseInt(value.bytes.slice(i * 2, i * 2 + 2), 16)
@@ -541,17 +542,21 @@ export function openReadAhead(
   let gateTableBytes: number | undefined
   const found: ReadAhead[] = []
   const seen: PackedValue[] = []
-  for (const [kind, packedStatements] of JSON.parse(packed) as [
-    Contracts.SqlKind,
-    PackedValue[][],
-  ][]) {
-    const statements = packedStatements.map((statement) => {
-      const [first = null, ...params] = statement
-      let sql: PackedValue = first
-      if (typeof sql === 'number') sql = seen[sql] ?? null
-      else seen.push(sql)
-      return [sql, ...params].map(unpackValue)
-    }) as Contracts.Statement[]
+  let entries: [Contracts.SqlKind, PackedValue[][]][]
+  try { entries = JSON.parse(packed) as [Contracts.SqlKind, PackedValue[][]][] } catch { return [] }
+  for (const [kind, packedStatements] of entries) {
+    let statements: Contracts.Statement[]
+    try {
+      statements = packedStatements.map((statement) => {
+        const [first = null, ...params] = statement
+        let sql: PackedValue = first
+        if (typeof sql === 'number') sql = seen[sql] ?? null
+        else seen.push(sql)
+        return [sql, ...params].map(unpackValue)
+      }) as Contracts.Statement[]
+    } catch {
+      continue
+    }
     const readsGateBodies = statements.some(
       (statement) =>
         typeof statement[0] === 'string' &&
