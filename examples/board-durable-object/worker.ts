@@ -13,7 +13,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import { Board } from 'nanocode-ts'
 import { Sql } from 'nanocode-ts/cloudflare'
-import wasm from 'nanocode-ts/nanocode_wasm.wasm'
+import wasm from 'nanocode-ts/nanocode_board.wasm'
 
 type Env = { BOARD: DurableObjectNamespace<BoardObject> }
 

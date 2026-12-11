@@ -23,8 +23,13 @@ export async function open(state: SessionState, options: open.Options = {}): Pro
 
   if (options.world) await Journal.load(options.world, state)
   const journal = Journal.read(state, options.replicas)
+  const lean =
+    session.code_mode === false &&
+    session.provider === 'claude' &&
+    !session.workspace &&
+    !session.log_query
   const runtime = await AgentRuntime.instantiate(
-    await (options.module ?? Wasm.load)(),
+    await (options.module ?? (lean ? Wasm.gates : Wasm.load))(),
     {
       sole_writer: true,
       transaction: (_kind, _operation, statements, access) => journal.sql.run(statements, access),

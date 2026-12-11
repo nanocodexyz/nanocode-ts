@@ -303,8 +303,8 @@ function retention(retain: Retain) {
 
 async function bundled(): Promise<WebAssembly.Module> {
   const specifier = './vercel/Wasm.js'
-  const wasm = (await import(specifier)) as { load(): Promise<WebAssembly.Module> }
-  return wasm.load()
+  const wasm = (await import(specifier)) as { board(): Promise<WebAssembly.Module> }
+  return wasm.board()
 }
 
 type Sqlite = {

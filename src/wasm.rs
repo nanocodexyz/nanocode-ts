@@ -3191,22 +3191,8 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
         #[cfg(not(nanocode_gates_only))]
         MigrateOneLog {
             #[serde(default)]
-            code_mode: bool,
-            #[serde(default)]
-            merge: bool,
-            #[serde(default)]
             scope: Option<String>,
             session_id: String,
-            #[serde(default)]
-            provider: Option<Provider>,
-            #[serde(default)]
-            placement: bool,
-            #[serde(default)]
-            remerge: bool,
-            #[serde(default)]
-            unfinished: bool,
-            #[serde(default)]
-            workspace: Option<String>,
         },
         Append {
             scope: String,
@@ -3421,17 +3407,9 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
         #[cfg(feature = "full")]
         Cold::HandClosed {} => pending_value(hand::closed()),
         #[cfg(not(nanocode_gates_only))]
-        Cold::MigrateOneLog {
-            code_mode: _,
-            merge: _,
-            scope,
-            session_id,
-            provider: _,
-            placement: _,
-            remerge: _,
-            unfinished: _,
-            workspace: _,
-        } => pending_value(migrate_onelog(scope, session_id)),
+        Cold::MigrateOneLog { scope, session_id } => {
+            pending_value(migrate_onelog(scope, session_id))
+        }
         Cold::Append { scope, events } => {
             pending_value(async move { append(&scope, events).await })
         }

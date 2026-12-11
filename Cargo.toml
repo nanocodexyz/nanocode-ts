@@ -92,9 +92,6 @@ inherits = "wasm"
 [profile.resume]
 inherits = "wasm"
 
-[profile.resume.package.blake3]
-opt-level = 3
-
 [profile.resume.package.memchr]
 opt-level = 3
 
@@ -106,9 +103,6 @@ opt-level = "z"
 
 [profile.gates]
 inherits = "wasm"
-
-[profile.gates.package.blake3]
-opt-level = 3
 
 [profile.gates.package.memchr]
 opt-level = 3
@@ -130,9 +124,6 @@ opt-level = 3
 
 [profile.gates.package.serde_json]
 opt-level = "s"
-
-[profile.wasm.package.blake3]
-opt-level = 3
 
 [profile.wasm.package.djs-core]
 opt-level = 3

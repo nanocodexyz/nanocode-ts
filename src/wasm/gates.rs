@@ -199,11 +199,6 @@ pub fn configure_sole_writer(sole: bool) {
     SOLE.set(sole);
 }
 
-#[cfg(feature = "full")]
-pub(crate) fn reset_store() {
-    STORE.with_borrow_mut(|cached| *cached = None);
-}
-
 pub(crate) async fn store() -> Result<SharedGates, StoreError> {
     if let Some(store) = STORE.with_borrow(Clone::clone) {
         return Ok(store);
