@@ -46,7 +46,6 @@ import {
   snapshotBytes,
   snapshotGates,
   workersAiModel,
-  workspaceShellOverheadBytes,
 } from './SessionOptions.ts'
 
 export type ReadMeta = {
@@ -2134,7 +2133,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
 
     const memoryBudget = runtimeMemoryBudgetBytes
     if (!app.module) throw new Error('App.create requires a WebAssembly module')
-    const runtime = await AgentRuntime.instantiate(app.module, sql, {
+    const runtimeModule = openOptions.readOnly && app.readModule ? app.readModule : app.module
+    const runtime = await AgentRuntime.instantiate(runtimeModule, sql, {
+      ...(app.readModule ? { read_module: app.readModule } : {}),
       ...(app.resumeModule ? { resume_module: app.resumeModule } : {}),
       ...(openOptions.readOnly
         ? {}
