@@ -26,6 +26,7 @@ import {
   isReplayedModelCall,
 } from './CodexCalls.ts'
 import * as IsolateMemory from './IsolateMemory.ts'
+import * as ControlChannel from './ControlChannel.ts'
 import * as Lease from './Lease.ts'
 import * as RemoteSql from './RemoteSql.ts'
 import * as SessionOptions from './SessionOptions.ts'
@@ -317,6 +318,9 @@ type RunnerRef<E extends App.Env> = {
   published: (events: Contracts.LoggedEvent[], bytes: number[]) => void
   turnProgressObserver?: ((events: readonly Contracts.LoggedEvent[]) => void) | undefined
   releaseHands: () => void
+  connectControl?: (() => Promise<ControlChannel.ConnectResult>) | undefined
+  control?: ControlChannel.Channel | undefined
+  onControlPush?: ((frame: ControlChannel.SidebandFrame) => void) | undefined
   remoteSql?: RemoteSql.Host | undefined
   scope: string
   steerAcks: Map<string, number[]>
@@ -980,7 +984,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       ref.childAlarm = true
       Lease.alive(
         await ref.stub.setAlarm({
-          delay_ms: recoveryDelayMs,
+          delay_ms: Math.min(app.recoveryDelayMs ?? recoveryDelayMs, 5_000),
           epoch: ref.epoch,
         }),
       )
@@ -1319,6 +1323,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const reads = readingPromises.get(runtime)
       if (reads && reads.size > 0) await settledWithin(Promise.allSettled(reads))
       try {
+        if (ref.control) {
+          ref.control.close()
+          ref.control = undefined
+        }
         ref.releaseHands()
         await settledWithin(runtime.dispose().catch(() => undefined))
       } finally {
@@ -1340,6 +1348,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (!held) return
     if (expected !== undefined && held !== expected) return
     warm.delete(key)
+    if (held.ref.control) {
+      held.ref.control.close()
+      held.ref.control = undefined
+    }
     const active = driving.get(key)
     if (active && active.runtime === held.runtime) {
       held.ref.releaseHands()
@@ -1938,6 +1950,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             if (after !== null)
               setTimeout(() => {
                 const reason = new Error(`chaos: the runner was reset during ${name}`)
+                if (ref.control) {
+                  ref.control.close()
+                  ref.control = undefined
+                }
                 ref.stub = new Proxy({} as AgentSessionStub, {
                   get: (_, key) => (key === 'then' ? undefined : () => Promise.reject(reason)),
                 })
@@ -2442,7 +2458,38 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (driveEntry.requestId === id && !cancelling.has(id)) void cancelNow(id)
     }
     let heartbeatInFlight = false
+    let rejectStale: ((error: RemoteSql.StaleLeaseError) => void) | undefined
+    const staleMoved = new Promise<never>((_, reject) => {
+      rejectStale = reject
+    })
+    staleMoved.catch(() => undefined)
+    ref.onControlPush = (frame) => {
+      if (frame.deleted) {
+        driveEntry.evicting = true
+        evictNow()
+        return
+      }
+      if (frame.stale !== undefined) {
+        const err = new RemoteSql.StaleLeaseError({ current: frame.stale, epoch: ref.epoch })
+        if (!ref.abort.signal.aborted) ref.abort.abort(err)
+        rejectStale?.(err)
+        return
+      }
+      if (
+        frame.cancelled?.includes(driveEntry.requestId) &&
+        !cancelling.has(driveEntry.requestId)
+      ) {
+        void cancelNow(driveEntry.requestId)
+      }
+    }
+    if (!ref.control?.connected) void ref.connectControl?.()
     const sendHeartbeat = (id: string) => {
+      if (ref.control?.heartbeat(id, ref.handVersion)) {
+        const now = Date.now()
+        driveEntry.lastHeartbeatAt = now
+        driveEntry.lastProgressAt = now
+        return
+      }
       if (!ref.stub.heartbeat || heartbeatInFlight) return
       heartbeatInFlight = true
       void ref.stub
@@ -2492,6 +2539,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (released) return
       released = true
       if (heartbeat !== undefined) clearInterval(heartbeat)
+      ref.onControlPush = undefined
+      if (ref.control) {
+        ref.control.close()
+        ref.control = undefined
+      }
       if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
       syncActive(activeKey)
       ref.current = undefined
@@ -2556,7 +2608,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     try {
       for (;;) {
         driveEntry.lastProgressAt = Date.now()
-        if (driveEntry.evicting || ref.abort.signal.aborted) throw new Error('session evicted')
+        if (driveEntry.evicting || ref.abort.signal.aborted) {
+          if (ref.abort.signal.reason instanceof RemoteSql.StaleLeaseError)
+            throw ref.abort.signal.reason
+          throw new Error('session evicted')
+        }
         if (slice && sliceSteps > 0 && Date.now() - sliceStartedAt >= slice.maxDurationMs) {
           slice.yielded = true
           break
@@ -2605,7 +2661,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         await syncHands(runtime, ref, scope)
         let driven: Contracts.Driven
         try {
-          driven = await runtime.drive(activeId)
+          driven = await Promise.race([runtime.drive(activeId), staleMoved])
         } catch (error) {
           if (zeroOutputAborted) {
             const report = await failTurnCleanly({
@@ -3012,7 +3068,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       deliverChain = deliverChain
         .then(async () => {
           if (!ref.watched || ref.abort.signal.aborted) return
-          const res = await stub.deliverEvents({ epoch: ref.epoch, live: batch, scope })
+          const res = ref.control
+            ? await ref.control.deliverEvents({ epoch: ref.epoch, live: batch, scope }, ref.watched)
+            : await stub.deliverEvents({ epoch: ref.epoch, live: batch, scope })
           if (res.kind === 'delivered') {
             ref.watched = res.watched
             declare()
@@ -3033,12 +3091,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           if (ref.abort.signal.aborted) return
           const { events, bytes } = await load()
           if (events.length === 0 || ref.abort.signal.aborted) return
-          const res = await stub.deliverEvents({
-            epoch: ref.epoch,
-            published: events,
-            published_bytes: bytes,
-            scope,
-          })
+          const res = ref.control
+            ? await ref.control.deliverEvents(
+                {
+                  epoch: ref.epoch,
+                  published: events,
+                  published_bytes: bytes,
+                  scope,
+                },
+                ref.watched,
+              )
+            : await stub.deliverEvents({
+                epoch: ref.epoch,
+                published: events,
+                published_bytes: bytes,
+                scope,
+              })
           if (res.kind === 'delivered') {
             ref.watched = res.watched
             declare()
@@ -3246,6 +3314,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (
       existing &&
       !acquireOptions.forceBegin &&
+      !acquireOptions.ifIdle &&
+      acquireOptions.child === undefined &&
       input.hand === undefined &&
       !keepsCrossRequestIo(existing) &&
       existing.runtime.reusable &&
@@ -3253,6 +3323,82 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ) {
       const boundError = validateImmutableBindings(existing.metadata, true, input, descriptor)
       if (boundError) return { error: boundError }
+      shapeTurn(descriptor, input)
+      if (
+        descriptor.max_output_tokens === undefined &&
+        existing.metadata.max_output_tokens !== undefined
+      ) {
+        const boundMax = Number(existing.metadata.max_output_tokens)
+        if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
+      }
+      const warmBoundThinking =
+        typeof existing.metadata.thinking === 'string' &&
+        thinkingLevels.includes(existing.metadata.thinking as Contracts.Thinking)
+          ? (existing.metadata.thinking as Contracts.Thinking)
+          : undefined
+      const warmEffectiveThinking =
+        typeof input.thinking === 'string' &&
+        thinkingLevels.includes(input.thinking as Contracts.Thinking)
+          ? (input.thinking as Contracts.Thinking)
+          : undefined
+      descriptor.thinking = warmEffectiveThinking ?? warmBoundThinking
+      descriptor.web_search = input.web_search as boolean | undefined
+      descriptor.project_instructions =
+        (input.project_instructions as string | undefined) || undefined
+      const warmProvider = descriptor.provider ?? 'claude'
+      const warmModel = descriptor.model ?? defaultModel(env, warmProvider)
+      if (
+        existing.configKey ===
+        configDigest(descriptor, warmProvider, warmModel, existing.attachedHands)
+      ) {
+        const warmSub = subscribing(descriptor, input, env)
+        await resolveSubscription(
+          descriptor,
+          warmProvider,
+          descriptor.model,
+          descriptor.payer,
+          env,
+          warmSub,
+        )
+        if (!subscribes && Contracts.wireProvider(warmProvider, descriptor.model) === 'codex')
+          descriptor.subscription = descriptor.codex_subscription ?? true
+        descriptor.subscription = served(
+          warmProvider,
+          descriptor.model,
+          descriptor.subscription,
+          descriptor.payer,
+        )
+        if (descriptor.payer === 'plan' && !descriptor.subscription)
+          return {
+            error: json({ error: 'no active subscription for this model' }, 402),
+          }
+        existing.ref.abort = new AbortController()
+        existing.ref.env = env
+        existing.ref.stub = stub
+        if (existing.ref.control) {
+          existing.ref.control.close()
+          existing.ref.control = undefined
+        }
+        const ctrlStatus = existing.ref.connectControl
+          ? await existing.ref.connectControl()
+          : 'unavailable'
+        if (ctrlStatus === 'deleted') {
+          await evict(key, existing)
+          throw new Lease.DeletedError()
+        }
+        if (ctrlStatus === 'stale') {
+          await evict(key, existing)
+        } else {
+          if (descriptor.thinking !== undefined) {
+            const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
+            if (thinkingError) return { error: thinkingError }
+          }
+          existing.ref.descriptor = descriptor
+          existing.lastUsedAt = Date.now()
+          if (acquireOptions.active) beginUse(key, existing)
+          return { session: existing }
+        }
+      }
     }
 
     const started = subscribing(descriptor, input, env)
@@ -3406,7 +3552,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               app.remoteTimeoutMs ?? remoteTimeoutMs,
               {
                 epoch: begun.epoch,
-                heartbeatMs: Math.max(25, Math.floor(recoveryDelayMs / 2)),
+                heartbeatMs: Math.max(25, Math.floor(effectiveRecoveryDelayMs / 2)),
               },
             )
       const attachedHands = attached.hands
@@ -3533,13 +3679,47 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         watched: begun.sideband?.watched ?? false,
       }
 
-      const remoteSql = RemoteSql.create(() => ref.stub, {
-        epoch: begun.epoch,
-        freshGates: begun.fresh_gates,
-        onSideband: (sideband) => applySideband(ref, sideband),
-        readAhead: begun.read_ahead,
-        valueLimit: begun.value_limit,
-      })
+      const openControl = () => {
+        if (ref.control) return ref.control
+        const channel = ControlChannel.create(() => ref.stub, {
+          epoch: begun.epoch,
+          onSideband: (frame) => {
+            if (frame.deleted) {
+              ref.abort.abort(
+                new RemoteSql.StaleLeaseError({ current: 0, deleted: true, epoch: ref.epoch }),
+              )
+            } else if (frame.stale !== undefined) {
+              ref.abort.abort(
+                new RemoteSql.StaleLeaseError({ current: frame.stale, epoch: ref.epoch }),
+              )
+            }
+            if (frame.watched !== undefined) ref.watched = frame.watched
+            if (frame.hand_version !== undefined && frame.hand_version > ref.handVersion) {
+              ref.handVersion = frame.hand_version
+              void ref.syncHands?.()
+            }
+            if (frame.cancelled?.length) {
+              for (const id of frame.cancelled) ref.cancelled.add(id)
+            }
+            ref.onControlPush?.(frame)
+          },
+        })
+        ref.control = channel
+        return channel
+      }
+      ref.connectControl = () => openControl().connect()
+      const remoteSql = RemoteSql.create(
+        () => ({
+          sqlTransaction: (req) => openControl().sqlTransaction(req),
+        }),
+        {
+          epoch: begun.epoch,
+          freshGates: begun.fresh_gates,
+          onSideband: (sideband) => applySideband(ref, sideband),
+          readAhead: begun.read_ahead,
+          valueLimit: begun.value_limit,
+        },
+      )
       ref.remoteSql = remoteSql
 
       if (!initialized) {
@@ -3774,7 +3954,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (prep.submitted!.submitted === 'accepted') {
       const queued = Lease.alive(
         await stub.enqueueTurn({
-          alarm_ms: recoveryDelayMs,
+          alarm_ms: effectiveRecoveryDelayMs,
           bind: metadataBindEntries(scope, descriptor),
           epoch: session.epoch,
           input: body,
@@ -4118,7 +4298,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               (input.project_instructions as string | undefined) || undefined
             const queued = Lease.alive(
               await stub.enqueueTurn({
-                alarm_ms: Math.min(recoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500)),
+                alarm_ms: Math.min(
+                  effectiveRecoveryDelayMs,
+                  1_000 + Math.floor(Math.random() * 1_500),
+                ),
                 bind: metadataBindEntries(scope, descriptor),
                 epoch: begun.epoch,
                 input: body,
@@ -4221,7 +4404,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             if (unfinished) {
               const queued = Lease.alive(
                 await stub.enqueueTurn({
-                  alarm_ms: recoveryDelayMs,
+                  alarm_ms: effectiveRecoveryDelayMs,
                   bind: metadataBindEntries(scope, descriptor),
                   epoch: session.epoch,
                   input: body,
