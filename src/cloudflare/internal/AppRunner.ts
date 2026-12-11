@@ -165,6 +165,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
     scope: string
   }): Promise<Lease.Deleted | Lease.Stale | { kind: 'saved' }>
   saveTurnReport?(request: {
+    clear_cancelled?: boolean | undefined
     epoch?: number | undefined
     report: string
     request_id: string
@@ -253,6 +254,8 @@ type ActiveDrive = {
   hasHeartbeat: boolean
   lastHeartbeatAt: number
   lastProgressAt: number
+  onCancel: (id: string) => void
+  onEvict: () => void
   release: () => void
   requestId: string
   runtime: AgentRuntime.AgentRuntime
@@ -873,6 +876,9 @@ export function configDigest(
 export function create<E extends App.Env>(options: create.Options<E>): create.ReturnType<E> {
   const app = options.app
   const valueLimit = options.valueLimit
+  const hasLocalWorkspace = app.workspace !== false && !app.workspace?.sandbox
+  const subscriptionCache = new Map<string, { at: number; value: boolean }>()
+  const subscriptionCacheTtlMs = 60_000
   const isolateBudget = app.isolateMemoryBudgetBytes ?? isolateMemoryBudgetBytes
   const maxConcurrentActive = app.maxConcurrentActiveRuntimes ?? maxConcurrentActiveRuntimes
   const isolateSoftBudget = Math.floor(isolateBudget * 0.75)
@@ -1364,6 +1370,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (options?.deferActive && active && active.runtime === held.runtime) {
         warm.delete(key)
         active.evicting = true
+        active.onEvict()
         deferred.push([key, active])
         continue
       }
@@ -1373,6 +1380,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       for (const [key, active] of driving) {
         if (key.startsWith(prefix)) {
           active.evicting = true
+          active.onEvict()
           if (!deferred.some(([, entry]) => entry === active)) deferred.push([key, active])
         }
       }
@@ -1435,6 +1443,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function persistTurnReport(persistOptions: {
+    clearCancelled?: boolean | undefined
     env: E
     epoch?: number | undefined
     ref: RunnerRef<E>
@@ -1462,6 +1471,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (encoder.encode(serialized).byteLength > valueLimit) return
     await ref.stub
       .saveTurnReport({
+        ...(persistOptions.clearCancelled ? { clear_cancelled: true } : {}),
         ...(epoch === undefined ? {} : { epoch }),
         report: serialized,
         request_id: requestId,
@@ -1668,6 +1678,46 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
   }
 
+  function subscriptionCacheKey(
+    accountId: string,
+    wireProvider: string,
+    model: string | undefined,
+  ): string {
+    return accountId + ':' + wireProvider + ':' + (model ?? '')
+  }
+
+  function cachedSubscription(
+    accountId: string,
+    wireProvider: string,
+    model: string | undefined,
+  ): boolean | undefined {
+    const key = subscriptionCacheKey(accountId, wireProvider, model)
+    const hit = subscriptionCache.get(key)
+    if (!hit) return undefined
+    if (Date.now() - hit.at >= subscriptionCacheTtlMs) {
+      subscriptionCache.delete(key)
+      return undefined
+    }
+    return hit.value
+  }
+
+  function rememberSubscription(
+    accountId: string,
+    wireProvider: string,
+    model: string | undefined,
+    value: boolean,
+  ): boolean {
+    if (subscriptionCache.size >= 256) {
+      const oldest = subscriptionCache.keys().next().value
+      if (oldest !== undefined) subscriptionCache.delete(oldest)
+    }
+    subscriptionCache.set(subscriptionCacheKey(accountId, wireProvider, model), {
+      at: Date.now(),
+      value,
+    })
+    return value
+  }
+
   function subscribing(
     descriptor: App.SessionDescriptor,
     input: Record<string, unknown>,
@@ -1678,8 +1728,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const model = (input.model as string | undefined) ?? descriptor.model
     const wireProvider = Contracts.wireProvider(provider, model)
     const payer = (input.payer as Contracts.Payer | undefined) ?? descriptor.payer
-    if (!subscribes || payer === 'deployment' || payer === 'wallet') return undefined
-    const result = Promise.resolve(subscribes(descriptor.account_id, env, wireProvider, model))
+    if (
+      !subscribes ||
+      descriptor.account_id === 'public' ||
+      payer === 'deployment' ||
+      payer === 'wallet'
+    )
+      return undefined
+    const hit = cachedSubscription(descriptor.account_id, wireProvider, model)
+    if (hit !== undefined) return { model, provider: wireProvider, result: Promise.resolve(hit) }
+    const result = Promise.resolve(
+      subscribes(descriptor.account_id, env, wireProvider, model),
+    ).then((value) => rememberSubscription(descriptor.account_id, wireProvider, model, value))
     result.catch(() => undefined)
     return { model, provider: wireProvider, result }
   }
@@ -1692,12 +1752,26 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     env: E,
     started?: Subscribing,
   ): Promise<void> {
-    if (!subscribes || payer === 'deployment' || payer === 'wallet') return
+    if (
+      !subscribes ||
+      descriptor.account_id === 'public' ||
+      payer === 'deployment' ||
+      payer === 'wallet'
+    )
+      return
     const wireProvider = Contracts.wireProvider(provider, model)
+    const cached = cachedSubscription(descriptor.account_id, wireProvider, model)
     const result =
       started?.provider === wireProvider && started.model === model
         ? await started.result
-        : await subscribes(descriptor.account_id, env, wireProvider, model)
+        : cached !== undefined
+          ? cached
+          : rememberSubscription(
+              descriptor.account_id,
+              wireProvider,
+              model,
+              await subscribes(descriptor.account_id, env, wireProvider, model),
+            )
     if (wireProvider === 'codex') descriptor.codex_subscription = result
     descriptor.subscription = result
   }
@@ -2312,6 +2386,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       hasHeartbeat: Boolean(ref.stub.heartbeat),
       lastHeartbeatAt: startedAt,
       lastProgressAt: startedAt,
+      onCancel: () => {},
+      onEvict: () => {},
       release: () => {},
       requestId,
       runtime,
@@ -2354,19 +2430,20 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         driveEntry.evictApplied = true
       })
     }
-    const cancelPoll = setInterval(() => {
+    driveEntry.onEvict = () => {
+      evictNow()
+    }
+    driveEntry.onCancel = (id: string) => {
       if (driveEntry.evicting) {
         evictNow()
         return
       }
-      const id = driveEntry.requestId
-      if (driveEntry.cancelRequested.has(id) && !cancelling.has(id)) void cancelNow(id)
-    }, 5)
-    if (typeof (cancelPoll as unknown as { unref?: () => void }).unref === 'function') {
-      ;(cancelPoll as unknown as { unref: () => void }).unref()
+      if (driveEntry.requestId === id && !cancelling.has(id)) void cancelNow(id)
     }
+    let heartbeatInFlight = false
     const sendHeartbeat = (id: string) => {
-      if (!ref.stub.heartbeat) return
+      if (!ref.stub.heartbeat || heartbeatInFlight) return
+      heartbeatInFlight = true
       void ref.stub
         .heartbeat({ epoch: ref.epoch, request_id: id })
         .then(async (found) => {
@@ -2397,6 +2474,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             evictNow()
           }
         })
+        .finally(() => {
+          heartbeatInFlight = false
+        })
     }
     const heartbeat = ref.stub.heartbeat
       ? setInterval(() => {
@@ -2410,7 +2490,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const releaseDrive = () => {
       if (released) return
       released = true
-      clearInterval(cancelPoll)
       if (heartbeat !== undefined) clearInterval(heartbeat)
       if (driving.get(activeKey) === driveEntry) driving.delete(activeKey)
       syncActive(activeKey)
@@ -2566,7 +2645,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (unhandledSteers.length > 0) ref.pendingSteers.unshift(...unhandledSteers)
         if (driven.finished) await ackFinished(ref, activeId)
         if (driven.finished) {
+          const wasCancelled = ref.cancelled.delete(activeId)
           await persistTurnReport({
+            ...(wasCancelled ? { clearCancelled: true } : {}),
             env: ref.env,
             epoch: ref.epoch,
             ref,
@@ -2575,12 +2656,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             scope,
             sessionId,
           })
-        }
-        if (driven.finished && ref.cancelled.has(activeId)) {
-          ref.cancelled.delete(activeId)
-          await ref.stub
-            .clearCancelled({ epoch: ref.epoch, request_id: activeId })
-            .catch(() => undefined)
+          if (wasCancelled && !ref.stub.saveTurnReport) {
+            await ref.stub
+              .clearCancelled({ epoch: ref.epoch, request_id: activeId })
+              .catch(() => undefined)
+          }
         }
 
         if (driven.retry) throw new Error('turn requires reopen')
@@ -2663,11 +2743,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (driveEntry.evicting) {
         await retireRuntime(ref, runtime)
       }
-      if (warm.size > defaultMaxWarmSessions || app.workspace !== false) {
-        void evictOldest(
-          runtimeMemoryBudgetBytes,
-          app.workspace === false ? defaultMaxWarmSessions : 1,
-        )
+      if (warm.size > defaultMaxWarmSessions || hasLocalWorkspace) {
+        void evictOldest(runtimeMemoryBudgetBytes, hasLocalWorkspace ? 1 : defaultMaxWarmSessions)
       }
     }
   }
@@ -2880,8 +2957,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let lastHeartbeat = Date.now()
     let hands = attached
     let version = initialVersion
+    let delayMs = 50
     while (!hands.some((entry) => entry.hand === hand) && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 50))
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      await new Promise((resolve) => setTimeout(resolve, Math.min(delayMs, remaining)))
+      delayMs = Math.min(delayMs * 2, 1_000)
       if (lease && Date.now() - lastHeartbeat >= lease.heartbeatMs) {
         lastHeartbeat = Date.now()
         await stub.heartbeat?.({ epoch: lease.epoch }).catch(() => undefined)
@@ -2908,9 +2989,36 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let sideChain = Promise.resolve()
     let missed: number | undefined
     let seen = 0
+    let pendingLive: Contracts.LoggedEvent[] = []
+    let pendingLiveBytes = 0
+    let liveTimer: ReturnType<typeof setTimeout> | undefined
+    const liveFlushMs = 100
+    const liveFlushBytes = 16_384
 
     const declare = () => runtime.reads(extra?.reads ?? (ref.watched ? 'all' : runnerReads))
     declare()
+
+    const drainLive = () => {
+      if (liveTimer !== undefined) {
+        clearTimeout(liveTimer)
+        liveTimer = undefined
+      }
+      if (pendingLive.length === 0) return
+      const batch = pendingLive
+      pendingLive = []
+      pendingLiveBytes = 0
+      if (!ref.watched || ref.abort.signal.aborted) return
+      deliverChain = deliverChain
+        .then(async () => {
+          if (!ref.watched || ref.abort.signal.aborted) return
+          const res = await stub.deliverEvents({ epoch: ref.epoch, live: batch, scope })
+          if (res.kind === 'delivered') {
+            ref.watched = res.watched
+            declare()
+          }
+        })
+        .catch(() => undefined)
+    }
 
     const enqueuePublished = (
       load: () =>
@@ -2918,6 +3026,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         | Promise<{ events: Contracts.LoggedEvent[]; bytes: number[] }>,
     ) => {
       if (ref.abort.signal.aborted) return
+      drainLive()
       deliverChain = deliverChain
         .then(async () => {
           if (ref.abort.signal.aborted) return
@@ -3021,18 +3130,26 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ref.live = (events) => {
       captureRunConfig(ref, events)
       extra?.onLive?.(events)
-      if (ref.watched && !ref.abort.signal.aborted) {
-        void stub
-          .deliverEvents({ epoch: ref.epoch, live: events, scope })
-          .then((res) => {
-            if (res.kind === 'delivered') ref.watched = res.watched
-          })
-          .catch(() => undefined)
+      if (!ref.watched || ref.abort.signal.aborted || events.length === 0) return
+      for (const event of events) {
+        pendingLive.push(event)
+        pendingLiveBytes += JSON.stringify(event.event).length
+      }
+      if (pendingLiveBytes >= liveFlushBytes) {
+        drainLive()
+        return
+      }
+      if (liveTimer === undefined) {
+        liveTimer = setTimeout(drainLive, liveFlushMs)
+        if (typeof (liveTimer as unknown as { unref?: () => void }).unref === 'function') {
+          ;(liveTimer as unknown as { unref: () => void }).unref()
+        }
       }
     }
 
     return {
       flush: async () => {
+        drainLive()
         if (ref.watched && missed !== undefined) catchUp(missed, seen, [], [])
         missed = undefined
         await Promise.all([deliverChain, sideChain])
@@ -3166,7 +3283,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         reservation = await IsolateMemory.admit({
           budgetBytes: isolateBudget,
           child: acquireOptions.child !== undefined,
-          hasWorkspace: app.workspace !== false,
+          hasWorkspace: hasLocalWorkspace,
           maxActive: maxConcurrentActive,
           waitMs: acquireOptions.admitWaitMs ?? 50,
         })
@@ -3357,7 +3474,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         reservation = await IsolateMemory.admit({
           budgetBytes: isolateBudget,
           child: acquireOptions.child !== undefined,
-          hasWorkspace: app.workspace !== false,
+          hasWorkspace: hasLocalWorkspace,
           maxActive: maxConcurrentActive,
           waitMs: acquireOptions.admitWaitMs ?? 50,
         })
@@ -3478,7 +3595,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             runtimeIsolateIds.delete(runtime)
             IsolateMemory.unregister(isolateId)
           },
-          hasWorkspace: app.workspace !== false,
+          hasWorkspace: hasLocalWorkspace,
           lastUsedAt: () => sessionRef?.lastUsedAt ?? 0,
           memoryBytes: () => runtime.memoryBytes,
         },
@@ -4518,9 +4635,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const reservation = await IsolateMemory.admit({
         budgetBytes: isolateBudget,
         child: false,
-        hasWorkspace: app.workspace !== false,
+        hasWorkspace: hasLocalWorkspace,
         maxActive: maxConcurrentActive,
-        waitMs: app.workspace !== false ? 150 : 0,
+        waitMs: hasLocalWorkspace ? 150 : 0,
       })
       return { admitted: true, reservation }
     } catch (error) {
@@ -5122,6 +5239,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const result = Lease.alive(await stub.cancelTurn({ request_id: requestId, scope }))
     if (active && active.requestId === requestId) {
       active.cancelRequested.add(requestId)
+      active.onCancel(requestId)
       for (
         let wait = 0;
         wait < 40 &&
@@ -5259,7 +5377,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     const key = warmKey(params.account, params.name, scope)
     const held = warm.get(key)
     const begun = Lease.alive(
-      await stub.begin({ ...(held ? { reuse_epoch: held.epoch } : {}), scope }),
+      await stub.begin({ if_idle: true, ...(held ? { reuse_epoch: held.epoch } : {}), scope }),
     )
     if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
     const remoteSql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })

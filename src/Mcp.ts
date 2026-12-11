@@ -40,8 +40,6 @@ const listings = new Map<string, Listing>()
 
 const refreshing = new Set<string>()
 
-const reads = new Map<string, Promise<string | null | undefined>>()
-
 function key(endpoint: string) {
   const url = new URL(endpoint)
   return url.origin + url.pathname
@@ -108,9 +106,7 @@ function read(store: Contracts.McpStore, url: string) {
 }
 
 async function stored(store: Contracts.McpStore, url: string, stale: number) {
-  const started = reads.get(url)
-  reads.delete(url)
-  const value = await (started ?? read(store, url))
+  const value = await read(store, url)
   if (!value) return undefined
 
   const parsed = (() => {
@@ -158,7 +154,16 @@ export function prefetch(store: Contracts.McpStore, servers: readonly Contracts.
     )
     if (server.bearer_token) headers.push(['authorization', `Bearer ${server.bearer_token}`])
     const url = listingKey(server.url, headers)
-    if (!listings.has(url) && !reads.has(url)) reads.set(url, read(store, url))
+    if (listings.has(url)) continue
+    void read(store, url).then((value) => {
+      if (!value || listings.has(url)) return
+      try {
+        const parsed = JSON.parse(value) as Stored
+        if (parsed && Array.isArray(parsed.tools) && typeof parsed.at === 'number') {
+          listings.set(url, { at: parsed.at, init: parsed.init, tools: parsed.tools })
+        }
+      } catch {}
+    })
   }
 }
 

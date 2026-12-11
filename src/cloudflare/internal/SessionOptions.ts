@@ -90,7 +90,7 @@ export const finishLevers = [
 
 const cellInterruptChecks = 500
 
-export const recoveryDelayMs = 5_000
+export const recoveryDelayMs = 30_000
 export const eventPageDefaultBytes = 2 * 1024 * 1024
 export const eventPageMaxBytes = 16 * 1024 * 1024
 export const eventPageSize = 128

@@ -912,7 +912,10 @@ export function compose<E extends Env>(
             stub: this,
           })
           if (this.deleted) return
-          if (state === 'busy') await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
+          if (state === 'busy') {
+            restoreFailures()
+            await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
+          }
         } catch {
           if (!this.deleted) await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
           state = 'busy'
@@ -1845,6 +1848,7 @@ export function compose<E extends Env>(
     }
 
     async saveTurnReport(request: {
+      clear_cancelled?: boolean | undefined
       epoch?: number | undefined
       report: string
       request_id: string
@@ -1868,6 +1872,13 @@ export function compose<E extends Env>(
           this.metadata.delete('recovery_failures')
           if (this.metadata.get('active_request_id') === request.request_id)
             this.metadata.delete('active_request_id')
+          if (request.clear_cancelled && this.tables.has('cancelled_turns')) {
+            this.ctx.storage.sql.exec(
+              'DELETE FROM cancelled_turns WHERE scope = ? AND request_id = ?',
+              request.scope,
+              request.request_id,
+            )
+          }
           if (this.leaseRequestId === request.request_id) {
             this.leaseRequestId = null
             if (!this.hasRows('pending_turns')) {
@@ -2075,6 +2086,33 @@ export function compose<E extends Env>(
             this.leaseActiveAt !== null
           ) {
             this.touchLeaseActive(request.epoch)
+          }
+          if (request.turn_report !== undefined) {
+            const report = request.turn_report
+            this.ensureTable('turn_reports')
+            this.ctx.storage.sql.exec(
+              'INSERT INTO turn_reports (scope, request_id, report) VALUES (?, ?, ?) ON CONFLICT(scope, request_id) DO UPDATE SET report = excluded.report',
+              report.scope,
+              report.request_id,
+              report.report,
+            )
+            this.metadata.delete('recovery_failures')
+            if (this.metadata.get('active_request_id') === report.request_id)
+              this.metadata.delete('active_request_id')
+            if (this.leaseRequestId === report.request_id) {
+              this.leaseRequestId = null
+              if (!this.hasRows('pending_turns')) {
+                this.leaseActiveAt = null
+                this.leaseHeartbeatAt = null
+              }
+            }
+          }
+          if (request.clear_cancelled !== undefined && this.tables.has('cancelled_turns')) {
+            this.ctx.storage.sql.exec(
+              'DELETE FROM cancelled_turns WHERE scope = ? AND request_id = ?',
+              ownerScope,
+              request.clear_cancelled,
+            )
           }
           if (!this.deleted) {
             if (request.alarm_ms === null) void this.releaseAlarm().catch(() => undefined)
@@ -3540,7 +3578,15 @@ export function compose<E extends Env>(
           }
           try {
             const state = await work()
-            await writeChunk('data: ' + JSON.stringify({ dispatched: true, state }) + '\n\n')
+            await writeChunk(
+              'data: ' +
+                JSON.stringify({
+                  ...(state === 'busy' ? { busy_active: true } : {}),
+                  dispatched: true,
+                  state,
+                }) +
+                '\n\n',
+            )
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
             await writeChunk(

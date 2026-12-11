@@ -5,9 +5,11 @@ import * as Lease from './Lease.ts'
 export type CommitOptions = {
   alarm_ms?: number | null | undefined
   bind?: Record<string, string> | undefined
+  clear_cancelled?: string | undefined
   clear_pending_turn?: string | undefined
   session_id?: string | undefined
   set_metadata?: Record<string, string> | undefined
+  turn_report?: { report: string; request_id: string; scope: string } | undefined
 }
 
 export type Host = Contracts.SqlHost & {
@@ -123,7 +125,11 @@ export function create(
         ...(access === undefined ? {} : { access }),
         ...(alarmMs === undefined ? {} : { alarm_ms: alarmMs }),
         ...(attached?.bind === undefined ? {} : { bind: attached.bind }),
+        ...(attached?.clear_cancelled === undefined
+          ? {}
+          : { clear_cancelled: attached.clear_cancelled }),
         ...(clearPending === undefined ? {} : { clear_pending_turn: clearPending }),
+        ...(attached?.turn_report === undefined ? {} : { turn_report: attached.turn_report }),
         epoch: options.epoch,
         kind,
         ...(openReads === undefined ? {} : { open_reads: openReads }),

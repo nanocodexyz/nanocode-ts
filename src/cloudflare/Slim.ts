@@ -2,6 +2,7 @@ import { WorkerEntrypoint } from 'cloudflare:workers'
 import * as App from './App.ts'
 import type * as Objects from './Objects.ts'
 import * as AppRunner from './internal/AppRunner.ts'
+import * as IsolateMemory from './internal/IsolateMemory.ts'
 
 export * from './App.ts'
 export * as Forward from './Forward.ts'
@@ -34,7 +35,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     async resume(call: Objects.Call): Promise<'busy' | 'done'> {
       let state: 'busy' | 'done' = 'done'
       try {
-        state = await runner.resumeSession(this.env, params(this.env, call))
+        state = await runner.resumeSession(
+          this.env,
+          params(this.env, call),
+          {},
+          { maxDurationMs: options.recoverSliceMs ?? 20_000 },
+        )
+      } catch (error) {
+        if (error instanceof IsolateMemory.CapacityError) {
+          state = 'busy'
+          return state
+        }
+        throw error
       } finally {
         if (state !== 'busy') await runner.evict(call.account, call.name)
       }
