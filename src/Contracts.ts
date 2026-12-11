@@ -535,6 +535,7 @@ export type EngineHost = {
   sqlSync?(request: Uint8Array, body: Uint8Array): Uint8Array | null
   wakeSync?(): void
   httpCloseSync?(bodyId: number): void
+  httpReadSync?(bodyId: number): Uint8Array | null | undefined
 }
 
 export type EngineCall = 'command' | 'complete' | 'complete_bytes'

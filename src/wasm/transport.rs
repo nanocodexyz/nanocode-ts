@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::bridge::{
-    PushedBody, Reply, call_with, call_with_body_ref, request_with, request_with_body_ref, settle,
+    BinaryBody, OpTag, PushedBody, Reply, call_with, call_with_body_ref, settle, start_binary_body,
 };
 
 #[derive(Clone, Copy)]
@@ -204,19 +204,59 @@ struct HttpAbortOp<'a> {
     message: &'a str,
 }
 
-#[derive(Serialize)]
 struct HttpStart<'a> {
-    op: &'static str,
-    provider: Option<&'static str>,
     endpoint: &'a str,
-    method: &'a str,
     headers: &'a [(&'a str, &'a str)],
-    origin: Option<&'a str>,
-    subagent: &'a Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    upload: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     length: Option<u64>,
+    method: &'a str,
+    origin: Option<&'a str>,
+    provider: Option<&'static str>,
+    subagent: Option<&'a [u8]>,
+    upload: Option<u32>,
+}
+
+impl HttpStart<'_> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let flags = u8::from(self.provider.is_some())
+            | u8::from(self.origin.is_some()) << 1
+            | u8::from(self.subagent.is_some()) << 2
+            | u8::from(self.upload.is_some()) << 3
+            | u8::from(self.length.is_some()) << 4;
+        out.extend_from_slice(&(OpTag::HttpStart as u16).to_le_bytes());
+        out.push(flags);
+        if let Some(provider) = self.provider {
+            put_short(out, provider.as_bytes());
+        }
+        put_short(out, self.method.as_bytes());
+        put_long(out, self.endpoint.as_bytes());
+        out.extend_from_slice(&(self.headers.len() as u32).to_le_bytes());
+        for (name, value) in self.headers {
+            put_short(out, name.as_bytes());
+            put_long(out, value.as_bytes());
+        }
+        if let Some(origin) = self.origin {
+            put_long(out, origin.as_bytes());
+        }
+        if let Some(subagent) = self.subagent {
+            put_long(out, subagent);
+        }
+        if let Some(upload) = self.upload {
+            out.extend_from_slice(&upload.to_le_bytes());
+        }
+        if let Some(length) = self.length {
+            out.extend_from_slice(&length.to_le_bytes());
+        }
+    }
+}
+
+fn put_short(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn put_long(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
 }
 
 async fn upload_body(upload: u32, body: RequestBody) {
@@ -283,24 +323,28 @@ impl Sender for WorkerTransport {
                 url,
             } = request;
             let origin = origin::current();
-            let subagent = subagent().await;
+            let subagent = subagent()
+                .await
+                .map(|value| serde_json::to_vec(&value))
+                .transpose()
+                .map_err(layer_error)?;
             let pairs = header_pairs(&headers).map_err(layer_error)?;
             let started = match body.as_bytes().cloned() {
                 Some(bytes) => {
                     drop(body);
                     let start = HttpStart {
-                        op: "http_start",
-                        provider: self.0,
                         endpoint: &url,
-                        method: method.as_str(),
                         headers: &pairs,
-                        origin: origin.as_deref(),
-                        subagent: &subagent,
-                        upload: None,
                         length: None,
+                        method: method.as_str(),
+                        origin: origin.as_deref(),
+                        provider: self.0,
+                        subagent: subagent.as_deref(),
+                        upload: None,
                     };
-                    let fut = request_with_body_ref(&start, bytes);
-                    fut.await
+                    start_binary_body(|out| start.encode(out), BinaryBody::Inline(&bytes))
+                        .wait()
+                        .await
                 }
                 None => match usize::try_from(body.length()).ok() {
                     Some(length) => {
@@ -354,34 +398,32 @@ impl Sender for WorkerTransport {
                             )));
                         }
                         let start = HttpStart {
-                            op: "http_start",
-                            provider: self.0,
                             endpoint: &url,
-                            method: method.as_str(),
                             headers: &pairs,
-                            origin: origin.as_deref(),
-                            subagent: &subagent,
-                            upload: None,
                             length: Some(length as u64),
+                            method: method.as_str(),
+                            origin: origin.as_deref(),
+                            provider: self.0,
+                            subagent: subagent.as_deref(),
+                            upload: None,
                         };
-                        pushed.dispatch_reply(&start).await
+                        pushed.dispatch_binary(|out| start.encode(out)).await
                     }
                     None => {
                         let upload = upload_id();
                         let start = HttpStart {
-                            op: "http_start",
-                            provider: self.0,
                             endpoint: &url,
-                            method: method.as_str(),
                             headers: &pairs,
-                            origin: origin.as_deref(),
-                            subagent: &subagent,
-                            upload: Some(upload),
                             length: Some(body.length()),
+                            method: method.as_str(),
+                            origin: origin.as_deref(),
+                            provider: self.0,
+                            subagent: subagent.as_deref(),
+                            upload: Some(upload),
                         };
-                        let starting = request_with(&start);
+                        let starting = start_binary_body(|out| start.encode(out), BinaryBody::None);
                         super::bridge::spawn(upload_body(upload, body));
-                        starting.await
+                        starting.wait().await
                     }
                 },
             };
@@ -390,12 +432,15 @@ impl Sender for WorkerTransport {
             let (id, resp_status, resp_headers) = parse_started(started)?;
             let body =
                 nanocode_sync::stream::try_unfold(Body { id, eof: false }, |mut body| async move {
-                    let chunk = super::bridge::bytes_binary(&super::bridge::encode_tag_u32(
-                        super::bridge::OpTag::HttpRead,
-                        body.id,
-                    ))
-                    .await
-                    .map_err(transport_layer_error)?;
+                    let chunk = match super::bridge::http_read_sync_call(body.id) {
+                        Some(chunk) => chunk,
+                        None => super::bridge::bytes_binary(&super::bridge::encode_tag_u32(
+                            OpTag::HttpRead,
+                            body.id,
+                        ))
+                        .await
+                        .map_err(transport_layer_error)?,
+                    };
                     match chunk {
                         Some(bytes) => Ok(Some((bytes, body))),
                         None => {
@@ -474,7 +519,7 @@ impl HostConnection for Socket {
 
     fn next(&mut self) -> HostFuture<'_, Result<HostMessage, HostError>> {
         Box::pin(async move {
-            match request_with(&SocketIdOp {
+            match super::bridge::request_with(&SocketIdOp {
                 op: "socket_next",
                 id: self.id,
             })

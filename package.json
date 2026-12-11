@@ -53,9 +53,21 @@
       "types": "./dist/cloudflare/index.d.ts",
       "default": "./dist/cloudflare/index.js"
     },
+    "./cloudflare/app": {
+      "types": "./dist/cloudflare/Slim.d.ts",
+      "default": "./dist/cloudflare/Slim.js"
+    },
     "./cloudflare/objects": {
       "types": "./dist/cloudflare/Objects.d.ts",
       "default": "./dist/cloudflare/Objects.js"
+    },
+    "./cloudflare/python": {
+      "types": "./dist/cloudflare/Python.d.ts",
+      "default": "./dist/cloudflare/Python.js"
+    },
+    "./cloudflare/sandbox": {
+      "types": "./dist/cloudflare/Sandbox.d.ts",
+      "default": "./dist/cloudflare/Sandbox.js"
     },
     "./cloudflare/transport": {
       "types": "./dist/cloudflare/Transport.d.ts",

@@ -3915,6 +3915,7 @@ export declare namespace create {
             | WebAssembly.Module
             | Promise<WebAssembly.Module>
             | (() => Promise<WebAssembly.Module>)
+          python?(env: E): import('./Python.ts').Service | undefined
           pythonCpuMs?: number
           pythonData?(
             env: E,
@@ -3938,6 +3939,7 @@ export declare namespace create {
           }):
             | { cwd?: string; env?: Record<string, string> }
             | Promise<{ cwd?: string; env?: Record<string, string> }>
+          sandbox?(env: E): import('./Sandbox.ts').Service | undefined
         }
   }
 

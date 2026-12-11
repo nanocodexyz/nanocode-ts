@@ -72,3 +72,35 @@ test('a script holding only the session objects bundles no wasm', async () => {
 
   assert.deepEqual(modules, [])
 })
+
+test('cloudflare/app, cloudflare/sandbox, and cloudflare/python bundle no wasm by default', async () => {
+  for (const contents of [
+    "import * as App from 'nanocode-ts/cloudflare/app'\nexport default App.create({ authenticate: () => null, module: {} as WebAssembly.Module })\n",
+    "import * as Sandbox from 'nanocode-ts/cloudflare/sandbox'\nexport const { SandboxRunner } = Sandbox.create({})\n",
+    "import * as Python from 'nanocode-ts/cloudflare/python'\nexport const { PythonRunner } = Python.create({ module: {} as WebAssembly.Module })\n",
+  ]) {
+    const modules: string[] = []
+    await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:*', 'node:*'],
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'neutral',
+      plugins: [
+        {
+          name: 'wasm-modules',
+          setup(build) {
+            build.onResolve({ filter: /\.wasm$/ }, (args) => {
+              modules.push(args.path)
+              return { external: true, path: args.path }
+            })
+          },
+        },
+      ],
+      stdin: { contents, loader: 'ts', resolveDir: import.meta.dirname },
+      write: false,
+    })
+    assert.deepEqual(modules, [])
+  }
+})
