@@ -13,7 +13,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::bridge::{
-    call_bytes_with, call_optional_bytes_with, call_with_body_ref, sql_sync_call,
+    BinaryBody, BinaryRequest, OpTag, binary_bytes, call_optional_bytes_with, call_with_body_ref,
+    sql_sync_call, start_binary_slice,
 };
 
 const NULL_CELL: u32 = u32::MAX;
@@ -80,20 +81,14 @@ pub async fn log_migrated() -> Result<Migrated, StoreError> {
     Ok(migrated)
 }
 
-#[derive(Serialize)]
-struct Transaction<'a> {
-    op: &'static str,
-    access: &'static str,
-    operation: &'static str,
-    statements: Interned<'a>,
-}
-
 thread_local! {
     static SENT: std::cell::RefCell<std::collections::BTreeMap<usize, u32>> = std::cell::RefCell::default();
     static SQL_REQ: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(512));
     static SQL_BODY: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
     static SQL_REPLY: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
 }
+
+const SQL_TAG_BYTES: usize = size_of::<u16>();
 
 fn domain_byte(op: &'static str) -> u8 {
     if op == "log" { 0 } else { 1 }
@@ -107,8 +102,15 @@ fn access_byte(access: SqlAccess) -> u8 {
     }
 }
 
-fn encode_sql_header(req: &mut Vec<u8>, op: &'static str, access: SqlAccess, operation: &'static str, count: usize) {
+fn encode_sql_header(
+    req: &mut Vec<u8>,
+    op: &'static str,
+    access: SqlAccess,
+    operation: &'static str,
+    count: usize,
+) {
     req.clear();
+    req.extend_from_slice(&(OpTag::Sql as u16).to_le_bytes());
     req.push(domain_byte(op));
     req.push(access_byte(access));
     let op_bytes = operation.as_bytes();
@@ -151,58 +153,72 @@ fn commit_pending(pending: &[(usize, u32)]) {
     }
 }
 
-struct Interned<'a> {
-    known: Vec<Result<u32, u32>>,
-    statements: &'a [SqlStatement<'a>],
+enum Issued<T> {
+    Pending(BinaryRequest),
+    Ready(T),
 }
 
-impl<'a> Interned<'a> {
-    fn new(statements: &'a [SqlStatement<'a>]) -> Self {
-        let known = SENT.with_borrow_mut(|sent| {
-            statements
-                .iter()
-                .map(|statement| {
-                    let next = u32::try_from(sent.len()).unwrap_or(u32::MAX);
-                    match sent.entry(statement.sql.as_ptr() as usize) {
-                        std::collections::btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            Err(*entry.insert(next))
+fn issue<'s, T>(
+    domain: &'static str,
+    access: SqlAccess,
+    operation: &'static str,
+    count: usize,
+    encode: impl FnOnce(
+        &mut Vec<u8>,
+        &mut Vec<u8>,
+        &std::collections::BTreeMap<usize, u32>,
+        &mut Vec<(usize, u32)>,
+    ) -> Option<&'s [u8]>,
+    answered: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<Issued<T>, StoreError> {
+    SQL_REQ.with_borrow_mut(|req| {
+        SQL_BODY.with_borrow_mut(|body| {
+            SQL_REPLY.with_borrow_mut(|reply| {
+                let mut pending = Vec::new();
+                body.clear();
+                encode_sql_header(req, domain, access, operation, count);
+                let single = SENT.with_borrow(|sent| encode(req, body, sent, &mut pending));
+                let payload: &[u8] = single.unwrap_or(body.as_slice());
+                let issued = match sql_sync_call(&req[SQL_TAG_BYTES..], payload, reply) {
+                    Ok(true) => {
+                        commit_pending(&pending);
+                        let decoded = answered(reply).map(Issued::Ready);
+                        if reply.capacity() > 256 * 1024 {
+                            *reply = Vec::with_capacity(4096);
                         }
+                        decoded.map_err(StoreError::Backend)
                     }
-                })
-                .collect()
-        });
-        Self { known, statements }
-    }
+                    Err(msg) => {
+                        commit_pending(&pending);
+                        Err(StoreError::Backend(msg))
+                    }
+                    Ok(false) => {
+                        let request = start_binary_slice(
+                            req,
+                            if payload.is_empty() {
+                                BinaryBody::None
+                            } else {
+                                BinaryBody::Inline(payload)
+                            },
+                        );
+                        commit_pending(&pending);
+                        Ok(Issued::Pending(request))
+                    }
+                };
+                if req.capacity() > 64 * 1024 {
+                    *req = Vec::with_capacity(512);
+                }
+                if body.capacity() > 256 * 1024 {
+                    *body = Vec::with_capacity(4096);
+                }
+                issued
+            })
+        })
+    })
 }
 
-impl Serialize for Interned<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut statements = serializer.serialize_seq(Some(self.statements.len()))?;
-        for (statement, known) in self.statements.iter().zip(&self.known) {
-            statements.serialize_element(&Statement(statement, *known))?;
-        }
-        statements.end()
-    }
-}
-
-struct Statement<'a>(&'a SqlStatement<'a>, Result<u32, u32>);
-
-impl Serialize for Statement<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let statement = self.0;
-        let mut sequence = serializer.serialize_seq(Some(statement.params.len() + 1))?;
-        match self.1 {
-            Ok(id) => sequence.serialize_element(&id)?,
-            Err(id) => sequence.serialize_element(&(id, statement.sql))?,
-        }
-        for param in &statement.params {
-            sequence.serialize_element(param)?;
-        }
-        sequence.end()
-    }
+async fn answer(request: BinaryRequest) -> Result<Vec<u8>, StoreError> {
+    binary_bytes(request.wait().await).map_err(|error| StoreError::Backend(error.to_string()))
 }
 
 struct Rows<'a> {
@@ -265,6 +281,10 @@ impl Rows<'_> {
     }
 }
 
+fn decode_rows(bytes: &[u8]) -> Result<Vec<Vec<SqlRow>>, String> {
+    Rows { bytes, offset: 0 }.decode()
+}
+
 impl Sql for WorkerStore {
     fn transaction<'a>(
         &'a self,
@@ -288,74 +308,33 @@ impl Sql for WorkerStore {
         operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        let sync_result = SQL_REQ.with_borrow_mut(|req| {
-            SQL_REPLY.with_borrow_mut(|reply| {
-                let mut pending = Vec::new();
-                encode_sql_header(req, self.0, access, operation, statements.len());
-                SENT.with_borrow(|sent| {
-                    for statement in statements {
-                        encode_interned(req, statement.sql, sent, &mut pending);
-                        req.extend_from_slice(&(statement.params.len() as u16).to_le_bytes());
-                        for param in &statement.params {
-                            req.push(0);
-                            let bytes = param.as_bytes();
-                            req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                            req.extend_from_slice(bytes);
-                        }
+        let issued = issue(
+            self.0,
+            access,
+            operation,
+            statements.len(),
+            |req, _, sent, pending| {
+                for statement in statements {
+                    encode_interned(req, statement.sql, sent, pending);
+                    req.extend_from_slice(&(statement.params.len() as u16).to_le_bytes());
+                    for param in &statement.params {
+                        req.push(0);
+                        let bytes = param.as_bytes();
+                        req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                        req.extend_from_slice(bytes);
                     }
-                });
-                let handled = sql_sync_call(req, &[], reply);
-                if req.capacity() > 64 * 1024 {
-                    *req = Vec::with_capacity(512);
                 }
-                match handled {
-                    Ok(true) => {
-                        commit_pending(&pending);
-                        let res = Rows {
-                            bytes: reply,
-                            offset: 0,
-                        }
-                        .decode()
-                        .map_err(StoreError::Backend);
-                        if reply.capacity() > 256 * 1024 {
-                            *reply = Vec::with_capacity(4096);
-                        }
-                        Some(res)
-                    }
-                    Err(msg) => {
-                        commit_pending(&pending);
-                        Some(Err(StoreError::Backend(msg)))
-                    }
-                    Ok(false) => None,
-                }
-            })
-        });
-        if let Some(res) = sync_result {
-            return Box::pin(std::future::ready(res));
+                None
+            },
+            decode_rows,
+        );
+        match issued {
+            Ok(Issued::Pending(request)) => Box::pin(async move {
+                decode_rows(&answer(request).await?).map_err(StoreError::Backend)
+            }),
+            Ok(Issued::Ready(rows)) => Box::pin(std::future::ready(Ok(rows))),
+            Err(error) => Box::pin(std::future::ready(Err(error))),
         }
-        Box::pin(async move {
-            let reply = call_bytes_with(
-                &Transaction {
-                    op: self.0,
-                    access: match access {
-                        SqlAccess::Read => "read",
-                        SqlAccess::Write => "write",
-                        SqlAccess::Schema | SqlAccess::Autocommit => "schema",
-                    },
-                    operation,
-                    statements: Interned::new(statements),
-                },
-                None,
-            )
-            .await;
-            let bytes = reply.map_err(|error| StoreError::Backend(error.to_string()))?;
-            Rows {
-                bytes: &bytes,
-                offset: 0,
-            }
-            .decode()
-            .map_err(StoreError::Backend)
-        })
     }
 }
 
@@ -365,121 +344,6 @@ impl GateWorker {
     pub const fn log() -> Self {
         Self(WorkerStore::log())
     }
-}
-
-enum Param<'a> {
-    Blob([usize; 2]),
-    Number(i64),
-    Text(&'a str),
-}
-
-fn format_i64(value: i64, buf: &mut [u8; 20]) -> &str {
-    let neg = value < 0;
-    let mut n = value.unsigned_abs();
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if neg {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    // SAFETY: buf[pos..] contains only ASCII digits and optional leading '-'.
-    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }
-}
-
-impl Serialize for Param<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Blob(range) => {
-                use serde::ser::SerializeMap;
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("b", range)?;
-                map.end()
-            }
-            Self::Number(value) => {
-                let mut buf = [0u8; 20];
-                serializer.serialize_str(format_i64(*value, &mut buf))
-            }
-            Self::Text(text) => serializer.serialize_str(text),
-        }
-    }
-}
-
-struct Bound<'a> {
-    known: Result<u32, u32>,
-    params: Vec<Param<'a>>,
-    sql: &'static str,
-}
-
-impl Serialize for Bound<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut sequence = serializer.serialize_seq(Some(self.params.len() + 1))?;
-        match self.known {
-            Ok(id) => sequence.serialize_element(&id)?,
-            Err(id) => sequence.serialize_element(&(id, self.sql))?,
-        }
-        for param in &self.params {
-            sequence.serialize_element(param)?;
-        }
-        sequence.end()
-    }
-}
-
-#[derive(Serialize)]
-struct BoundTransaction<'a> {
-    op: &'static str,
-    access: &'static str,
-    operation: &'static str,
-    statements: Vec<Bound<'a>>,
-}
-
-fn intern(sql: &'static str) -> Result<u32, u32> {
-    SENT.with_borrow_mut(|sent| {
-        let next = u32::try_from(sent.len()).unwrap_or(u32::MAX);
-        match sent.entry(sql.as_ptr() as usize) {
-            std::collections::btree_map::Entry::Occupied(entry) => Ok(*entry.get()),
-            std::collections::btree_map::Entry::Vacant(entry) => Err(*entry.insert(next)),
-        }
-    })
-}
-
-fn bind<'a>(
-    statements: &'a [SqlQuery<'a>],
-    body: &mut Vec<u8>,
-) -> Result<Vec<Bound<'a>>, StoreError> {
-    let mut bound = Vec::with_capacity(statements.len());
-    for statement in statements {
-        let mut params = Vec::with_capacity(statement.params.len());
-        for param in &statement.params {
-            params.push(match param {
-                SqlParam::Text(text) => Param::Text(text),
-                SqlParam::Int(value) => Param::Number(*value),
-                SqlParam::Bytes(bytes) => {
-                    let at = body.len();
-                    body.extend_from_slice(bytes);
-                    Param::Blob([at, bytes.len()])
-                }
-                SqlParam::BytesArray(_) => {
-                    return Err(StoreError::Backend(
-                        "the worker SQL host binds no byte arrays".to_owned(),
-                    ));
-                }
-            });
-        }
-        bound.push(Bound {
-            known: intern(statement.sql),
-            params,
-            sql: statement.sql,
-        });
-    }
-    Ok(bound)
 }
 
 fn streamed(bytes: &[u8], sink: &mut dyn SqlSink) -> Result<(), String> {
@@ -575,134 +439,58 @@ impl Sql for GateWorker {
                 }
             }
         }
-        let sync_result = SQL_REQ.with_borrow_mut(|req| {
-            SQL_BODY.with_borrow_mut(|body| {
-                SQL_REPLY.with_borrow_mut(|reply| {
-                    let mut pending = Vec::new();
-                    body.clear();
-                    encode_sql_header(req, self.0.0, access, operation, statements.len());
-                    SENT.with_borrow(|sent| {
-                        for statement in statements {
-                            encode_interned(req, statement.sql, sent, &mut pending);
-                            req.extend_from_slice(&(statement.params.len() as u16).to_le_bytes());
-                            for param in &statement.params {
-                                match param {
-                                    SqlParam::Text(text) => {
-                                        req.push(0);
-                                        let bytes = text.as_bytes();
-                                        req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                                        req.extend_from_slice(bytes);
-                                    }
-                                    SqlParam::Int(value) => {
-                                        req.push(1);
-                                        req.extend_from_slice(&value.to_le_bytes());
-                                    }
-                                    SqlParam::Bytes(bytes) => {
-                                        req.push(2);
-                                        let at = if blob_count <= 1 {
-                                            0u32
-                                        } else {
-                                            let pos = body.len() as u32;
-                                            body.extend_from_slice(bytes);
-                                            pos
-                                        };
-                                        req.extend_from_slice(&at.to_le_bytes());
-                                        req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                                    }
-                                    SqlParam::BytesArray(_) => unreachable!(),
-                                }
-                            }
-                        }
-                    });
-                    let payload: &[u8] = if blob_count <= 1 {
-                        single.unwrap_or(&[])
-                    } else {
-                        body.as_slice()
-                    };
-                    let handled = sql_sync_call(req, payload, reply);
-                    if req.capacity() > 64 * 1024 {
-                        *req = Vec::with_capacity(512);
-                    }
-                    if body.capacity() > 256 * 1024 {
-                        *body = Vec::with_capacity(4096);
-                    }
-                    match handled {
-                        Ok(true) => {
-                            commit_pending(&pending);
-                            let res = streamed(reply, sink).map_err(StoreError::Backend);
-                            if reply.capacity() > 256 * 1024 {
-                                *reply = Vec::with_capacity(4096);
-                            }
-                            Some(res)
-                        }
-                        Err(msg) => {
-                            commit_pending(&pending);
-                            Some(Err(StoreError::Backend(msg)))
-                        }
-                        Ok(false) => None,
-                    }
-                })
-            })
-        });
-        if let Some(res) = sync_result {
-            return Box::pin(std::future::ready(res));
-        }
-        Box::pin(async move {
-            let mut single: Option<&'a [u8]> = None;
-            let mut blob_count = 0usize;
-            for statement in statements {
-                for param in &statement.params {
-                    if let SqlParam::Bytes(bytes) = param {
-                        blob_count += 1;
-                        single = Some(bytes);
-                    }
-                }
-            }
-            let mut body = Vec::new();
-            let (bound, payload): (Vec<Bound<'a>>, Option<&[u8]>) = if blob_count <= 1 {
-                let mut bound = Vec::with_capacity(statements.len());
+        let issued = issue(
+            self.0.0,
+            access,
+            operation,
+            statements.len(),
+            |req, body, sent, pending| {
                 for statement in statements {
-                    let mut params = Vec::with_capacity(statement.params.len());
+                    encode_interned(req, statement.sql, sent, pending);
+                    req.extend_from_slice(&(statement.params.len() as u16).to_le_bytes());
                     for param in &statement.params {
-                        params.push(match param {
-                            SqlParam::Text(text) => Param::Text(text),
-                            SqlParam::Int(value) => Param::Number(*value),
-                            SqlParam::Bytes(bytes) => Param::Blob([0, bytes.len()]),
-                            SqlParam::BytesArray(_) => {
-                                return Err(StoreError::Backend(
-                                    "the worker SQL host binds no byte arrays".to_owned(),
-                                ));
+                        match param {
+                            SqlParam::Text(text) => {
+                                req.push(0);
+                                let bytes = text.as_bytes();
+                                req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                                req.extend_from_slice(bytes);
                             }
-                        });
+                            SqlParam::Int(value) => {
+                                req.push(1);
+                                req.extend_from_slice(&value.to_le_bytes());
+                            }
+                            SqlParam::Bytes(bytes) => {
+                                req.push(2);
+                                let at = if blob_count <= 1 {
+                                    0u32
+                                } else {
+                                    let pos = body.len() as u32;
+                                    body.extend_from_slice(bytes);
+                                    pos
+                                };
+                                req.extend_from_slice(&at.to_le_bytes());
+                                req.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                            }
+                            SqlParam::BytesArray(_) => unreachable!(),
+                        }
                     }
-                    bound.push(Bound {
-                        known: intern(statement.sql),
-                        params,
-                        sql: statement.sql,
-                    });
                 }
-                (bound, single)
-            } else {
-                let bound = bind(statements, &mut body)?;
-                (bound, Some(body.as_slice()))
-            };
-            let reply = call_bytes_with(
-                &BoundTransaction {
-                    op: self.0.0,
-                    access: match access {
-                        SqlAccess::Read => "read",
-                        SqlAccess::Write => "write",
-                        SqlAccess::Schema | SqlAccess::Autocommit => "schema",
-                    },
-                    operation,
-                    statements: bound,
-                },
-                payload,
-            )
-            .await
-            .map_err(|error| StoreError::Backend(error.to_string()))?;
-            streamed(&reply, sink).map_err(StoreError::Backend)
-        })
+                if blob_count <= 1 {
+                    Some(single.unwrap_or(&[]))
+                } else {
+                    None
+                }
+            },
+            |reply| streamed(reply, &mut *sink),
+        );
+        match issued {
+            Ok(Issued::Pending(request)) => Box::pin(async move {
+                streamed(&answer(request).await?, sink).map_err(StoreError::Backend)
+            }),
+            Ok(Issued::Ready(())) => Box::pin(std::future::ready(Ok(()))),
+            Err(error) => Box::pin(std::future::ready(Err(error))),
+        }
     }
 }
 

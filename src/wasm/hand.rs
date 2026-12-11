@@ -3,7 +3,7 @@ use std::{cell::RefCell, sync::Arc};
 use nanocode::{Tool, tool_contract::ToolInput};
 use nanocode_code_mode::{
     ToolDefinition, ToolOutput,
-    code_mode::{CodeModeExecution, CodeModeObserver, LocalCells},
+    code_mode::{CodeModeExecution, CodeModeObserver},
     embedded::{CodeModeHost, CodeModeHostError, HostFuture, OwnedToolContext},
     remote::{
         DetachedObservers, ExecutorOptions, HandActivity, HandBrain, HandCapability, HandCore,
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::{
     bridge::{call, spawn},
-    cells, mcp, tools, workspace,
+    host_cells, mcp, tools, workspace,
 };
 
 const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -52,7 +52,7 @@ pub struct Opening {
 }
 
 struct Host {
-    cells: Arc<LocalCells>,
+    cells: Arc<dyn CodeModeHost>,
     name: String,
     own: Vec<Arc<dyn Tool>>,
     workspace: Option<String>,
@@ -160,7 +160,7 @@ impl HandHost for Host {
 }
 
 struct Session {
-    cells: Arc<LocalCells>,
+    cells: Arc<dyn CodeModeHost>,
     session_id: String,
     own: Vec<Arc<dyn Tool>>,
     brain: HandBrain,
@@ -325,7 +325,7 @@ pub async fn open_hand(opening: Opening) -> Result<Value, String> {
             .map(|tool| Arc::new(tool) as Arc<dyn Tool>),
     );
     let host = Host {
-        cells: Arc::new(cells::host(workspace.as_deref())),
+        cells: host_cells::select_host(workspace.as_deref(), None, false),
         name: name.clone().unwrap_or_default(),
         own,
         workspace,

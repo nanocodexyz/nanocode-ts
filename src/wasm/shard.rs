@@ -6,10 +6,13 @@ use nanocode::{
     },
 };
 use nanocode_durability_core::StoreFuture;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::bridge::{bytes_with, call, call_bytes_with, call_framed, call_with_body};
+use super::bridge::{
+    BinaryBody, BinaryRequest, OpTag, binary_bytes, binary_optional, call_framed, call_with_body,
+    settle, start_binary_body, start_binary_with,
+};
 
 const KEY_BYTES: usize = size_of::<u64>();
 
@@ -17,7 +20,91 @@ const LENGTH_BYTES: usize = size_of::<u32>();
 
 const SNAPSHOT_PREFIX: &[u8] = b"\0nanocode-snapshot\0";
 
+const HEAD_BYTES: usize = 3 * size_of::<u64>();
+
 pub struct HostShards;
+
+fn send(fill: impl FnOnce(&mut Vec<u8>), body: Option<&[u8]>) -> BinaryRequest {
+    match body {
+        Some(body) => start_binary_body(fill, BinaryBody::Inline(body)),
+        None => start_binary_with(fill),
+    }
+}
+
+async fn received(request: BinaryRequest) -> Result<Vec<u8>, StoreError> {
+    binary_bytes(request.wait().await).map_err(backend)
+}
+
+fn routed_request(out: &mut Vec<u8>, tag: OpTag, key: u64) {
+    out.extend_from_slice(&(tag as u16).to_le_bytes());
+    out.extend_from_slice(&key.to_le_bytes());
+}
+
+fn word(length: usize) -> Result<[u8; LENGTH_BYTES], StoreError> {
+    u32::try_from(length)
+        .map(u32::to_le_bytes)
+        .map_err(|_| backend("a gate shard request field exceeds u32"))
+}
+
+fn session_request(
+    tag: OpTag,
+    session: &Session,
+) -> Result<impl FnOnce(&mut Vec<u8>) + '_, StoreError> {
+    let id = session.id().as_bytes();
+    let length = word(id.len())?;
+    Ok(move |out: &mut Vec<u8>| {
+        routed_request(out, tag, session.key());
+        out.extend_from_slice(&length);
+        out.extend_from_slice(id);
+    })
+}
+
+fn read_u64(bytes: &[u8], at: usize) -> Result<u64, StoreError> {
+    bytes
+        .get(at..at + size_of::<u64>())
+        .and_then(|word| <[u8; 8]>::try_from(word).ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| backend("a gate shard reply is truncated"))
+}
+
+fn read_head(bytes: &[u8], at: usize) -> Result<Head, StoreError> {
+    Ok(Head {
+        epoch: read_u64(bytes, at)?,
+        last: read_u64(bytes, at + 8)?,
+        root: read_u64(bytes, at + 16)?,
+        deferred_base: 0,
+    })
+}
+
+fn write_head(out: &mut Vec<u8>, head: Head) {
+    out.extend_from_slice(&head.epoch.to_le_bytes());
+    out.extend_from_slice(&head.last.to_le_bytes());
+    out.extend_from_slice(&head.root.to_le_bytes());
+}
+
+async fn put_routed(key: u64, digest: &[u8], body: &[u8]) -> Result<(), StoreError> {
+    let length = word(digest.len())?;
+    let mut bytes = Vec::with_capacity(digest.len() + body.len());
+    bytes.extend_from_slice(digest);
+    bytes.extend_from_slice(body);
+    let request = send(
+        |out| {
+            routed_request(out, OpTag::GatePutTemplate, key);
+            out.extend_from_slice(&length);
+        },
+        Some(&bytes),
+    );
+    drop(bytes);
+    settle(request.wait().await).map(drop).map_err(backend)
+}
+
+async fn get_routed(key: u64, digest: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+    let request = send(
+        |out| routed_request(out, OpTag::GateTemplate, key),
+        Some(digest),
+    );
+    binary_optional(request.wait().await).map_err(backend)
+}
 
 async fn live_between(
     session: &Session,
@@ -25,21 +112,22 @@ async fn live_between(
     until: Option<u64>,
     sink: &mut dyn LiveSink,
 ) -> Result<Head, StoreError> {
-    let request = match until {
-        Some(until) => json!({
-            "after": after,
-            "op": "gate_live_after",
-            "session": named(session),
-            "until": until,
-        }),
-        None => json!({"after": after, "op": "gate_live_after", "session": named(session)}),
-    };
-    let (head, bytes) = call_framed(request, None).await.map_err(backend)?;
-    let head = Head::from(decoded::<Mark>(head)?);
+    let fill = session_request(OpTag::GateLiveAfter, session)?;
+    let bytes = received(send(
+        |out| {
+            fill(out);
+            out.extend_from_slice(&after.to_le_bytes());
+            out.push(u8::from(until.is_some()));
+            out.extend_from_slice(&until.unwrap_or(0).to_le_bytes());
+        },
+        None,
+    ))
+    .await?;
+    let head = read_head(&bytes, 0)?;
     sink.head(head)?;
     let end = until.map_or(head.last, |until| until.min(head.last));
     let mut seq = head.first().max(after + 1);
-    let mut at = 0;
+    let mut at = HEAD_BYTES;
     while at < bytes.len() {
         if seq > end {
             return Err(backend(format!("the live gates run past {end} to {seq}")));
@@ -56,21 +144,11 @@ async fn live_between(
     Ok(head)
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize)]
 struct Mark {
     epoch: u64,
     last: u64,
     root: u64,
-}
-
-impl From<Head> for Mark {
-    fn from(head: Head) -> Self {
-        Self {
-            epoch: head.epoch,
-            last: head.last,
-            root: head.root,
-        }
-    }
 }
 
 impl From<Mark> for Head {
@@ -82,14 +160,6 @@ impl From<Mark> for Head {
             deferred_base: 0,
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", tag = "status")]
-enum Appended {
-    Committed { head: Mark },
-    Fenced { head: Mark },
-    Uncertain {},
 }
 
 #[derive(Deserialize)]
@@ -107,10 +177,10 @@ fn named(session: &Session) -> Value {
     json!({"id": session.id(), "key": session.key().to_string()})
 }
 
-fn routed(digest: &Hash) -> String {
+fn routed(digest: &Hash) -> u64 {
     let mut key = [0; KEY_BYTES];
     key.copy_from_slice(&digest[..KEY_BYTES]);
-    u64::from_le_bytes(key).to_string()
+    u64::from_le_bytes(key)
 }
 
 fn snapshot_key(session: &Session) -> Vec<u8> {
@@ -226,38 +296,14 @@ impl GateStore for HostShards {
         session: &'a Session,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            let key = snapshot_key(session);
-            let mut bytes = Vec::with_capacity(key.len() + body.len());
-            bytes.extend_from_slice(&key);
-            bytes.extend_from_slice(body);
-            call_with_body(
-                json!({
-                    "digest": key.len(),
-                    "key": session.key().to_string(),
-                    "op": "gate_put_template",
-                }),
-                bytes,
-            )
-            .await
-            .map(drop)
-            .map_err(backend)
-        })
+        Box::pin(async move { put_routed(session.key(), &snapshot_key(session), body).await })
     }
 
     fn snapshot<'a>(
         &'a self,
         session: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(async move {
-            let key = snapshot_key(session);
-            bytes_with(
-                json!({"key": session.key().to_string(), "op": "gate_template"}),
-                &key,
-            )
-            .await
-            .map_err(backend)
-        })
+        Box::pin(async move { get_routed(session.key(), &snapshot_key(session)).await })
     }
 
     fn put_snapshot_rows<'a>(
@@ -377,65 +423,38 @@ impl GateStore for HostShards {
         session: &'a Session,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            let key = cells_key(session);
-            let mut bytes = Vec::with_capacity(key.len() + body.len());
-            bytes.extend_from_slice(&key);
-            bytes.extend_from_slice(body);
-            call_with_body(
-                json!({
-                    "digest": key.len(),
-                    "key": session.key().to_string(),
-                    "op": "gate_put_template",
-                }),
-                bytes,
-            )
-            .await
-            .map(drop)
-            .map_err(backend)
-        })
+        Box::pin(async move { put_routed(session.key(), &cells_key(session), body).await })
     }
 
     fn cells<'a>(
         &'a self,
         session: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(async move {
-            let key = cells_key(session);
-            bytes_with(
-                json!({"key": session.key().to_string(), "op": "gate_template"}),
-                &key,
-            )
-            .await
-            .map_err(backend)
-        })
+        Box::pin(async move { get_routed(session.key(), &cells_key(session)).await })
     }
 
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
-            let reply = call(json!({"op": "gate_claim", "session": named(session)}))
-                .await
-                .map_err(backend)?;
-            decoded::<Mark>(reply).map(Head::from)
+            let fill = session_request(OpTag::GateClaim, session)?;
+            read_head(&received(send(fill, None)).await?, 0)
         })
     }
 
     fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
         Box::pin(async move {
-            let reply = call(json!({"op": "gate_tip", "session": named(session)}))
-                .await
-                .map_err(backend)?;
-            let Some(tipped) = decoded::<Option<Tipped>>(reply)? else {
-                return Ok(None);
-            };
-            let check = tipped
-                .check
-                .map(|check| check.parse::<u64>().map_err(backend))
-                .transpose()?;
-            Ok(Some(Tip {
-                head: tipped.head.into(),
-                check,
-            }))
+            let fill = session_request(OpTag::GateTip, session)?;
+            let bytes = received(send(fill, None)).await?;
+            match bytes.first() {
+                Some(0) if bytes.len() == 1 => Ok(None),
+                Some(1) if bytes.len() == 2 + HEAD_BYTES + size_of::<u64>() => Ok(Some(Tip {
+                    head: read_head(&bytes, 1)?,
+                    check: match bytes[1 + HEAD_BYTES] {
+                        0 => None,
+                        _ => Some(read_u64(&bytes, 2 + HEAD_BYTES)?),
+                    },
+                })),
+                _ => Err(backend("a gate shard tip reply is malformed")),
+            }
         })
     }
 
@@ -450,24 +469,32 @@ impl GateStore for HostShards {
             let mut body = Vec::with_capacity(gate.bytes.len() + chunks.len());
             body.extend_from_slice(&gate.bytes);
             body.extend_from_slice(&chunks);
-            let reply = call_with_body(
-                json!({
-                    "compaction": gate.header.kind == Kind::Compaction,
-                    "epoch": gate.header.epoch,
-                    "gate": gate.bytes.len(),
-                    "head": Mark::from(head),
-                    "op": "gate_append",
-                    "seq": gate.header.seq,
-                    "session": named(session),
+            let fill = session_request(OpTag::GateAppend, session).map_err(GateError::Backend)?;
+            let length = word(gate.bytes.len()).map_err(GateError::Backend)?;
+            let request = send(
+                |out| {
+                    fill(out);
+                    out.push(u8::from(gate.header.kind == Kind::Compaction));
+                    out.extend_from_slice(&gate.header.epoch.to_le_bytes());
+                    out.extend_from_slice(&length);
+                    out.extend_from_slice(&gate.header.seq.to_le_bytes());
+                    write_head(out, head);
+                },
+                Some(&body),
+            );
+            drop(body);
+            let bytes = received(request).await.map_err(GateError::Backend)?;
+            match (bytes.first(), bytes.len()) {
+                (Some(0), length) if length == 1 + HEAD_BYTES => {
+                    read_head(&bytes, 1).map_err(GateError::Backend)
+                }
+                (Some(1), length) if length == 1 + HEAD_BYTES => Err(GateError::Fenced {
+                    head: read_head(&bytes, 1).map_err(GateError::Backend)?,
                 }),
-                body,
-            )
-            .await
-            .map_err(|error| GateError::Backend(backend(error)))?;
-            match decoded::<Appended>(reply).map_err(GateError::Backend)? {
-                Appended::Committed { head } => Ok(head.into()),
-                Appended::Fenced { head } => Err(GateError::Fenced { head: head.into() }),
-                Appended::Uncertain {} => Err(GateError::Uncertain),
+                (Some(2), 1) => Err(GateError::Uncertain),
+                _ => Err(GateError::Backend(backend(
+                    "a gate shard append reply is malformed",
+                ))),
             }
         })
     }
@@ -478,14 +505,12 @@ impl GateStore for HostShards {
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
-            let (head, bytes) =
-                call_framed(json!({"op": "gate_live", "session": named(session)}), None)
-                    .await
-                    .map_err(backend)?;
-            let head = Head::from(decoded::<Mark>(head)?);
+            let fill = session_request(OpTag::GateLive, session)?;
+            let bytes = received(send(fill, None)).await?;
+            let head = read_head(&bytes, 0)?;
             sink.head(head)?;
             let mut seq = head.first();
-            let mut at = 0;
+            let mut at = HEAD_BYTES;
             while at < bytes.len() {
                 sink.gate(seq, prefixed(&bytes, &mut at)?)?;
                 seq += 1;
@@ -535,17 +560,22 @@ impl GateStore for HostShards {
             if keys.is_empty() {
                 return Ok(());
             }
-            let positions: Vec<[u64; 2]> = keys
-                .iter()
-                .map(|key| [key.seq, u64::from(key.ord)])
-                .collect();
+            let fill = session_request(OpTag::GateChunks, session)?;
+            let count = word(keys.len())?;
             let hashes: Vec<u8> = keys.iter().flat_map(|key| key.hash).collect();
-            let bytes = call_bytes_with(
-                &json!({"keys": positions, "op": "gate_chunks", "session": named(session)}),
+            let request = send(
+                |out| {
+                    fill(out);
+                    out.extend_from_slice(&count);
+                    for key in keys {
+                        out.extend_from_slice(&key.seq.to_le_bytes());
+                        out.extend_from_slice(&key.ord.to_le_bytes());
+                    }
+                },
                 Some(&hashes),
-            )
-            .await
-            .map_err(backend)?;
+            );
+            drop(hashes);
+            let bytes = received(request).await?;
             let mut at = 0;
             for key in keys {
                 sink.chunk(*key, prefixed(&bytes, &mut at)?)?;
@@ -561,14 +591,7 @@ impl GateStore for HostShards {
         &'a self,
         digest: &'a Hash,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(async move {
-            bytes_with(
-                json!({"key": routed(digest), "op": "gate_template"}),
-                digest,
-            )
-            .await
-            .map_err(backend)
-        })
+        Box::pin(async move { get_routed(routed(digest), digest).await })
     }
 
     fn put_template<'a>(
@@ -576,17 +599,6 @@ impl GateStore for HostShards {
         digest: &'a Hash,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            let mut bytes = Vec::with_capacity(digest.len() + body.len());
-            bytes.extend_from_slice(digest);
-            bytes.extend_from_slice(body);
-            call_with_body(
-                json!({"digest": digest.len(), "key": routed(digest), "op": "gate_put_template"}),
-                bytes,
-            )
-            .await
-            .map(drop)
-            .map_err(backend)
-        })
+        Box::pin(async move { put_routed(routed(digest), digest, body).await })
     }
 }

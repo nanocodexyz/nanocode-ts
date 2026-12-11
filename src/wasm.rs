@@ -3,7 +3,7 @@ mod board;
 #[cfg(not(nanocode_gates_only))]
 mod branch;
 mod bridge;
-#[cfg(feature = "full")]
+#[cfg(feature = "local-cells")]
 mod cells;
 #[cfg(not(nanocode_gates_only))]
 mod children;
@@ -13,6 +13,8 @@ mod gates;
 mod hand;
 #[cfg(feature = "heap-count")]
 mod heap;
+#[cfg(feature = "full")]
+mod host_cells;
 mod logs;
 #[cfg(not(nanocode_gates_only))]
 mod mcp;
@@ -443,6 +445,8 @@ struct Configuration {
     prompt_hand: Option<String>,
     #[serde(default)]
     code_mode: Option<bool>,
+    #[serde(default)]
+    host_cells: bool,
     #[serde(default)]
     event_coalesce_ms: u64,
     #[serde(default)]
@@ -1562,7 +1566,7 @@ fn attach_code_mode_tools(
         .code_mode_host(executors.clone());
     #[cfg(feature = "full")]
     let builder = match local && !has_hands {
-        true => builder.code_tools_heading(cells::globals(has_workspace, &aliases)),
+        true => builder.code_tools_heading(host_cells::globals(has_workspace, &aliases)),
         false => builder,
     };
     builder.build().map_err(configuration)
@@ -1585,19 +1589,20 @@ async fn setup_executors(
     prompt_hand: Option<&str>,
     is_remote: bool,
     local: bool,
+    host_cells: bool,
     has_hands: bool,
     attached_hands: Vec<AttachedHand>,
     log: &Arc<Log>,
 ) -> Result<HashMap<String, Hand>, Opening> {
     #[cfg(not(feature = "full"))]
-    let _ = (workspace, log);
+    let _ = (workspace, log, host_cells);
     if is_remote || local {
         let name: Arc<str> = executor_name
             .unwrap_or(if local { "local" } else { "default" })
             .into();
         #[cfg(feature = "full")]
         let host: Arc<dyn CodeModeHost> = if local {
-            Arc::new(cells::host(workspace).journals(log.journals()))
+            host_cells::select_host(workspace, Some(log.journals()), host_cells)
         } else {
             let host = remote::host(None, scope).await?;
             Arc::new(host.with_tool_selection(hand_tools.clone()))
@@ -2243,6 +2248,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             config.prompt_hand.as_deref(),
             config.remote,
             local,
+            config.host_cells,
             config.hands,
             attached_hands,
             &log,
@@ -2272,7 +2278,9 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             subagents.set_queued_spawns(true);
         }
     }
-    #[cfg(feature = "full")]
+    #[cfg(all(feature = "full", not(feature = "local-cells")))]
+    let _ = (config.cell_interrupt_checks, config.cell_memory_bytes);
+    #[cfg(feature = "local-cells")]
     {
         nanocode_code_mode::code_mode::set_snapshot_store(Some(Arc::new(bridge::HostSnapshots)));
         if let Some(checks) = config.cell_interrupt_checks {

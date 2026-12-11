@@ -540,7 +540,7 @@ export function create(options: create.Options) {
       url.searchParams.set('sessionId', run)
       return chat.GET(new Request(url, request))
     }
-    const moduleLoader = harness.module ?? (harness.codeMode === false ? Wasm.gates : Wasm.load)
+    const moduleLoader = harness.module ?? (Harness.lean(harness) ? Wasm.gates : Wasm.load)
     await Promise.all([
       typeof moduleLoader === 'function' ? moduleLoader() : moduleLoader,
       ...(harness.resumeModule
@@ -622,7 +622,7 @@ export function create(options: create.Options) {
     if (body.warm === true) {
       const started = await start(request, body)
       if (started instanceof Response) return started
-      const moduleLoader = harness.module ?? (harness.codeMode === false ? Wasm.gates : Wasm.load)
+      const moduleLoader = harness.module ?? (Harness.lean(harness) ? Wasm.gates : Wasm.load)
       void Promise.resolve(
         typeof moduleLoader === 'function' ? moduleLoader() : moduleLoader,
       ).catch(() => undefined)
