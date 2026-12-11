@@ -4,17 +4,21 @@ import * as FileSystem from '../bash/FileSystem.ts'
 import * as GitHub from '../bash/GitHub.ts'
 import * as PythonSci from '../bash/PythonSci.ts'
 import * as Sources from '../bash/Sources.ts'
+import * as Psh from '../bash/internal/Psh.ts'
 import * as SqlFileSystem from '../bash/SqlFileSystem.ts'
 import type * as Contracts from '../Contracts.ts'
 import * as Egress from '../internal/Egress.ts'
 import type * as App from './App.ts'
+import * as IsolateMemory from './internal/IsolateMemory.ts'
 import * as RemoteSql from './internal/RemoteSql.ts'
 import type * as Python from './Python.ts'
 
 const defaultWorkspaceFileBytes = 32 * 1024 * 1024
 const defaultWorkspaceMemoryBytes = 64 * 1024 * 1024
 const defaultPythonCpuMs = 20_000
-const maxCachedWorkspaces = 8
+const defaultPythonStepsPerMs = 42_000
+const defaultSandboxCacheMaxBytes = 8 * 1024 * 1024
+const maxCachedWorkspaces = 4
 
 type ShellRun = Parameters<Contracts.WorkspaceHost['run']>[0]
 type ShellRunResult = Awaited<ReturnType<Contracts.WorkspaceHost['run']>>
@@ -28,6 +32,7 @@ export type Call = {
   epoch: number
   maxFileBytes?: number | undefined
   object: string
+  runId?: string | undefined
   scope: string
   valueLimit?: number | undefined
   workspaceEmpty?: boolean | undefined
@@ -38,6 +43,7 @@ export type Env = {
 }
 
 export type Service = {
+  cancel?(runId: string): Promise<void>
   invalidate(call: Pick<Call, 'object' | 'scope'>): Promise<void>
   read(call: Call, path: string): Promise<string | null>
   readBytes(call: Call, path: string): Promise<Uint8Array>
@@ -50,17 +56,29 @@ export type Service = {
 
 type CachedEntry<E extends Env> = {
   epoch: number
+  fs: SqlFileSystem.SqlFileSystem
+  generation: number
   host: Contracts.WorkspaceHost
   ref: { env: E }
 }
 
 const directFetch = Egress.guard((input, init) => globalThis.fetch(input, init))
 
-function abortable<T>(pending: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+function abortable<T>(
+  pending: Promise<T>,
+  signal: AbortSignal | undefined,
+  onCancel?: () => void,
+): Promise<T> {
   if (!signal) return pending
-  if (signal.aborted) return Promise.reject(signal.reason)
+  if (signal.aborted) {
+    onCancel?.()
+    return Promise.reject(signal.reason)
+  }
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason)
+    const onAbort = () => {
+      onCancel?.()
+      reject(signal.reason)
+    }
     signal.addEventListener('abort', onAbort, { once: true })
     pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
   })
@@ -73,7 +91,16 @@ export function workspace(
 ): Pick<Bash.Bash, 'cwd' | 'workspace'> {
   const current = typeof service === 'function' ? service : () => service
   const cwd = call.cwd ?? '/workspace'
+  const stateCall: Call = { ...call }
+  let runSeq = 0
   const knownReads = options?.knownReads
+  const nextCall = (withRunId: boolean): Call =>
+    withRunId
+      ? {
+          ...stateCall,
+          runId: stateCall.object + ':' + stateCall.epoch + ':' + ++runSeq,
+        }
+      : { ...stateCall }
   const host: Contracts.WorkspaceHost = {
     instructions: Bash.instructions,
     read: (path) => {
@@ -81,28 +108,45 @@ export function workspace(
         const resolved = FileSystem.resolvePath(cwd, path)
         if (knownReads.has(resolved)) return Promise.resolve(knownReads.get(resolved) ?? null)
       }
-      return current().read(call, path)
+      return current().read(nextCall(false), path)
     },
-    readBytes: (path) => current().readBytes(call, path),
+    readBytes: (path) => current().readBytes(nextCall(false), path),
     remove: (path) => {
       knownReads?.clear()
-      return current().remove(call, path)
+      stateCall.workspaceEmpty = false
+      return current().remove(nextCall(false), path)
     },
     run: (request, signal) => {
       knownReads?.clear()
-      return abortable(current().run(call, request), signal)
+      const callWithId = nextCall(Boolean(signal))
+      stateCall.workspaceEmpty = false
+      return abortable(current().run(callWithId, request), signal, () => {
+        if (callWithId.runId)
+          void current()
+            .cancel?.(callWithId.runId)
+            ?.catch(() => undefined)
+      })
     },
     wasm: (request, signal) => {
       knownReads?.clear()
-      return abortable(current().wasm(call, request), signal)
+      const callWithId = nextCall(Boolean(signal))
+      stateCall.workspaceEmpty = false
+      return abortable(current().wasm(callWithId, request), signal, () => {
+        if (callWithId.runId)
+          void current()
+            .cancel?.(callWithId.runId)
+            ?.catch(() => undefined)
+      })
     },
     write: (path, contents) => {
       knownReads?.clear()
-      return current().write(call, path, contents)
+      stateCall.workspaceEmpty = false
+      return current().write(nextCall(false), path, contents)
     },
     writeBytes: (path, data, append) => {
       knownReads?.clear()
-      return current().writeBytes(call, path, data, append)
+      stateCall.workspaceEmpty = false
+      return current().writeBytes(nextCall(false), path, data, append)
     },
   }
   return {
@@ -113,13 +157,32 @@ export function workspace(
 
 export function create<E extends Env = Env>(options: create.Options<E>): create.ReturnType<E> {
   const idleCache = new Map<string, CachedEntry<E>>()
+  const activeControllers = new Map<string, AbortController>()
+  const keyGenerations = new Map<string, number>()
+
+  IsolateMemory.registerOverhead('sandbox', () => {
+    let bytes = Psh.retainedBytes()
+    for (const entry of idleCache.values()) bytes += entry.fs.cacheBytes()
+    return bytes
+  })
+  IsolateMemory.registerEvictor('sandbox', (targetBytes) => {
+    while (idleCache.size > 0 && IsolateMemory.totalBytes() > targetBytes) {
+      const oldest = idleCache.keys().next().value
+      if (oldest === undefined) break
+      const entry = idleCache.get(oldest)
+      idleCache.delete(oldest)
+      entry?.fs.evictCache(0)
+    }
+  })
 
   async function withHost<T>(
     env: E,
     call: Call,
     fn: (host: Contracts.WorkspaceHost) => Promise<T>,
   ): Promise<T> {
-    const key = `${call.object}:${call.scope}`
+    const key = call.object + ':' + call.scope
+    const generation = (keyGenerations.get(key) ?? 0) + 1
+    keyGenerations.set(key, generation)
     let entry = idleCache.get(key)
     if (entry) {
       idleCache.delete(key)
@@ -127,6 +190,7 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
     }
     if (entry) {
       entry.ref.env = env
+      entry.generation = generation
     } else {
       const ref = { env }
       const sql = RemoteSql.create(
@@ -153,14 +217,19 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
         maxFileBytes,
         token: options.github?.token,
       })
+      const cwd = call.cwd ?? options.cwd ?? '/workspace'
+      const blobs = options.blobs?.(call.account, ref.env)
       const fs = SqlFileSystem.create(sql, {
+        ...(blobs ? { blobs } : {}),
         cache: true,
-        ...(call.workspaceEmpty ? { empty: true } : {}),
+        cacheMaxBytes: options.cacheMaxBytes ?? defaultSandboxCacheMaxBytes,
+        ...(call.workspaceEmpty ? { empty: true, virtualDirs: [cwd, '/home/user', '/tmp'] } : {}),
         maxFileBytes,
         scope: call.scope,
         sources,
       })
       const hasPythonService = Boolean(options.python?.(env))
+      const stepsPerMs = options.pythonStepsPerMs ?? defaultPythonStepsPerMs
       const python = hasPythonService
         ? {
             cpuMs: options.pythonCpuMs ?? defaultPythonCpuMs,
@@ -175,11 +244,13 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
               }),
               mode: 'all' as const,
             },
+            stepsPerMs,
           }
         : options.pythonModule
           ? {
               cpuMs: options.pythonCpuMs ?? defaultPythonCpuMs,
               module: options.pythonModule,
+              stepsPerMs,
             }
           : options.pythonUnavailable
             ? { unavailable: options.pythonUnavailable }
@@ -195,7 +266,7 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
         ...(python ? { python } : {}),
         ...(options.interpreter ? { wasm: { interpreter: options.interpreter } } : {}),
       })
-      entry = { epoch: call.epoch, host: bash.workspace(), ref }
+      entry = { epoch: call.epoch, fs, generation, host: bash.workspace(), ref }
     }
     let failed = false
     try {
@@ -204,20 +275,44 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
       failed = true
       throw error
     } finally {
-      if (!failed && !idleCache.has(key)) {
+      if (!failed && !idleCache.has(key) && keyGenerations.get(key) === generation) {
         while (idleCache.size >= maxCachedWorkspaces) {
           const oldest = idleCache.keys().next().value
           if (oldest === undefined) break
+          const victim = idleCache.get(oldest)
           idleCache.delete(oldest)
+          victim?.fs.evictCache(0)
         }
         idleCache.set(key, entry)
       }
     }
   }
 
+  function withAbort<T>(
+    runId: string | undefined,
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const controller = new AbortController()
+    if (runId) activeControllers.set(runId, controller)
+    return fn(controller.signal).finally(() => {
+      if (runId && activeControllers.get(runId) === controller) activeControllers.delete(runId)
+    })
+  }
+
   class SandboxRunner extends WorkerEntrypoint<E> implements Service {
+    async cancel(runId: string): Promise<void> {
+      const controller = activeControllers.get(runId)
+      if (!controller) return
+      activeControllers.delete(runId)
+      if (!controller.signal.aborted) controller.abort(new Error('sandbox run cancelled'))
+    }
+
     async invalidate(call: Pick<Call, 'object' | 'scope'>): Promise<void> {
-      idleCache.delete(`${call.object}:${call.scope}`)
+      const key = call.object + ':' + call.scope
+      keyGenerations.set(key, (keyGenerations.get(key) ?? 0) + 1)
+      const entry = idleCache.get(key)
+      idleCache.delete(key)
+      entry?.fs.evictCache(0)
     }
 
     read(call: Call, path: string): Promise<string | null> {
@@ -236,14 +331,18 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
     }
 
     run(call: Call, request: ShellRun): Promise<ShellRunResult> {
-      return withHost(this.env, call, (host) => host.run(request, new AbortController().signal))
+      return withAbort(call.runId, (signal) =>
+        withHost(this.env, call, (host) => host.run(request, signal)),
+      )
     }
 
     wasm(call: Call, request: WasmRun): Promise<WasmRunResult> {
-      return withHost(this.env, call, (host) => {
-        if (!host.wasm) throw new Error('sandbox has no wasm interpreter configured')
-        return host.wasm(request, new AbortController().signal)
-      })
+      return withAbort(call.runId, (signal) =>
+        withHost(this.env, call, (host) => {
+          if (!host.wasm) throw new Error('sandbox has no wasm interpreter configured')
+          return host.wasm(request, signal)
+        }),
+      )
     }
 
     write(call: Call, path: string, contents: string): Promise<void> {
@@ -267,6 +366,8 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
 
 export declare namespace create {
   type Options<E extends Env = Env> = {
+    blobs?: ((account: string, env: E) => SqlFileSystem.BlobStore | undefined) | undefined
+    cacheMaxBytes?: number | undefined
     cwd?: string | undefined
     fetch?: ((account: string, env: E) => typeof fetch) | undefined
     github?: GitHub.Options | undefined
@@ -284,6 +385,7 @@ export declare namespace create {
       | undefined
     python?: ((env: E) => Python.Service | undefined) | undefined
     pythonCpuMs?: number | undefined
+    pythonStepsPerMs?: number | undefined
     pythonModule?:
       | WebAssembly.Module
       | Promise<WebAssembly.Module>
