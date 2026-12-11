@@ -125,6 +125,9 @@ opt-level = "z"
 [profile.front]
 inherits = "wasm"
 
+[profile.front.package.djs-core]
+opt-level = 3
+
 [profile.front.package.memchr]
 opt-level = 3
 
