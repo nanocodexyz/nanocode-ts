@@ -1038,7 +1038,7 @@ async function executeRust(
     RustPython.suspends
       ? RustPython.runAsync(module, {
           files,
-          fresh: known.length > 0 || retriedStdlib,
+          fresh: known.length > 0 || retriedStdlib || hasSitecustomize,
           ...(options.maxConcurrency === undefined
             ? {}
             : { maxConcurrency: options.maxConcurrency }),
@@ -1056,7 +1056,7 @@ async function executeRust(
       : Promise.resolve(
           RustPython.run(module, {
             files,
-            fresh: known.length > 0 || retriedStdlib,
+            fresh: known.length > 0 || retriedStdlib || hasSitecustomize,
             ...(options.maxConcurrency === undefined
               ? {}
               : { maxConcurrency: options.maxConcurrency }),
@@ -1166,10 +1166,11 @@ async function executeRust(
       : (await ctx.fs.stat(siteCustomizePath).catch(() => undefined))?.kind === 'file'
   const forceSite =
     hasSitecustomize || (ctx.env['VIRTUAL_UID'] !== undefined && ctx.env['VIRTUAL_UID'] !== '0')
-  if (forceSite) await preloadEmbedded(['sitecustomize'])
+  if (forceSite) await preloadEmbedded(['_nanocode_site_hooks_impl'])
   let effectiveArgv: readonly string[] =
     (forceSite ? wrapWithSitecustomize(ctx.args) : undefined) ?? ctx.args
-  let retriedStdlib = forceSite && effectiveArgv !== ctx.args
+  let wrappedSite = forceSite && effectiveArgv !== ctx.args
+  let retriedStdlib = false
   const again = () => {
     if (cache) cache.reset()
     else journal.rollback({ first: 0, changes: 0 })
@@ -1203,10 +1204,11 @@ async function executeRust(
     }
   }
   let ran = await runToSettle()
-  if (!retriedStdlib && !ctx.signal.aborted && needsStdlibUnlock(ran)) {
+  if (!wrappedSite && !ctx.signal.aborted && needsStdlibUnlock(ran)) {
     const wrapped = wrapWithSitecustomize(ctx.args)
     if (wrapped) {
-      await preloadEmbedded(['sitecustomize'])
+      await preloadEmbedded(['_nanocode_site_hooks_impl'])
+      wrappedSite = true
       retriedStdlib = true
       effectiveArgv = wrapped
       ran = await again()

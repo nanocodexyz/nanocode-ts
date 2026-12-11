@@ -44,6 +44,7 @@ export type FileSystem = {
 
 export type SyncFileSystem = {
   chmod?(path: string, mode: number): void
+  hasLinks?(): boolean
   link?(existing: string, path: string): void
   links?(path: string, follow: boolean): [number, number] | null
   list(path: string): string[]

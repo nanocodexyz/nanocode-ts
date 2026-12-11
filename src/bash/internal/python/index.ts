@@ -119,7 +119,6 @@ const builtins: readonly BuiltinSpec[] = [
     aliases: ['orjson', 'psutil', 'pytest-asyncio', 'rtree', 'statsmodels'],
     entries: [
       '_nanocode_curl_adapter.py',
-      '_nanocode_site_hooks.py',
       '_nanocode_site_hooks_impl.py',
       'ctypes.py',
       'curses',
@@ -133,7 +132,6 @@ const builtins: readonly BuiltinSpec[] = [
       'pytest_asyncio',
       'resource.py',
       'rtree',
-      'sitecustomize.py',
       'ssl.py',
       'statsmodels',
       'termios.py',
@@ -149,7 +147,14 @@ const builtins: readonly BuiltinSpec[] = [
 
 const builtinByName = new Map<string, BuiltinSpec>()
 const builtinByEntry = new Map<string, BuiltinSpec>()
-const rootNames: string[] = []
+const eagerSiteFiles: Record<string, string> = {
+  '_nanocode_site_hooks.py':
+    "import sys\n\n_H = frozenset(('os', 'signal', 'ctypes', 'pandas.compat._optional', 'requests.adapters'))\n_B = frozenset(('numpy', 'scipy', 'pandas', 'matplotlib', 'PIL', 'lxml', 'yaml', 'cryptography', 'Bio', 'shapely', 'pydantic', 'pydantic_core', 'orjson'))\n_S = '/usr/local/lib/python3.14/site-packages'\n\nclass _HFinder:\n    _b = False\n    @classmethod\n    def find_spec(cls, name, path, target=None):\n        if cls._b: return None\n        if name in _H:\n            cls._b = True\n            try:\n                import _nanocode_site_hooks_impl as h\n                return h.find_hook(cls, name, path, target)\n            finally:\n                cls._b = False\n        if name.partition('.')[0] in _B:\n            for d in sys.path:\n                if d and d != _S:\n                    cls._b = True\n                    try:\n                        import _nanocode_site_hooks_impl as h\n                        return h.find_wheel(cls, name, path, target)\n                    finally:\n                        cls._b = False\n                    break\n        return None\n\ndef install():\n    for f in sys.meta_path:\n        g = getattr(getattr(f, 'find_spec', None), '__globals__', None)\n        if isinstance(g, dict) and isinstance(g.get('_stdlib'), set):\n            g['_stdlib'].difference_update(('mmap', 'pwd', 'grp', 'resource', 'ctypes', 'ssl', 'termios', 'tty', 'curses', 'fcntl'))\n    p = sys.modules.get('posix')\n    if p is not None and hasattr(p, '_is_core') and not getattr(p, '_nanocode_site_core', False):\n        o = p._is_core\n        def _sc_core(n, m, _o=o):\n            if _o(n, m): return True\n            f = getattr(m, '__file__', None)\n            return isinstance(f, str) and f.startswith('/usr/local/lib/python')\n        p._is_core = _sc_core\n        p._nanocode_site_core = True\n    if 'os' in sys.modules or 'signal' in sys.modules:\n        import _nanocode_site_hooks_impl as h\n        h.patch_loaded()\n    if _HFinder not in sys.meta_path:\n        sys.meta_path.insert(0, _HFinder)\n",
+  'sitecustomize.py':
+    "import sys\nif not getattr(sys, '_nc_sc', False):\n    sys._nc_sc = True\n    import _nanocode_site_hooks\n    _nanocode_site_hooks.install()\n",
+}
+
+const rootNames: string[] = ['sitecustomize']
 
 for (const spec of builtins) {
   builtinByName.set(spec.name, spec)
@@ -290,6 +295,7 @@ function buildTree(extra?: readonly EmbeddedPackage[]): Tree {
     indexed: new Set(),
   }
   ensureDir(tree.dirs, sitePackages)
+  indexFiles(tree, eagerSiteFiles)
   const siteChildren = tree.dirs.get(sitePackages)!
   for (const spec of builtins) {
     addDistInfo(tree, spec)
@@ -462,6 +468,7 @@ export function embeddedOverlay(
       deleted.delete(normalize(path))
       base.link!(existing, path)
     }
+  if (base.hasLinks) overlay.hasLinks = () => base.hasLinks!()
   if (base.links) overlay.links = (path, follow) => base.links!(path, follow)
   return overlay
 }

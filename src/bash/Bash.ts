@@ -1038,6 +1038,7 @@ function budgetedSync(
     ...(sync.link
       ? { link: (existing: string, path: string) => (charge(), sync.link!(existing, path)) }
       : {}),
+    ...(sync.hasLinks ? { hasLinks: () => sync.hasLinks!() } : {}),
     ...(sync.links
       ? { links: (path: string, follow: boolean) => (charge(), sync.links!(path, follow)) }
       : {}),
