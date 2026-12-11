@@ -3,6 +3,8 @@ import * as fs from 'node:fs/promises'
 
 const key = Symbol.for('nanocode-ts//vercel//module')
 
+const boardKey = Symbol.for('nanocode-ts//vercel//board')
+
 const gatesKey = Symbol.for('nanocode-ts//vercel//gates')
 
 const resumeKey = Symbol.for('nanocode-ts//vercel//resume')
@@ -13,6 +15,10 @@ let resumeAvailable: boolean | undefined
 
 export function load(): Promise<WebAssembly.Module> {
   return shared(key, '../nanocode_wasm.wasm')
+}
+
+export function board(): Promise<WebAssembly.Module> {
+  return shared(boardKey, '../nanocode_board.wasm')
 }
 
 export function gates(): Promise<WebAssembly.Module> {
