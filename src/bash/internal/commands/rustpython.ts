@@ -558,8 +558,9 @@ async function instantiate(
       return 0n
     },
     (files, path, _data, follow) => {
-      const links = files.links?.(path, follow !== 0n)
-      if (!links) return reply(new Uint8Array(0))
+      if (!files.links) return 0n
+      const links = files.links(path, follow !== 0n)
+      if (!links) return 0n
       linksView.setBigUint64(0, BigInt(links[0]), true)
       linksView.setBigUint64(8, BigInt(links[1]), true)
       return reply(linksBuf)
@@ -1040,8 +1041,15 @@ export function layered(
     return pool ?? [path]
   }
   const fetchTree = async (root: string): Promise<void> => {
+    const seen = new Set<string>()
     let level = [root]
     while (level.length) {
+      level = level.filter((path) => {
+        if (seen.has(path)) return false
+        seen.add(path)
+        return true
+      })
+      if (!level.length) break
       const needStat = level.filter((path) => !stats.has(path))
       if (needStat.length) {
         const found = await batchStat(needStat)
@@ -1122,8 +1130,7 @@ export function layered(
       for (const path of wanted.read) asked.add(suffixOf(path))
       await fetchAll([...new Set([...wanted.read].flatMap(batch))])
       for (const path of wanted.tree) {
-        await prefetch(path)
-        await fetchAll(filesUnder(path).filter((file) => !bytes.has(file)))
+        trees.add(path)
         await fetchTree(path)
       }
       for (const set of Object.values(wanted)) set.clear()
@@ -1213,7 +1220,7 @@ function within(path: string, dir: string): boolean {
   return path === dir || path.startsWith(dir === '/' ? '/' : dir + '/')
 }
 
-function encodeRequest(request: Request, spawns: boolean): Uint8Array {
+function encodeRequest(request: Request, spawns: boolean, hasLinks: boolean): Uint8Array {
   const encodedArgv = request.argv.map(encode)
   const encodedCwd = encode(request.cwd)
   const envEntries = Object.entries(request.env)
@@ -1255,7 +1262,7 @@ function encodeRequest(request: Request, spawns: boolean): Uint8Array {
   writeU64(BigInt(Math.max(0, Math.ceil(request.timeMs))))
   writeU64(BigInt(request.depth))
   writeU64(BigInt(request.memory))
-  writeU32(spawns ? 1 : 0)
+  writeU32((spawns ? 1 : 0) | (hasLinks ? 0 : 2))
   return out
 }
 
@@ -1485,7 +1492,8 @@ function begin(instance: Instance, options: RunOptions & { spawn?: Spawn | Suspe
   instance.stopped = options.stopped
   instance.spawn = options.spawn
   instance.tape = options.tape
-  const input = encodeRequest(options.request, options.spawn !== undefined)
+  const hasLinks = options.files.links !== undefined && (options.files.hasLinks?.() ?? true)
+  const input = encodeRequest(options.request, options.spawn !== undefined, hasLinks)
   const ptr = instance.exports.python_input(input.length)
   new Uint8Array(instance.exports.memory.buffer, ptr >>> 0, input.length).set(input)
 }

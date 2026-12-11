@@ -339,6 +339,10 @@ export function create(options: create.Options = {}): MemoryFileSystem {
       if (node.kind === 'link') links++
     },
 
+    hasLinks(): boolean {
+      return inodes > 0
+    },
+
     links(path: string, follow: boolean): [number, number] | null {
       let target: string
       try {

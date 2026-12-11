@@ -227,6 +227,7 @@ function trackFileSystem(
       base.link!(existing, path)
       markPath(logs, mute, path)
     }
+  if (base.hasLinks) sync.hasLinks = () => base.hasLinks!()
   if (base.links) sync.links = (path, follow) => base.links!(path, follow)
   const wrapped: FileSystem = {
     list: (path) => memory.list(path),

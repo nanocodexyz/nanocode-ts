@@ -8,6 +8,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
@@ -119,7 +120,7 @@ export function build() {
   )
   if (result.error) throw result.error
   if (result.status !== 0) process.exit(result.status ?? 1)
-  return join(
+  const built = join(
     root,
     'target',
     'python',
@@ -127,6 +128,16 @@ export function build() {
     'release',
     'nanocode_python_wasm.wasm',
   )
+  const pruned = join(
+    root,
+    'target',
+    'python',
+    'wasm32-unknown-unknown',
+    'release',
+    'nanocode_python_wasm.pruned.wasm',
+  )
+  writeFileSync(pruned, pruneExports(readFileSync(built)))
+  return pruned
 }
 
 function leb(bytes, at) {
@@ -175,6 +186,46 @@ function expression(bytes, at) {
     else if (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e) ;
     else throw new Error('python.wasm has a constant expression with opcode ' + op)
   }
+}
+
+export const keptExports = new Set([
+  'memory',
+  'python_held',
+  'python_input',
+  'python_output',
+  'python_reply',
+  'python_run',
+])
+
+export function pruneExports(bytes, keep = keptExports) {
+  const decoder = new TextDecoder()
+  const parts = [bytes.subarray(0, 8)]
+  let at = 8
+  while (at < bytes.length) {
+    const begin = at
+    const id = bytes[at]
+    const [size, start] = leb(bytes, at + 1)
+    const end = start + size
+    at = end
+    if (id !== 7) {
+      parts.push(bytes.subarray(begin, end))
+      continue
+    }
+    const [count, first] = leb(bytes, start)
+    let cursor = first
+    const kept = []
+    for (let i = 0; i < count; i++) {
+      const entryStart = cursor
+      const [nameLen, nameStart] = leb(bytes, cursor)
+      const name = decoder.decode(bytes.subarray(nameStart, nameStart + nameLen))
+      cursor = nameStart + nameLen + 1
+      cursor = leb(bytes, cursor)[1]
+      if (keep.has(name)) kept.push(bytes.subarray(entryStart, cursor))
+    }
+    const body = join8([Uint8Array.from(uleb(kept.length)), ...kept])
+    parts.push(Uint8Array.from([7, ...uleb(body.length)]), body)
+  }
+  return join8(parts)
 }
 
 function join8(parts) {

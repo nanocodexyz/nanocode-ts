@@ -102,7 +102,17 @@ fn failure(code: i64) -> io::Error {
     kind.into()
 }
 
-fn call(op: u32, path: &[u8], data: &[u8], arg: u64) -> io::Result<Vec<u8>> {
+const MAX_RETAINED_BUF: usize = 65536;
+
+fn shrink_if_large(buf: &mut Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_BUF {
+        *buf = Vec::new();
+    } else {
+        buf.clear();
+    }
+}
+
+fn call_raw(op: u32, path: &[u8], data: &[u8], arg: u64) -> io::Result<usize> {
     let got = unsafe {
         host_fs(
             op,
@@ -113,37 +123,68 @@ fn call(op: u32, path: &[u8], data: &[u8], arg: u64) -> io::Result<Vec<u8>> {
             arg,
         )
     };
-    let Ok(len) = usize::try_from(got) else {
-        return Err(failure(-got));
-    };
+    usize::try_from(got).map_err(|_| failure(-got))
+}
+
+fn call_void(op: u32, path: &[u8], data: &[u8], arg: u64) -> io::Result<()> {
+    call_raw(op, path, data, arg).map(drop)
+}
+
+fn call_with<T>(
+    op: u32,
+    path: &[u8],
+    data: &[u8],
+    arg: u64,
+    f: impl FnOnce(&[u8]) -> T,
+) -> io::Result<T> {
+    let len = call_raw(op, path, data, arg)?;
     Ok(REPLY.with_borrow_mut(|reply| {
-        let mut taken = std::mem::take(reply);
-        taken.truncate(len);
-        taken
+        let end = len.min(reply.len());
+        let out = f(&reply[..end]);
+        shrink_if_large(reply);
+        out
+    }))
+}
+
+fn call_owned(op: u32, path: &[u8], data: &[u8], arg: u64) -> io::Result<Vec<u8>> {
+    let len = call_raw(op, path, data, arg)?;
+    Ok(REPLY.with_borrow_mut(|reply| {
+        if len > MAX_RETAINED_BUF {
+            let mut taken = std::mem::take(reply);
+            taken.truncate(len);
+            taken
+        } else {
+            let end = len.min(reply.len());
+            let out = reply[..end].to_vec();
+            shrink_if_large(reply);
+            out
+        }
     }))
 }
 
 fn stat(op: u32, path: &[u8]) -> io::Result<Stat> {
-    let reply = call(op, path, &[], 0)?;
-    let mut reader = Reader(&reply);
-    let kind = match reader.u32() {
-        1 => Kind::Dir,
-        2 => Kind::Symlink,
-        _ => Kind::File,
-    };
-    let mode = reader.u32();
-    let size = reader.u64();
-    let mtime_ns = reader.u64().cast_signed();
-    Ok(Stat {
-        kind,
-        size,
-        mode,
-        mtime_ns,
+    call_with(op, path, &[], 0, |reply| {
+        let mut reader = Reader(reply);
+        let kind = match reader.u32() {
+            1 => Kind::Dir,
+            2 => Kind::Symlink,
+            _ => Kind::File,
+        };
+        let mode = reader.u32();
+        let size = reader.u64();
+        let mtime_ns = reader.u64().cast_signed();
+        Stat {
+            kind,
+            size,
+            mode,
+            mtime_ns,
+        }
     })
 }
 
 struct Shell {
     spawns: bool,
+    has_links: Cell<bool>,
 }
 
 impl Files for Shell {
@@ -156,36 +197,45 @@ impl Files for Shell {
     }
 
     fn set_mode(&self, path: &[u8], mode: u32) -> io::Result<()> {
-        call(SET_MODE, path, &[], u64::from(mode)).map(drop)
+        call_void(SET_MODE, path, &[], u64::from(mode))
     }
 
     fn set_mtime(&self, path: &[u8], mtime_ns: i64) -> io::Result<()> {
-        call(SET_MTIME, path, &[], mtime_ns.cast_unsigned()).map(drop)
+        call_void(SET_MTIME, path, &[], mtime_ns.cast_unsigned())
     }
 
     fn symlink(&self, target: &[u8], link: &[u8]) -> io::Result<()> {
-        call(SYMLINK, link, target, 0).map(drop)
+        call_void(SYMLINK, link, target, 0)
     }
 
     fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
-        call(READ_LINK, path, &[], 0)
+        call_owned(READ_LINK, path, &[], 0)
     }
 
     fn hard_link(&self, existing: &[u8], link: &[u8]) -> io::Result<()> {
-        call(HARD_LINK, existing, link, 0).map(drop)
+        call_void(HARD_LINK, existing, link, 0)?;
+        self.has_links.set(true);
+        Ok(())
+    }
+
+    fn has_links(&self) -> bool {
+        self.has_links.get()
     }
 
     fn links(&self, path: &[u8], follow: bool) -> Option<(u64, u64)> {
-        let reply = call(LINKS, path, &[], u64::from(follow)).ok()?;
-        if reply.len() < 16 {
-            return None;
-        }
-        let mut reader = Reader(&reply);
-        Some((reader.u64(), reader.u64()))
+        call_with(LINKS, path, &[], u64::from(follow), |reply| {
+            if reply.len() < 16 {
+                return None;
+            }
+            let mut reader = Reader(reply);
+            Some((reader.u64(), reader.u64()))
+        })
+        .ok()
+        .flatten()
     }
 
     fn read(&self, path: &[u8], limit: u64) -> io::Result<Vec<u8>> {
-        let data = call(READ, path, &[], limit)?;
+        let data = call_owned(READ, path, &[], limit)?;
         if data.len() as u64 > limit {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
@@ -194,7 +244,7 @@ impl Files for Shell {
 
     fn read_at(&self, path: &[u8], offset: u64, len: usize, limit: u64) -> io::Result<Vec<u8>> {
         let len = u64::try_from(len).unwrap_or(u64::MAX).min(limit);
-        call(READ_AT, path, &offset.to_le_bytes(), len)
+        call_owned(READ_AT, path, &offset.to_le_bytes(), len)
     }
 
     fn ranged(&self) -> bool {
@@ -207,20 +257,21 @@ impl Files for Shell {
             Write::Append => 1,
             Write::New => 2,
         };
-        call(WRITE, path, data, how).map(drop)
+        call_void(WRITE, path, data, how)
     }
 
     fn list(&self, path: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-        let names = call(LIST, path, &[], 0)?;
-        Ok(names
-            .split(|&byte| byte == 0)
-            .filter(|name| !name.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect())
+        call_with(LIST, path, &[], 0, |names| {
+            names
+                .split(|&byte| byte == 0)
+                .filter(|name| !name.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect()
+        })
     }
 
     fn mkdir(&self, path: &[u8], mode: u32) -> io::Result<()> {
-        call(MKDIR, path, &[], u64::from(mode)).map(drop)
+        call_void(MKDIR, path, &[], u64::from(mode))
     }
 
     fn remove(&self, path: &[u8], what: Remove) -> io::Result<()> {
@@ -228,11 +279,11 @@ impl Files for Shell {
             Remove::File => 0,
             Remove::Dir => 1,
         };
-        call(REMOVE, path, &[], what).map(drop)
+        call_void(REMOVE, path, &[], what)
     }
 
     fn rename(&self, from: &[u8], to: &[u8]) -> io::Result<()> {
-        call(RENAME, from, to, 0).map(drop)
+        call_void(RENAME, from, to, 0)
     }
 
     fn spawns(&self) -> bool {
@@ -258,20 +309,20 @@ impl Files for Shell {
         let Ok(len) = usize::try_from(got) else {
             return Err(failure(-got));
         };
-        let reply = REPLY.with_borrow_mut(|reply| {
-            let mut taken = std::mem::take(reply);
-            taken.truncate(len);
-            taken
+        let exited = REPLY.with_borrow_mut(|reply| {
+            let end = len.min(reply.len());
+            let mut reader = Reader(&reply[..end]);
+            let status = reader.u32().cast_signed();
+            let stdout = reader.bytes();
+            let stderr = reader.bytes();
+            shrink_if_large(reply);
+            Exited {
+                status,
+                stdout,
+                stderr,
+            }
         });
-        let mut reader = Reader(&reply);
-        let status = reader.u32().cast_signed();
-        let stdout = reader.bytes();
-        let stderr = reader.bytes();
-        Ok(Exited {
-            status,
-            stdout,
-            stderr,
-        })
+        Ok(exited)
     }
 }
 
@@ -326,8 +377,10 @@ fn request(input: &[u8]) -> (Run, Shell) {
         memory: Some(reader.u64()),
         sleep: Duration::MAX,
     };
+    let flags = reader.u32();
     let shell = Shell {
-        spawns: reader.u32() != 0,
+        spawns: (flags & 1) != 0,
+        has_links: Cell::new((flags & 2) == 0),
     };
     let run = Run {
         argv,
@@ -434,7 +487,11 @@ pub extern "C" fn python_run() -> usize {
         }));
         nanocode_platform::install(Rc::new(Page)).expect("python.wasm installs its host once");
     }
-    let (run, shell) = INPUT.with_borrow_mut(|input| request(&std::mem::take(input)));
+    let (run, shell) = INPUT.with_borrow_mut(|input| {
+        let parsed = request(input);
+        shrink_if_large(input);
+        parsed
+    });
     let out = PYTHON.with_borrow_mut(|kept| {
         let python = match kept {
             Some(python) => python,
@@ -442,12 +499,26 @@ pub extern "C" fn python_run() -> usize {
                 Ok(python) => kept.insert(python),
                 Err(error) => {
                     let said = format!("python3: cannot start: {error}\n");
-                    return respond(&Ended::Exited(1), &[], said.as_bytes(), &[], 0, Held::default());
+                    return respond(
+                        &Ended::Exited(1),
+                        &[],
+                        said.as_bytes(),
+                        &[],
+                        0,
+                        Held::default(),
+                    );
                 }
             },
         };
         let ran = python.run(run, Rc::new(shell));
-        respond(&ran.ended, &ran.stdout, &ran.stderr, &ran.order, ran.steps, ran.held)
+        respond(
+            &ran.ended,
+            &ran.stdout,
+            &ran.stderr,
+            &ran.order,
+            ran.steps,
+            ran.held,
+        )
     });
     let len = out.len();
     OUTPUT.set(out);

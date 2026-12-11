@@ -105,6 +105,7 @@ export function create(base: SyncFileSystem, options: { bytes: number }): Journa
       record(path)
       base.link!(existing, path)
     }
+  if (base.hasLinks) files.hasLinks = () => base.hasLinks!()
   if (base.links) files.links = (path, follow) => base.links!(path, follow)
   if (base.lstat) files.lstat = (path) => base.lstat!(path)
   if (base.readlink) files.readlink = (path) => base.readlink!(path)
