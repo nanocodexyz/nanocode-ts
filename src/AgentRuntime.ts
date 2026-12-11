@@ -144,6 +144,20 @@ const binaryOpNames: Record<number, string> = {
 const okReply: { ok: unknown } = { ok: null }
 const errorReply: { error: unknown } = { error: null }
 
+type ResponseBody = {
+  controller: AbortController | null
+  done: boolean
+  failure: { error: unknown } | undefined
+  idle: number
+  pending: boolean
+  queue: Uint8Array[]
+  reader: ReadableStreamDefaultReader<Uint8Array>
+  streamAbort: AbortController
+  timing: Contracts.ModelTiming
+  upload: number | undefined
+  waiter: (() => void) | undefined
+}
+
 type Socket = {
   socket: Contracts.MessageSocket
   spare: Contracts.SpareSocket
@@ -643,6 +657,7 @@ function engineHostImports(
   storedOf: () => Map<bigint, Uint8Array>,
   hostOf: () => Contracts.EngineHost,
 ) {
+  let httpReply: Uint8Array = emptyBytes
   let sqlReply: Uint8Array = emptyBytes
   return {
     body_begin: (slot: number, length: number) => pusherOf().begin(slot, length),
@@ -698,6 +713,17 @@ function engineHostImports(
     },
     http_close_sync: (bodyId: number) => {
       hostOf().httpCloseSync?.(bodyId)
+    },
+    http_read_sync: (bodyId: number) => {
+      const chunk = hostOf().httpReadSync?.(bodyId)
+      if (chunk === undefined) return -1
+      if (chunk === null) return -2
+      httpReply = chunk
+      return chunk.byteLength
+    },
+    http_read_take: (pointer: number) => {
+      getMem().set(httpReply, pointer)
+      httpReply = emptyBytes
     },
     dispatch: (id: number, pointer: number, length: number) =>
       hostOf().dispatch(id, getMem().subarray(pointer, pointer + length)),
@@ -1043,17 +1069,7 @@ async function create(
     >
     inflight: Map<number, () => void>
     sleeps: Set<number>
-    bodies: Map<
-      number,
-      {
-        reader: ReadableStreamDefaultReader<Uint8Array>
-        timing: Contracts.ModelTiming
-        controller: AbortController | null
-        idle: number
-        streamAbort: AbortController
-        upload: number | undefined
-      }
-    >
+    bodies: Map<number, ResponseBody>
     sockets: Map<number, Socket>
     commands: Map<number, Pending>
     uploads: Map<number, Upload>
@@ -1117,17 +1133,7 @@ async function create(
     deliveries: new Map(),
     inflight: new Map<number, () => void>(),
     sleeps: new Set<number>(),
-    bodies: new Map<
-      number,
-      {
-        reader: ReadableStreamDefaultReader<Uint8Array>
-        timing: Contracts.ModelTiming
-        controller: AbortController | null
-        idle: number
-        streamAbort: AbortController
-        upload: number | undefined
-      }
-    >(),
+    bodies: new Map<number, ResponseBody>(),
     sockets: new Map<number, Socket>(),
     commands: new Map<number, Pending>(),
     uploads: new Map<number, Upload>(),
@@ -1256,7 +1262,7 @@ async function create(
       const tag = bytes.byteLength >= 2 ? bytes[0]! | (bytes[1]! << 8) : 0xffff
       if (tag <= 0x7f) {
         state.timings.record('bridge.decode', performance.now() - received)
-        void internal.dispatchBinary(id, tag, bytes, received)
+        void internal.dispatchBinary(id, tag, bytes, received, body)
         return
       }
       const request = JSON.parse(state.decoder.decode(bytes))
@@ -1336,7 +1342,17 @@ async function create(
       )
     },
 
-    dispatchBinary(id: number, tag: number, raw: Uint8Array, received: number): void {
+    dispatchBinary(
+      id: number,
+      tag: number,
+      raw: Uint8Array,
+      received: number,
+      body: Uint8Array | ReadableStream<Uint8Array> | undefined,
+    ): void {
+      if (tag === 4) {
+        internal.dispatch(id, internal.decodeHttpStart(raw, body), received)
+        return
+      }
       const op = binaryOpNames[tag]
       if (!op) {
         const request = JSON.parse(state.decoder.decode(raw.subarray(2)))
@@ -1347,53 +1363,12 @@ async function create(
       const started = performance.now()
       state.timings.record(names.queue, started - received)
       if (tag === 1) {
-        const bodyId = readU32(raw, 2)
-        const body = state.bodies.get(bodyId)
-        if (!body) {
-          state.timings.record(names.host, performance.now() - started)
-          if (state.depth > 0)
-            queueMicrotask(() =>
-              internal.completeError(id, new Error('provider response body is closed')),
-            )
-          else internal.completeError(id, new Error('provider response body is closed'))
-          return
-        }
-        const { reader, timing } = body
-        state.counters.body_reads++
-        internal.onCancel(id, () => {
-          state.bodies.delete(bodyId)
-          internal.finishModel(timing, 'cancelled')
-          void reader.cancel().catch(() => undefined)
-          body.controller?.abort()
-        })
-        const readStarted = performance.now()
-        reader.read().then(
+        internal.awaitBody(id, readU32(raw, 2)).then(
           (chunk) => {
-            timing.body_read_wait_ms += performance.now() - readStarted
-            timing.body_reads++
-            if (chunk.done) {
-              state.bodies.delete(bodyId)
-              reader.releaseLock()
-              internal.finishModel(timing, 'eof')
-              internal.completeOk(id, null)
-            } else {
-              const at = internal.elapsed() - timing.started_ms
-              if (chunk.value.byteLength) timing.first_byte_ms ??= at
-              if (timing.last_byte_ms !== undefined)
-                timing.max_chunk_gap_ms = Math.max(
-                  timing.max_chunk_gap_ms,
-                  at - timing.last_byte_ms,
-                )
-              timing.last_byte_ms = at
-              timing.bytes += chunk.value.byteLength
-              internal.completeOk(id, chunk.value)
-            }
+            internal.completeOk(id, chunk)
             state.timings.record(names.host, performance.now() - started)
           },
           (error) => {
-            timing.body_read_wait_ms += performance.now() - readStarted
-            timing.body_reads++
-            internal.finishModel(timing, 'failed')
             internal.completeError(id, error)
             state.timings.record(names.host, performance.now() - started)
           },
@@ -1505,45 +1480,7 @@ async function create(
         let result: unknown
         switch (tag) {
           case 1: {
-            const bodyId = raw[2]! | (raw[3]! << 8) | (raw[4]! << 16) | (raw[5]! << 24)
-            const body = state.bodies.get(bodyId)
-            if (!body) throw new Error('provider response body is closed')
-            const { reader, timing } = body
-            state.counters.body_reads++
-            internal.onCancel(id, () => {
-              state.bodies.delete(bodyId)
-              internal.finishModel(timing, 'cancelled')
-              void reader.cancel().catch(() => undefined)
-              body.controller?.abort()
-            })
-            const readStarted = performance.now()
-            let chunk: ReadableStreamReadResult<Uint8Array>
-            try {
-              chunk = await reader.read()
-            } catch (error) {
-              internal.finishModel(timing, 'failed')
-              throw error
-            } finally {
-              timing.body_read_wait_ms += performance.now() - readStarted
-              timing.body_reads++
-            }
-            if (chunk.done) {
-              state.bodies.delete(bodyId)
-              reader.releaseLock()
-              internal.finishModel(timing, 'eof')
-              result = null
-            } else {
-              const at = internal.elapsed() - timing.started_ms
-              if (chunk.value.byteLength) timing.first_byte_ms ??= at
-              if (timing.last_byte_ms !== undefined)
-                timing.max_chunk_gap_ms = Math.max(
-                  timing.max_chunk_gap_ms,
-                  at - timing.last_byte_ms,
-                )
-              timing.last_byte_ms = at
-              timing.bytes += chunk.value.byteLength
-              result = chunk.value
-            }
+            result = await internal.awaitBody(id, readU32(raw, 2))
             break
           }
           case 10: {
@@ -1585,6 +1522,60 @@ async function create(
       } finally {
         state.timings.record(names.host, performance.now() - started)
       }
+    },
+
+    awaitBody(id: number, bodyId: number): Promise<Uint8Array | null> {
+      const entry = state.bodies.get(bodyId)
+      if (!entry) return Promise.reject(new Error('provider response body is closed'))
+      state.counters.body_reads++
+      let timer: ReturnType<typeof setTimeout> | undefined
+      internal.onCancel(id, () => {
+        if (timer !== undefined) clearTimeout(timer)
+        entry.waiter = undefined
+        state.bodies.delete(bodyId)
+        internal.finishModel(entry.timing, 'cancelled')
+        void entry.reader.cancel().catch(() => undefined)
+        entry.controller?.abort()
+      })
+      try {
+        const ready = internal.takeBody(bodyId, entry)
+        if (ready !== undefined) return Promise.resolve(ready)
+      } catch (error) {
+        return Promise.reject(error)
+      }
+      const readStarted = performance.now()
+      return new Promise((resolve, reject) => {
+        if (entry.idle > 0)
+          timer = setTimeout(() => {
+            entry.waiter = undefined
+            entry.timing.body_read_wait_ms += performance.now() - readStarted
+            entry.timing.body_reads++
+            state.bodies.delete(bodyId)
+            void entry.reader.cancel().catch(() => undefined)
+            entry.streamAbort.abort()
+            internal.finishModel(entry.timing, 'failed')
+            reject(
+              new Error(
+                'provider response stream timed out after the stream idle deadline elapsed',
+              ),
+            )
+          }, entry.idle)
+        entry.waiter = () => {
+          if (timer !== undefined) clearTimeout(timer)
+          entry.timing.body_read_wait_ms += performance.now() - readStarted
+          if (state.bodies.get(bodyId) !== entry) {
+            reject(new Error('provider response body is closed'))
+            return
+          }
+          try {
+            const chunk = internal.takeBody(bodyId, entry)
+            if (chunk === undefined) reject(new Error('provider response body is closed'))
+            else resolve(chunk)
+          } catch (error) {
+            reject(error)
+          }
+        }
+      })
     },
 
     cacheOp(op: string): { queue: string; host: string } {
@@ -1645,7 +1636,123 @@ async function create(
             body.controller?.abort()
           }
         },
+        httpReadSync: (bodyId) => {
+          const entry = state.bodies.get(bodyId)
+          if (!entry || entry.waiter !== undefined) return undefined
+          if (entry.queue.length === 0 && !entry.done) return undefined
+          state.counters.host_calls++
+          state.counters.body_reads++
+          const chunk = internal.takeBody(bodyId, entry)
+          if (chunk) state.counters.bridge_reply_bytes += chunk.byteLength
+          return chunk
+        },
       }
+    },
+
+    decodeHttpStart(
+      raw: Uint8Array,
+      body: Uint8Array | ReadableStream<Uint8Array> | undefined,
+    ): { op: string; [key: string]: any } {
+      const flags = raw[2]!
+      let at = 3
+      const text = (length: number) => {
+        const value = state.decoder.decode(raw.subarray(at, at + length))
+        at += length
+        return value
+      }
+      const short = () => {
+        const length = raw[at]! | (raw[at + 1]! << 8)
+        at += 2
+        return text(length)
+      }
+      const long = () => {
+        const length = readU32(raw, at)
+        at += 4
+        return text(length)
+      }
+      const provider = flags & 1 ? short() : null
+      const method = short()
+      const endpoint = long()
+      const count = readU32(raw, at)
+      at += 4
+      const headers: [string, string][] = []
+      for (let index = 0; index < count; index++) headers.push([short(), long()])
+      const origin = flags & 2 ? long() : null
+      const subagent = flags & 4 ? JSON.parse(long()) : null
+      const upload = flags & 8 ? readU32(raw, at) : undefined
+      if (flags & 8) at += 4
+      const length =
+        flags & 16
+          ? Number(new DataView(raw.buffer, raw.byteOffset + at, 8).getBigUint64(0, true))
+          : undefined
+      return {
+        body,
+        endpoint,
+        headers,
+        length,
+        method,
+        op: 'http_start',
+        origin,
+        provider,
+        subagent,
+        upload,
+      }
+    },
+
+    pump(entry: ResponseBody): void {
+      if (entry.pending || entry.done || entry.failure !== undefined || entry.queue.length > 1)
+        return
+      entry.pending = true
+      entry.reader.read().then(
+        (chunk) => {
+          entry.pending = false
+          if (chunk.done) entry.done = true
+          else {
+            const timing = entry.timing
+            const at = internal.elapsed() - timing.started_ms
+            if (chunk.value.byteLength) timing.first_byte_ms ??= at
+            if (timing.last_byte_ms !== undefined)
+              timing.max_chunk_gap_ms = Math.max(timing.max_chunk_gap_ms, at - timing.last_byte_ms)
+            timing.last_byte_ms = at
+            timing.bytes += chunk.value.byteLength
+            entry.queue.push(chunk.value)
+            internal.pump(entry)
+          }
+          internal.wakeBody(entry)
+        },
+        (error) => {
+          entry.pending = false
+          entry.failure = { error }
+          internal.wakeBody(entry)
+        },
+      )
+    },
+
+    takeBody(bodyId: number, entry: ResponseBody): Uint8Array | null | undefined {
+      const chunk = entry.queue.shift()
+      if (chunk !== undefined) {
+        entry.timing.body_reads++
+        internal.pump(entry)
+        return chunk
+      }
+      if (entry.failure !== undefined) {
+        entry.timing.body_reads++
+        internal.finishModel(entry.timing, 'failed')
+        throw entry.failure.error
+      }
+      if (!entry.done) return undefined
+      entry.timing.body_reads++
+      state.bodies.delete(bodyId)
+      entry.reader.releaseLock()
+      internal.finishModel(entry.timing, 'eof')
+      return null
+    },
+
+    wakeBody(entry: ResponseBody): void {
+      const waiter = entry.waiter
+      if (waiter === undefined) return
+      entry.waiter = undefined
+      queueMicrotask(waiter)
     },
 
     sqlSync(req: Uint8Array, body: Uint8Array): Uint8Array | null {
@@ -2025,14 +2132,21 @@ async function create(
                 ? Math.min(headerIdle, configuredIdle)
                 : headerIdle
               : configuredIdle
-          state.bodies.set(responseBody, {
+          const entry: ResponseBody = {
             controller: held,
+            done: false,
+            failure: undefined,
             idle,
+            pending: false,
+            queue: [],
             reader,
             streamAbort: controller,
             timing,
             upload,
-          })
+            waiter: undefined,
+          }
+          state.bodies.set(responseBody, entry)
+          internal.pump(entry)
           internal.onCancel(id, () => {
             if (!state.bodies.delete(responseBody)) return
             internal.finishModel(timing, 'cancelled')
@@ -2074,76 +2188,8 @@ async function create(
             }
           })
         }
-        case 'http_read': {
-          const body = state.bodies.get(request.id)
-          if (!body) throw new Error('provider response body is closed')
-          const { reader, timing } = body
-          state.counters.body_reads++
-          let idleTimer: ReturnType<typeof setTimeout> | undefined
-          internal.onCancel(id, () => {
-            if (idleTimer !== undefined) clearTimeout(idleTimer)
-            state.bodies.delete(request.id)
-            internal.finishModel(timing, 'cancelled')
-            void reader.cancel().catch(() => undefined)
-            body.controller?.abort()
-          })
-          const readStarted = performance.now()
-          let chunk: ReadableStreamReadResult<Uint8Array>
-          try {
-            chunk =
-              body.idle > 0
-                ? await new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
-                    let settled = false
-                    idleTimer = setTimeout(() => {
-                      if (settled) return
-                      settled = true
-                      state.bodies.delete(request.id)
-                      void reader.cancel().catch(() => undefined)
-                      body.streamAbort.abort()
-                      reject(
-                        new Error(
-                          'provider response stream timed out after the stream idle deadline elapsed',
-                        ),
-                      )
-                    }, body.idle)
-                    reader.read().then(
-                      (value) => {
-                        if (settled) return
-                        settled = true
-                        if (idleTimer !== undefined) clearTimeout(idleTimer)
-                        resolve(value)
-                      },
-                      (error) => {
-                        if (settled) return
-                        settled = true
-                        if (idleTimer !== undefined) clearTimeout(idleTimer)
-                        reject(error)
-                      },
-                    )
-                  })
-                : await reader.read()
-          } catch (error) {
-            internal.finishModel(timing, 'failed')
-            throw error
-          } finally {
-            if (idleTimer !== undefined) clearTimeout(idleTimer)
-            timing.body_read_wait_ms += performance.now() - readStarted
-            timing.body_reads++
-          }
-          if (chunk.done) {
-            state.bodies.delete(request.id)
-            reader.releaseLock()
-            internal.finishModel(timing, 'eof')
-            return null
-          }
-          const at = internal.elapsed() - timing.started_ms
-          if (chunk.value.byteLength) timing.first_byte_ms ??= at
-          if (timing.last_byte_ms !== undefined)
-            timing.max_chunk_gap_ms = Math.max(timing.max_chunk_gap_ms, at - timing.last_byte_ms)
-          timing.last_byte_ms = at
-          timing.bytes += chunk.value.byteLength
-          return chunk.value
-        }
+        case 'http_read':
+          return internal.awaitBody(id, request.id)
         case 'http_write': {
           const upload = state.uploads.get(request.upload)
           if (!upload) throw new Error('request body is closed')

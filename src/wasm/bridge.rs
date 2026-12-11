@@ -35,6 +35,8 @@ unsafe extern "C" {
     fn sql_read(pointer: *mut u8);
     fn wake_sync();
     fn http_close_sync(body_id: u32);
+    fn http_read_sync(body_id: u32) -> i32;
+    fn http_read_take(pointer: *mut u8);
     fn dispatch_body(
         id: u32,
         pointer: *const u8,
@@ -344,11 +346,26 @@ pub fn http_close_sync_call(body_id: u32) {
     unsafe { http_close_sync(body_id) };
 }
 
+pub fn http_read_sync_call(body_id: u32) -> Option<Option<Vec<u8>>> {
+    match unsafe { http_read_sync(body_id) } {
+        -2 => Some(None),
+        length if length >= 0 => {
+            let mut chunk = vec![0u8; length as usize];
+            if length > 0 {
+                unsafe { http_read_take(chunk.as_mut_ptr()) };
+            }
+            Some(Some(chunk))
+        }
+        _ => None,
+    }
+}
+
 #[repr(u16)]
 #[derive(Clone, Copy)]
 pub enum OpTag {
     HttpRead = 1,
     ToolCall = 3,
+    HttpStart = 4,
     Sleep = 10,
 }
 
@@ -391,7 +408,17 @@ impl BinaryRequest {
     }
 }
 
+pub enum BinaryBody<'a> {
+    Inline(&'a [u8]),
+    None,
+    Pushed(u32),
+}
+
 pub fn start_binary_with(fill: impl FnOnce(&mut Vec<u8>)) -> BinaryRequest {
+    start_binary_body(fill, BinaryBody::None)
+}
+
+pub fn start_binary_body(fill: impl FnOnce(&mut Vec<u8>), body: BinaryBody<'_>) -> BinaryRequest {
     let id = NEXT.with_borrow_mut(|next| {
         *next = next
             .checked_add(1)
@@ -404,15 +431,21 @@ pub fn start_binary_with(fill: impl FnOnce(&mut Vec<u8>)) -> BinaryRequest {
     ENCODE_BUF.with_borrow_mut(|bytes| {
         bytes.clear();
         fill(bytes);
-        unsafe { dispatch(id, bytes.as_ptr(), bytes.len()) };
+        match body {
+            BinaryBody::Inline(body) => unsafe {
+                dispatch_body(id, bytes.as_ptr(), bytes.len(), body.as_ptr(), body.len());
+            },
+            BinaryBody::None => unsafe { dispatch(id, bytes.as_ptr(), bytes.len()) },
+            BinaryBody::Pushed(slot) => unsafe {
+                dispatch_pushed(id, bytes.as_ptr(), bytes.len(), slot);
+            },
+        }
         if bytes.capacity() > 64 * 1024 {
             *bytes = Vec::with_capacity(1024);
         }
     });
     BinaryRequest { guard, receiver }
 }
-
-
 
 pub async fn bytes_binary(bytes: &[u8]) -> Result<Option<Vec<u8>>, Value> {
     optional(request_binary(bytes).await)
@@ -550,28 +583,11 @@ impl PushedBody {
         unsafe { body_push_cached(self.slot, lo, hi) as usize }
     }
 
-    pub async fn dispatch_reply(mut self, request: &impl serde::Serialize) -> Reply {
-        let id = NEXT.with_borrow_mut(|next| {
-            *next = next
-                .checked_add(1)
-                .expect("host request identifier overflow");
-            *next
-        });
-        let (sender, receiver) = oneshot::channel();
-        PENDING.with_borrow_mut(|pending| pending.insert(id, sender));
-        let guard = Pending(id);
+    pub async fn dispatch_binary(mut self, fill: impl FnOnce(&mut Vec<u8>)) -> Reply {
         self.active = false;
-        ENCODE_BUF.with_borrow_mut(|bytes| {
-            bytes.clear();
-            serde_json::to_writer(&mut *bytes, request).expect("encode host request");
-            unsafe { dispatch_pushed(id, bytes.as_ptr(), bytes.len(), self.slot) };
-            if bytes.capacity() > 64 * 1024 {
-                *bytes = Vec::with_capacity(1024);
-            }
-        });
-        let response = receiver.await.expect("host request sender dropped");
-        drop(guard);
-        response
+        start_binary_body(fill, BinaryBody::Pushed(self.slot))
+            .wait()
+            .await
     }
 }
 
@@ -585,13 +601,6 @@ impl Drop for PushedBody {
 
 pub async fn call_with_body(request: Value, body: impl AsRef<[u8]>) -> Result<Value, Value> {
     settle(send_encoded(&request, Some(body)).await)
-}
-
-pub async fn request_with_body_ref(
-    request: &impl serde::Serialize,
-    body: impl AsRef<[u8]>,
-) -> Reply {
-    send_encoded(request, Some(body)).await
 }
 
 pub async fn call_with_body_ref(
