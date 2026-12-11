@@ -15,23 +15,41 @@ const defaultMaxMemoryBytes = 48 * 1024 * 1024
 
 function assetLoader(
   options: create.Options<Env>,
-): (env: Env) => () => Promise<Uint8Array | ArrayBuffer> {
+): (env: Env) => () => Promise<Uint8Array | ArrayBuffer | RustPython.PreparedImage> {
   const path = options.assetPath ?? defaultAssetPath
-  let pending: Promise<Uint8Array | ArrayBuffer> | undefined
-  return (env) => async () => {
-    if (pending !== undefined) return pending
-    const load = (async () => {
-      if (options.data) return options.data(env)
-      if (!env.ASSETS) throw new Error('ASSETS binding is required for python.data')
-      const response = await env.ASSETS.fetch(new Request('https://assets.invalid' + path))
-      if (!response.ok) throw new Error('ASSETS answered ' + response.status + ' for ' + path)
-      return new Uint8Array(await response.arrayBuffer())
-    })()
-    pending = load
-    try {
-      return await load
-    } finally {
-      if (pending === load) pending = undefined
+  let pending: Promise<Uint8Array | ArrayBuffer | RustPython.PreparedImage> | undefined
+  let currentAssets: Fetcher | undefined
+  const fetchRange = async (start: number, endInclusive: number): Promise<Uint8Array> => {
+    const assets = currentAssets
+    if (!assets) throw new Error('ASSETS binding is required for python.data')
+    const response = await assets.fetch(
+      new Request('https://assets.invalid' + path, {
+        headers: { range: 'bytes=' + start + '-' + endInclusive },
+      }),
+    )
+    if (!response.ok && response.status !== 206)
+      throw new Error('ASSETS answered ' + response.status + ' for ' + path)
+    return new Uint8Array(await response.arrayBuffer())
+  }
+  return (env) => {
+    if (env.ASSETS) currentAssets = env.ASSETS
+    return async () => {
+      if (env.ASSETS) currentAssets = env.ASSETS
+      if (pending !== undefined) return pending
+      const load = (async () => {
+        if (options.data) return options.data(env)
+        if (!env.ASSETS) throw new Error('ASSETS binding is required for python.data')
+        if (RustPython.suspends) return RustPython.prepareRangeImage(fetchRange)
+        const response = await env.ASSETS.fetch(new Request('https://assets.invalid' + path))
+        if (!response.ok) throw new Error('ASSETS answered ' + response.status + ' for ' + path)
+        return new Uint8Array(await response.arrayBuffer())
+      })()
+      pending = load
+      try {
+        return await load
+      } finally {
+        if (pending === load) pending = undefined
+      }
     }
   }
 }

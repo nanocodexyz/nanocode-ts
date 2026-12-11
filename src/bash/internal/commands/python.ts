@@ -521,7 +521,7 @@ function startPreparedData(options: PythonOptions): Promise<RustPython.PreparedI
     const data = await (typeof options.data === 'function'
       ? options.data()
       : (options.data ?? packagedData()))
-    return data ? RustPython.prepareImage(data) : undefined
+    return !data ? undefined : RustPython.isPrepared(data) ? data : RustPython.prepareImage(data)
   })()
   preparedDataLoads.set(key, promise)
   void promise.then(
