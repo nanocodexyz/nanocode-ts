@@ -8,7 +8,7 @@ use nanocode::{
         Replaced, Started, Submission, Submitted, TurnLog, TurnRecord, TurnState,
     },
 };
-#[cfg(feature = "full")]
+#[cfg(feature = "front")]
 use nanocode_code_mode::code_mode::CellJournals;
 use nanocode_tool_host::effects::EffectGate;
 use nanocode_turnlog::EffectClass;
@@ -45,7 +45,7 @@ impl Log {
         }
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "front")]
     pub fn journals(&self) -> CellJournals {
         match self {
             Self::Gates(gates) => gates

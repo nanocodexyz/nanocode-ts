@@ -49,14 +49,25 @@ agents = [
     "dep:tracing",
 ]
 resume-only = ["dep:memchr", "dep:nanocode-gatelog", "dep:nanocode-zstd"]
-full = [
+antigravity = ["nanocode/antigravity"]
+codex = ["nanocode/codex"]
+pi = ["nanocode/pi"]
+log-query = ["nanocode/log-query"]
+subagents-lite = ["nanocode/subagents-lite"]
+subagents = ["subagents-lite", "nanocode/subagents"]
+front = [
     "agents",
-    "board",
     "code-mode",
-    "nanocode/antigravity",
-    "nanocode/codex",
-    "nanocode/pi",
-    "nanocode/subagents",
+    "codex",
+    "subagents-lite",
+]
+full = [
+    "front",
+    "antigravity",
+    "board",
+    "log-query",
+    "pi",
+    "subagents",
 ]
 local-cells = ["code-mode", "nanocode/local-cells"]
 heap-count = ["agents"]
@@ -110,6 +121,33 @@ opt-level = "z"
 
 [profile.resume.package.nanocode-zstd]
 opt-level = "z"
+
+[profile.front]
+inherits = "wasm"
+
+[profile.front.package.memchr]
+opt-level = 3
+
+[profile.front.package.nanocode-compression]
+opt-level = 3
+
+[profile.front.package.nanocode-digest]
+opt-level = 3
+
+[profile.front.package.nanocode-gatelog]
+opt-level = 3
+
+[profile.front.package.nanocode-gates]
+opt-level = "s"
+
+[profile.front.package.nanocode-sys]
+opt-level = 3
+
+[profile.front.package.nanocode-zstd]
+opt-level = 3
+
+[profile.front.package.serde_json]
+opt-level = "s"
 
 [profile.gates]
 inherits = "wasm"
@@ -178,4 +216,4 @@ serde_json = { path = "../nanocodex/crates/patches/serde_json" }
 unicode-normalization = { path = "../nanocodex/crates/core/unicode-normalization" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nanocode_gates_only)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nanocode_gates_only)', 'cfg(nanocode_claude_codex_only)', 'cfg(nanocode_claude_only)'] }

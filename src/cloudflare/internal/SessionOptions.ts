@@ -235,6 +235,7 @@ export function config<E extends App.Env>(
     ...(app.subagentBudgets ? { subagent_budgets: true } : {}),
     cell_interrupt_checks: cellInterruptChecks,
     cell_memory_bytes: Math.floor(runtimeMemoryBudgetBytes / 2),
+    ...(app.cells ? { host_cells: true } : {}),
     ...(app.cellYieldMs === undefined ? {} : { cell_yield_ms: app.cellYieldMs }),
     ...(descriptor.claude_orchestration === undefined
       ? {}
@@ -373,6 +374,7 @@ export function runtime<E extends App.Env>(
   const owner = {}
 
   return {
+    ...(app.cells ? { cells: typeof app.cells === 'function' ? app.cells() : app.cells } : {}),
     ...(shell ? { workspace: shell.workspace() } : {}),
     ...(descriptor.project_instructions && !child
       ? { instructions: descriptor.project_instructions }

@@ -244,13 +244,11 @@ dependencies = [
  "nanocode-gates",
  "nanocode-platform",
  "nanocode-process-contracts",
- "nanocode-scope",
  "nanocode-subagents",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-trace",
- "nanocode-turnlog",
  "serde",
  "serde_json",
 ]
@@ -307,7 +305,6 @@ dependencies = [
  "nanocode-tool-host",
  "nanocode-tool-runtime",
  "nanocode-trace",
- "nanocode-turnlog",
  "serde",
  "serde_json",
 ]
@@ -743,7 +740,6 @@ dependencies = [
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-trace",
- "nanocode-turnlog",
  "nanocode-workspace-fs",
  "serde",
  "serde_json",
@@ -842,10 +838,8 @@ name = "nanocode-log-query"
 version = "0.7.0"
 dependencies = [
  "nanocode-durability-core",
- "nanocode-partitions",
  "nanocode-platform",
  "nanocode-sync",
- "nanocode-turnlog",
  "serde",
  "serde_json",
 ]
@@ -863,7 +857,6 @@ dependencies = [
  "nanocode-sync",
  "nanocode-tool-host",
  "nanocode-tools",
- "nanocode-turnlog",
  "serde",
  "serde_json",
 ]
@@ -944,7 +937,6 @@ dependencies = [
  "nanocode-tool-provider",
  "nanocode-tools",
  "nanocode-trace",
- "nanocode-turnlog",
  "nanocode-types",
  "serde",
  "serde_json",
@@ -1112,7 +1104,6 @@ dependencies = [
  "nanocode-tool-provider",
  "nanocode-tools",
  "nanocode-trace",
- "nanocode-turnlog",
  "nanocode-types",
  "nanocode-types-core",
  "serde",
@@ -1190,7 +1181,6 @@ dependencies = [
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-sys",
- "nanocode-trace",
  "nanocode-types-core",
  "serde",
  "serde_json",
