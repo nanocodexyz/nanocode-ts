@@ -13,7 +13,7 @@ type Exports = {
 
 type Instance = {
   call: (() => Promise<unknown>) | undefined
-  data: Uint8Array
+  data: ImageData
   exports: Exports
   files: SyncFileSystem | undefined
   held: number
@@ -132,10 +132,18 @@ function trackModule(module: WebAssembly.Module): void {
   trackedModules.add(ref)
 }
 
+export type DataSource = {
+  readonly byteLength: number
+  read(offset: number, length: number): Uint8Array | Promise<Uint8Array>
+  retainedBytes?(): number
+}
+
+export type ImageData = Uint8Array | DataSource
+
 type ImageBase = {
   readonly base: number
   readonly bytes: Uint8Array
-  readonly data: Uint8Array
+  readonly data: ImageData
   readonly length: number
 }
 
@@ -150,7 +158,7 @@ export type Image =
 
 export type PreparedImage = {
   readonly base: number
-  readonly blob: Uint8Array
+  readonly blob: ImageData
   readonly bytes: Uint8Array
   readonly digest: Uint8Array
   readonly length: number
@@ -184,7 +192,7 @@ function descriptor(module: WebAssembly.Module): Uint8Array | undefined {
   return section && new Uint8Array(section)
 }
 
-function blob(module: WebAssembly.Module): Uint8Array {
+function blob(module: WebAssembly.Module): ImageData {
   const image = images.get(module)
   if (image) return image.data
   let data = sectionData.get(module)
@@ -346,7 +354,11 @@ export function retainedBytes(): number {
     }
     const image = images.get(module)
     if (image) {
-      total += image.bytes.byteLength + image.data.byteLength
+      const dataBytes =
+        image.data instanceof Uint8Array
+          ? image.data.byteLength
+          : (image.data.retainedBytes?.() ?? 0)
+      total += image.bytes.byteLength + dataBytes
       const mem = liveImageMemory(module, image)
       if (mem) total += mem.byteLength
     }
@@ -357,7 +369,9 @@ export function retainedBytes(): number {
   return total
 }
 
-function isPrepared(value: Uint8Array | ArrayBuffer | PreparedImage): value is PreparedImage {
+export function isPrepared(
+  value: Uint8Array | ArrayBuffer | PreparedImage,
+): value is PreparedImage {
   return (
     typeof value === 'object' &&
     value !== null &&
@@ -386,6 +400,151 @@ export function prepareImage(data: Uint8Array | ArrayBuffer): PreparedImage {
     blob: bytes.subarray(56 + packed, 56 + packed + blobLength),
     bytes: packedSlice,
     digest: bytes.subarray(8, 56),
+    length,
+    memory,
+  }
+}
+
+const defaultRangePageBytes = 128 * 1024
+const defaultRangeCacheBytes = 4 * 1024 * 1024
+
+function createRangeDataSource(
+  fetchRange: (start: number, endInclusive: number) => Promise<Uint8Array>,
+  baseOffset: number,
+  byteLength: number,
+  options?: { maxCacheBytes?: number | undefined; pageBytes?: number | undefined },
+): DataSource {
+  const pageBytes = Math.max(4096, options?.pageBytes ?? defaultRangePageBytes)
+  const maxCacheBytes = Math.max(pageBytes * 2, options?.maxCacheBytes ?? defaultRangeCacheBytes)
+  const cache = new Map<number, Uint8Array>()
+  const inflight = new Map<number, Promise<Uint8Array>>()
+  let cacheBytes = 0
+
+  const touch = (page: number, bytes: Uint8Array): Uint8Array => {
+    cache.delete(page)
+    cache.set(page, bytes)
+    return bytes
+  }
+
+  const store = (page: number, bytes: Uint8Array): Uint8Array => {
+    const existing = cache.get(page)
+    if (existing) {
+      cacheBytes -= existing.byteLength
+      cache.delete(page)
+    }
+    cache.set(page, bytes)
+    cacheBytes += bytes.byteLength
+    while (cacheBytes > maxCacheBytes && cache.size > 1) {
+      const oldest = cache.keys().next().value as number | undefined
+      if (oldest === undefined) break
+      const dropped = cache.get(oldest)
+      cache.delete(oldest)
+      if (dropped) cacheBytes -= dropped.byteLength
+    }
+    return bytes
+  }
+
+  const loadPage = (page: number): Promise<Uint8Array> => {
+    const cached = cache.get(page)
+    if (cached) return Promise.resolve(touch(page, cached))
+    const pending = inflight.get(page)
+    if (pending) return pending
+    const start = page * pageBytes
+    const end = Math.min(byteLength, start + pageBytes) - 1
+    const promise = fetchRange(baseOffset + start, baseOffset + end)
+      .then((raw) => {
+        const expected = end - start + 1
+        const slice =
+          raw.byteLength === expected
+            ? raw
+            : raw.byteLength >= baseOffset + end + 1
+              ? raw.subarray(baseOffset + start, baseOffset + end + 1)
+              : raw.subarray(0, expected)
+        return store(page, slice)
+      })
+      .finally(() => {
+        if (inflight.get(page) === promise) inflight.delete(page)
+      })
+    inflight.set(page, promise)
+    return promise
+  }
+
+  return {
+    byteLength,
+    read(offset, length) {
+      if (length === 0) return new Uint8Array(0)
+      const firstPage = Math.floor(offset / pageBytes)
+      const lastPage = Math.floor((offset + length - 1) / pageBytes)
+      if (firstPage === lastPage) {
+        const hit = cache.get(firstPage)
+        if (hit) {
+          touch(firstPage, hit)
+          const local = offset - firstPage * pageBytes
+          return hit.subarray(local, local + length)
+        }
+        return loadPage(firstPage).then((page) => {
+          const local = offset - firstPage * pageBytes
+          return page.subarray(local, local + length)
+        })
+      }
+      let allCached = true
+      for (let p = firstPage; p <= lastPage; p++) {
+        if (!cache.has(p)) {
+          allCached = false
+          break
+        }
+      }
+      const assemble = (pages: Uint8Array[]): Uint8Array => {
+        const out = new Uint8Array(length)
+        let written = 0
+        for (let i = 0; i < pages.length; i++) {
+          const page = pages[i]!
+          const startInPage = i === 0 ? offset - firstPage * pageBytes : 0
+          const take = Math.min(page.length - startInPage, length - written)
+          out.set(page.subarray(startInPage, startInPage + take), written)
+          written += take
+        }
+        return out
+      }
+      if (allCached) {
+        const pages: Uint8Array[] = []
+        for (let p = firstPage; p <= lastPage; p++) pages.push(touch(p, cache.get(p)!))
+        return assemble(pages)
+      }
+      const promises: Promise<Uint8Array>[] = []
+      for (let p = firstPage; p <= lastPage; p++) promises.push(loadPage(p))
+      return Promise.all(promises).then(assemble)
+    },
+    retainedBytes() {
+      return cacheBytes
+    },
+  }
+}
+
+export async function prepareRangeImage(
+  fetchRange: (start: number, endInclusive: number) => Promise<Uint8Array>,
+  options?: { maxCacheBytes?: number | undefined; pageBytes?: number | undefined },
+): Promise<PreparedImage> {
+  const head = await fetchRange(0, 55)
+  if (head.length > 56) return prepareImage(head)
+  if (head.length < 56 || text.decode(head.subarray(0, 8)) !== imageMagic)
+    throw new Error('it is not a python.data image of this format')
+  const view = new DataView(head.buffer, head.byteOffset, 56)
+  const base = view.getUint32(40, true)
+  const length = view.getUint32(44, true)
+  const packed = view.getUint32(48, true)
+  const blobLength = view.getUint32(52, true)
+  const packedRaw = await fetchRange(56, 56 + packed - 1)
+  if (packedRaw.length === 56 + packed + blobLength) return prepareImage(packedRaw)
+  const packedSlice = packedRaw.length === packed ? packedRaw : packedRaw.subarray(0, packed)
+  if (packedSlice.length !== packed) throw new Error('it is truncated')
+  const memory = gunzip(packedSlice)
+  memory.catch(() => {})
+  return {
+    base,
+    blob: createRangeDataSource(fetchRange, 56 + packed, blobLength, options),
+    bytes: packedSlice,
+    digest: head.subarray(8, 56),
     length,
     memory,
   }
@@ -663,14 +822,28 @@ async function instantiate(
             })
           : answer(exited)
       },
-      host_data(offset: number, ptr: number, len: number) {
+      host_data(offset: number, ptr: number, len: number): number | Promise<number> {
         const data = state.data
         offset >>>= 0
         len >>>= 0
-        if (offset + len > data.length) return 1
-        new Uint8Array(state.exports.memory.buffer, ptr >>> 0, len).set(
-          data.subarray(offset, offset + len),
-        )
+        if (data instanceof Uint8Array) {
+          if (offset + len > data.length) return 1
+          new Uint8Array(state.exports.memory.buffer, ptr >>> 0, len).set(
+            data.subarray(offset, offset + len),
+          )
+          return 0
+        }
+        if (offset + len > data.byteLength) return 1
+        const chunk = data.read(offset, len)
+        if (chunk instanceof Promise) {
+          return chunk.then((bytes) => {
+            if (bytes.length < len) return 1
+            new Uint8Array(state.exports.memory.buffer, ptr >>> 0, len).set(bytes.subarray(0, len))
+            return 0
+          })
+        }
+        if (chunk.length < len) return 1
+        new Uint8Array(state.exports.memory.buffer, ptr >>> 0, len).set(chunk.subarray(0, len))
         return 0
       },
       host_stopped() {
@@ -703,6 +876,7 @@ async function instantiate(
   }
   if (suspends) {
     const python = imports.python as Record<string, unknown>
+    python['host_data'] = new jspi.Suspending!(imports.python.host_data)
     python['host_fs'] = new jspi.Suspending!(imports.python.host_fs)
     python['host_spawn'] = new jspi.Suspending!(imports.python.host_spawn)
     python['host_stopped'] = new jspi.Suspending!(imports.python.host_stopped)

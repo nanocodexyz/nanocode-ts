@@ -39,11 +39,19 @@ export type Package = {
   version: string
 }
 
+import type { PreparedImage } from './internal/commands/rustpython.ts'
+
 export type Data =
   | Uint8Array
   | ArrayBuffer
-  | Promise<Uint8Array | ArrayBuffer>
-  | (() => Uint8Array | ArrayBuffer | Promise<Uint8Array | ArrayBuffer | undefined> | undefined)
+  | PreparedImage
+  | Promise<Uint8Array | ArrayBuffer | PreparedImage>
+  | (() =>
+      | Uint8Array
+      | ArrayBuffer
+      | PreparedImage
+      | Promise<Uint8Array | ArrayBuffer | PreparedImage | undefined>
+      | undefined)
 
 type Loads = WebAssembly.Module | (() => Promise<WebAssembly.Module>)
 
