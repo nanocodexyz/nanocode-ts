@@ -139,7 +139,19 @@ const binaryOpNames: Record<number, string> = {
   10: 'sleep',
   20: 'http_start',
   21: 'turn_finished',
+  30: 'gate_append',
+  31: 'gate_chunks',
+  32: 'gate_claim',
+  33: 'gate_live',
+  34: 'gate_live_after',
+  35: 'gate_template',
+  36: 'gate_tip',
+  37: 'gate_put_template',
 }
+
+const liveFrameTag = 2
+
+const sqlTag = 5
 
 const okReply: { ok: unknown } = { ok: null }
 const errorReply: { error: unknown } = { error: null }
@@ -1253,9 +1265,14 @@ async function create(
           internal.notify()
           return
         }
-        const request = JSON.parse(state.decoder.decode(bytes))
-        state.timings.record('bridge.decode', performance.now() - received)
-        if (request.op === 'live_events') state.options.live?.(request.events)
+        if (bytes[0] === liveFrameTag) {
+          if (!state.options.live) return
+          const events = decodeLive(bytes, state.decoder)
+          state.timings.record('bridge.decode', performance.now() - received)
+          state.options.live(events)
+          return
+        }
+        internal.fail(new Error('unknown host notification frame ' + bytes[0]))
         return
       }
       state.inflight.set(id, noop)
@@ -1276,60 +1293,6 @@ async function create(
       const names = state.opNames.get(op) ?? internal.cacheOp(op)
       const started = performance.now()
       state.timings.record(names.queue, started - received)
-      if (op === 'log' || op === 'store') {
-        if (!internal.live(id)) {
-          state.timings.record(names.host, performance.now() - started)
-          if (state.depth > 0) queueMicrotask(() => internal.completeOk(id, null))
-          else internal.completeOk(id, null)
-          return
-        }
-        if (op === 'log') state.counters.log_calls++
-        else state.counters.store_calls++
-        const sqlStarted = op === 'store' ? performance.now() : 0
-        try {
-          const result = state.sql.transaction(
-            op,
-            request.operation,
-            internal.statements(request.statements, request.body),
-            request.access,
-          )
-          if (result instanceof Promise) {
-            result.then(
-              (rows) => {
-                if (op === 'store')
-                  state.checkpointTimings.record(request.operation, performance.now() - sqlStarted)
-                try {
-                  internal.completeOk(id, internal.rows(rows))
-                } catch (error) {
-                  internal.completeError(id, error)
-                } finally {
-                  state.timings.record(names.host, performance.now() - started)
-                }
-              },
-              (error) => {
-                if (op === 'store')
-                  state.checkpointTimings.record(request.operation, performance.now() - sqlStarted)
-                internal.completeError(id, error)
-                state.timings.record(names.host, performance.now() - started)
-              },
-            )
-            return
-          }
-          if (op === 'store')
-            state.checkpointTimings.record(request.operation, performance.now() - sqlStarted)
-          const encoded = internal.rows(result)
-          state.timings.record(names.host, performance.now() - started)
-          if (state.depth > 0) queueMicrotask(() => internal.completeOk(id, encoded))
-          else internal.completeOk(id, encoded)
-        } catch (error) {
-          if (op === 'store')
-            state.checkpointTimings.record(request.operation, performance.now() - sqlStarted)
-          state.timings.record(names.host, performance.now() - started)
-          if (state.depth > 0) queueMicrotask(() => internal.completeError(id, error))
-          else internal.completeError(id, error)
-        }
-        return
-      }
       internal.execute(id, request).then(
         (result) => {
           internal.completeOk(id, result)
@@ -1351,6 +1314,10 @@ async function create(
     ): void {
       if (tag === 4) {
         internal.dispatch(id, internal.decodeHttpStart(raw, body), received)
+        return
+      }
+      if (tag === sqlTag) {
+        internal.dispatchSql(id, raw, body instanceof Uint8Array ? body : emptyBytes, received)
         return
       }
       const op = binaryOpNames[tag]
@@ -1465,7 +1432,150 @@ async function create(
         }
         return
       }
-      void internal.dispatchBinaryAsync(id, tag, op, names, raw, started)
+      void internal.dispatchBinaryAsync(
+        id,
+        tag,
+        op,
+        names,
+        raw,
+        body instanceof Uint8Array ? body : emptyBytes,
+        started,
+      )
+    },
+
+    dispatchSql(id: number, raw: Uint8Array, body: Uint8Array, received: number): void {
+      const started = performance.now()
+      const fail = (error: unknown) => {
+        if (state.depth > 0) queueMicrotask(() => internal.completeError(id, error))
+        else internal.completeError(id, error)
+      }
+      let request: SqlRequest
+      try {
+        request = internal.decodeSql(raw, 2, body)
+      } catch (error) {
+        fail(error)
+        return
+      }
+      const kind = request.kind
+      const names = state.opNames.get(kind) ?? internal.cacheOp(kind)
+      state.timings.record(names.queue, started - received)
+      if (!internal.live(id)) {
+        state.timings.record(names.host, performance.now() - started)
+        if (state.depth > 0) queueMicrotask(() => internal.completeOk(id, null))
+        else internal.completeOk(id, null)
+        return
+      }
+      if (kind === 'log') state.counters.log_calls++
+      else state.counters.store_calls++
+      const operation = request.operation
+      const sqlStarted = kind === 'store' ? performance.now() : 0
+      try {
+        const result = state.sql.transaction(kind, operation, request.statements, request.access)
+        if (result instanceof Promise) {
+          result.then(
+            (rows) => {
+              if (kind === 'store')
+                state.checkpointTimings.record(operation, performance.now() - sqlStarted)
+              try {
+                internal.completeOk(id, internal.rows(rows))
+              } catch (error) {
+                internal.completeError(id, error)
+              } finally {
+                state.timings.record(names.host, performance.now() - started)
+              }
+            },
+            (error) => {
+              if (kind === 'store')
+                state.checkpointTimings.record(operation, performance.now() - sqlStarted)
+              internal.completeError(id, error)
+              state.timings.record(names.host, performance.now() - started)
+            },
+          )
+          return
+        }
+        if (kind === 'store')
+          state.checkpointTimings.record(operation, performance.now() - sqlStarted)
+        const encoded = internal.rows(result)
+        state.timings.record(names.host, performance.now() - started)
+        if (state.depth > 0) queueMicrotask(() => internal.completeOk(id, encoded))
+        else internal.completeOk(id, encoded)
+      } catch (error) {
+        if (kind === 'store')
+          state.checkpointTimings.record(operation, performance.now() - sqlStarted)
+        state.timings.record(names.host, performance.now() - started)
+        fail(error)
+      }
+    },
+
+    decodeSql(req: Uint8Array, start: number, body: Uint8Array): SqlRequest {
+      const kind: Contracts.SqlKind = req[start] === 0 ? 'log' : 'store'
+      const accessByte = req[start + 1]!
+      const access: Contracts.SqlAccess =
+        accessByte === 0 ? 'read' : accessByte === 1 ? 'write' : 'schema'
+      let pos = start + 2
+      const opLen = req[pos]! | (req[pos + 1]! << 8)
+      pos += 2
+      const operation = state.decoder.decode(req.subarray(pos, pos + opLen))
+      pos += opLen
+      const stmtCount = req[pos]! | (req[pos + 1]! << 8)
+      pos += 2
+      const owned =
+        body.byteOffset === 0 &&
+        body.byteLength === body.buffer.byteLength &&
+        body.buffer instanceof ArrayBuffer
+      const statements: Contracts.Statement[] = new Array(stmtCount)
+      for (let s = 0; s < stmtCount; s++) {
+        const isNew = req[pos++]!
+        const sqlId = readU32(req, pos)
+        pos += 4
+        let query: string
+        if (isNew === 1) {
+          const sqlLen = readU32(req, pos)
+          pos += 4
+          query = state.decoder.decode(req.subarray(pos, pos + sqlLen))
+          pos += sqlLen
+          state.queries.set(sqlId, query)
+        } else {
+          const found = state.queries.get(sqlId)
+          if (found === undefined) throw new Error('unknown interned SQL statement ' + sqlId)
+          query = found
+        }
+        const paramCount = req[pos]! | (req[pos + 1]! << 8)
+        pos += 2
+        const stmt = new Array(1 + paramCount)
+        stmt[0] = query
+        for (let p = 0; p < paramCount; p++) {
+          const tag = req[pos++]!
+          if (tag === 0) {
+            const len = readU32(req, pos)
+            pos += 4
+            stmt[1 + p] = state.decoder.decode(req.subarray(pos, pos + len))
+            pos += len
+          } else if (tag === 1) {
+            const lo = readU32(req, pos)
+            const hi =
+              req[pos + 4]! | (req[pos + 5]! << 8) | (req[pos + 6]! << 16) | (req[pos + 7]! << 24)
+            pos += 8
+            const value = hi * 4294967296 + lo
+            stmt[1 + p] = Number.isSafeInteger(value)
+              ? String(value)
+              : String((BigInt(hi) << 32n) + BigInt(lo))
+          } else if (tag === 2) {
+            const off = readU32(req, pos)
+            const len = readU32(req, pos + 4)
+            pos += 8
+            stmt[1 + p] =
+              owned && off === 0 && len !== 0 && len === body.byteLength
+                ? body.buffer
+                : body.slice(off, off + len).buffer
+          } else {
+            throw new Error('unknown SQL parameter tag ' + tag)
+          }
+        }
+        statements[s] = stmt as Contracts.Statement
+      }
+      if (pos !== req.byteLength) throw new Error('SQL request has trailing bytes')
+      return { access, kind, operation, statements }
     },
 
     async dispatchBinaryAsync(
@@ -1474,6 +1584,7 @@ async function create(
       op: string,
       names: { queue: string; host: string },
       raw: Uint8Array,
+      body: Uint8Array,
       started: number,
     ): Promise<void> {
       try {
@@ -1508,6 +1619,22 @@ async function create(
                 clearTimeout(timer)
               })
             })
+            break
+          }
+          case 21: {
+            const requestId = state.decoder.decode(raw.subarray(2))
+            result = internal.live(id) ? ((await state.options.finishing?.(requestId)) ?? {}) : null
+            break
+          }
+          case 30:
+          case 31:
+          case 32:
+          case 33:
+          case 34:
+          case 35:
+          case 36:
+          case 37: {
+            result = internal.live(id) ? await internal.gate(tag, raw, body) : null
             break
           }
           default: {
@@ -1757,60 +1884,11 @@ async function create(
 
     sqlSync(req: Uint8Array, body: Uint8Array): Uint8Array | null {
       if (state.sql.sync_reads !== true || state.stopped) return null
-      const kind: Contracts.SqlKind = req[0] === 0 ? 'log' : 'store'
-      const accessByte = req[1]!
-      const access: Contracts.SqlAccess =
-        accessByte === 0 ? 'read' : accessByte === 1 ? 'write' : 'schema'
-      let pos = 2
-      const opLen = req[pos]! | (req[pos + 1]! << 8)
-      pos += 2
-      const operation = state.decoder.decode(req.subarray(pos, pos + opLen))
-      pos += opLen
-      const stmtCount = req[pos]! | (req[pos + 1]! << 8)
-      pos += 2
-      const statements: Contracts.Statement[] = new Array(stmtCount)
-      for (let s = 0; s < stmtCount; s++) {
-        const isNew = req[pos++]!
-        const sqlId = readU32(req, pos)
-        pos += 4
-        let query: string
-        if (isNew === 1) {
-          const sqlLen = readU32(req, pos)
-          pos += 4
-          query = state.decoder.decode(req.subarray(pos, pos + sqlLen))
-          pos += sqlLen
-          state.queries.set(sqlId, query)
-        } else {
-          const found = state.queries.get(sqlId)
-          if (found === undefined) throw new Error('unknown interned SQL statement ' + sqlId)
-          query = found
-        }
-        const paramCount = req[pos]! | (req[pos + 1]! << 8)
-        pos += 2
-        const stmt = new Array(1 + paramCount)
-        stmt[0] = query
-        for (let p = 0; p < paramCount; p++) {
-          const tag = req[pos++]!
-          if (tag === 0) {
-            const len = readU32(req, pos)
-            pos += 4
-            stmt[1 + p] = state.decoder.decode(req.subarray(pos, pos + len))
-            pos += len
-          } else if (tag === 1) {
-            const lo = readU32(req, pos)
-            const hi =
-              req[pos + 4]! | (req[pos + 5]! << 8) | (req[pos + 6]! << 16) | (req[pos + 7]! << 24)
-            pos += 8
-            stmt[1 + p] = String(lo + hi * 4294967296)
-          } else if (tag === 2) {
-            const off = readU32(req, pos)
-            const len = readU32(req, pos + 4)
-            pos += 8
-            stmt[1 + p] = body.slice(off, off + len).buffer
-          }
-        }
-        statements[s] = stmt as Contracts.Statement
-      }
+      const decoded = internal.decodeSql(req, 0, body)
+      const kind = decoded.kind
+      const operation = decoded.operation
+      const statements = decoded.statements
+      const access = decoded.access
       state.counters.host_calls++
       state.counters.bridge_request_bytes += req.byteLength + body.byteLength
       if (kind === 'log') state.counters.log_calls++
@@ -1985,6 +2063,11 @@ async function create(
         if (!state.options.remote) throw new Error('remote executor is not configured')
         internal.onCancel(id, () => state.options.remote!.cancel(id))
         return state.options.remote.execute(request, id)
+      }
+      if (request.op.startsWith('host_cell_')) {
+        if (!state.options.cells) throw new Error('host cells are not configured')
+        internal.onCancel(id, () => state.options.cells!.cancel(id))
+        return state.options.cells.execute(request, id)
       }
       switch (request.op) {
         case 'hand_send': {
@@ -2559,89 +2642,12 @@ async function create(
           state.sockets.delete(request.id)
           return null
         }
-        case 'turn_finished':
-          return (await state.options.finishing?.(request.request_id)) ?? {}
-        case 'store': {
-          state.counters.store_calls++
-          const started = performance.now()
-          try {
-            return internal.rows(
-              await state.sql.transaction(
-                'store',
-                request.operation,
-                internal.statements(request.statements, request.body),
-                request.access,
-              ),
-            )
-          } finally {
-            state.checkpointTimings.record(request.operation, performance.now() - started)
-          }
-        }
         case 'blob_put': {
           await internal.blobs().put(request.key, request.body)
           return null
         }
         case 'blob_get':
           return await internal.blobs().get(request.key)
-        case 'gate_append': {
-          const body: Uint8Array = request.body
-          const noChunks = request.gate === body.byteLength
-          return await internal.shard(request.session.key).append({
-            chunks: noChunks ? emptyBytes : body.subarray(request.gate),
-            compaction: request.compaction,
-            epoch: request.epoch,
-            gate: noChunks ? body : body.subarray(0, request.gate),
-            head: request.head,
-            seq: request.seq,
-            session: internal.gateSession(request.session),
-          })
-        }
-        case 'gate_chunks': {
-          const body: Uint8Array = request.body
-          const positions: [number, number][] = request.keys
-          const size = body.byteLength / positions.length
-          const keys = positions.map(([seq, ord], index) => ({
-            hash: body.subarray(index * size, (index + 1) * size),
-            ord,
-            seq,
-          }))
-          return prefixed(
-            await internal
-              .shard(request.session.key)
-              .chunks({ keys, session: internal.gateSession(request.session) }),
-          )
-        }
-        case 'gate_claim':
-          return await internal
-            .shard(request.session.key)
-            .claim(internal.gateSession(request.session))
-        case 'gate_live': {
-          const live = await internal
-            .shard(request.session.key)
-            .live(internal.gateSession(request.session))
-          return framed(live.head, prefixed(live.gates))
-        }
-        case 'gate_live_after': {
-          const shard = internal.shard(request.session.key)
-          const session = internal.gateSession(request.session)
-          const after: number = request.after
-          const until: number | undefined = request.until ?? undefined
-          const live = liveUntil(
-            shard.liveAfter
-              ? await shard.liveAfter({ after, session, until })
-              : liveFrom(await shard.live(session), after),
-            { after, until },
-          )
-          return framed(live.head, prefixed(live.gates))
-        }
-        case 'gate_put_template': {
-          const body: Uint8Array = request.body
-          await internal.shard(request.key).putTemplate({
-            body: body.subarray(request.digest),
-            digest: body.subarray(0, request.digest),
-          })
-          return null
-        }
         case 'gate_put_snapshot_rows': {
           const shard = internal.shard(request.session.key)
           if (!shard.putSnapshotRows) return false
@@ -2762,27 +2768,79 @@ async function create(
             prefixedSnapshotRows(rows),
           )
         }
-        case 'gate_template':
-          return await internal.shard(request.key).template(request.body)
-        case 'gate_tip': {
-          const tip = await internal
-            .shard(request.session.key)
-            .tip(internal.gateSession(request.session))
-          return tip && { check: tip.check === null ? null : String(tip.check), head: tip.head }
-        }
-        case 'log': {
-          state.counters.log_calls++
-          return internal.rows(
-            await state.sql.transaction(
-              'log',
-              request.operation,
-              internal.statements(request.statements, request.body),
-              request.access,
-            ),
-          )
-        }
         default:
           throw new Error('unsupported host operation')
+      }
+    },
+
+    gate(tag: number, raw: Uint8Array, body: Uint8Array): Promise<unknown> {
+      const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
+      const key = view.getBigUint64(2, true)
+      const shard = internal.shardOf(key)
+      if (tag === 35) return Promise.resolve(shard.template(body))
+      if (tag === 37) {
+        const digest = readU32(raw, 10)
+        return Promise.resolve(
+          shard.putTemplate({ body: body.subarray(digest), digest: body.subarray(0, digest) }),
+        ).then(() => null)
+      }
+      const idLength = readU32(raw, 10)
+      const session: Contracts.GateSession = {
+        id: state.decoder.decode(raw.subarray(14, 14 + idLength)),
+        key,
+      }
+      const at = 14 + idLength
+      switch (tag) {
+        case 30: {
+          const gate = readU32(raw, at + 9)
+          const noChunks = gate === body.byteLength
+          return shard
+            .append({
+              chunks: noChunks ? emptyBytes : body.subarray(gate),
+              compaction: raw[at] === 1,
+              epoch: readU64(raw, at + 1),
+              gate: noChunks ? body : body.subarray(0, gate),
+              head: readHead(raw, at + 21),
+              seq: readU64(raw, at + 13),
+              session,
+            })
+            .then(appendedBytes)
+        }
+        case 31: {
+          const count = readU32(raw, at)
+          const size = body.byteLength / count
+          const keys: Contracts.GateChunkKey[] = new Array(count)
+          for (let index = 0; index < count; index++) {
+            const offset = at + 4 + index * 12
+            keys[index] = {
+              hash: body.subarray(index * size, (index + 1) * size),
+              ord: readU32(raw, offset + 8),
+              seq: readU64(raw, offset),
+            }
+          }
+          return Promise.resolve(shard.chunks({ keys, session })).then(prefixed)
+        }
+        case 32:
+          return Promise.resolve(shard.claim(session)).then(headBytes)
+        case 33:
+          return Promise.resolve(shard.live(session)).then(liveBytes)
+        case 34: {
+          const after = readU64(raw, at)
+          const until = raw[at + 8] === 1 ? readU64(raw, at + 9) : undefined
+          return (async () =>
+            liveBytes(
+              liveUntil(
+                shard.liveAfter
+                  ? await shard.liveAfter({ after, session, until })
+                  : liveFrom(await shard.live(session), after),
+                { after, until },
+              ),
+            ))()
+        }
+        case 36:
+          return Promise.resolve(shard.tip(session)).then(tipBytes)
+        default:
+          return Promise.reject(new Error('unsupported gate operation ' + tag))
       }
     },
 
@@ -2796,9 +2854,13 @@ async function create(
     },
 
     shard(key: string): Contracts.GateShard {
+      return internal.shardOf(BigInt(key))
+    },
+
+    shardOf(key: bigint): Contracts.GateShard {
       const host = state.options.gate_shard
       if (!host) throw new Error('the gate shard is not configured')
-      return host.namespace.getByName(String(BigInt(key) % BigInt(host.shards)))
+      return host.namespace.getByName(String(key % BigInt(host.shards)))
     },
 
     workspace(): Contracts.WorkspaceHost {
@@ -2809,39 +2871,6 @@ async function create(
     notify() {
       if (state.watchers.size === 0) return
       for (const watcher of [...state.watchers]) watcher()
-    },
-
-    statements(statements: any[], body?: Uint8Array): Contracts.Statement[] {
-      for (let s = 0; s < statements.length; s++) {
-        const statement = statements[s]
-        const head = statement[0]
-        if (typeof head === 'number') {
-          const query = state.queries.get(head)
-          if (query === undefined) throw new Error('unknown interned SQL statement ' + head)
-          statement[0] = query
-        } else if (Array.isArray(head)) {
-          state.queries.set(head[0], head[1])
-          statement[0] = head[1]
-        }
-
-        for (let index = 1; index < statement.length; index++) {
-          const range = statement[index]?.b
-          if (range === undefined) continue
-          if (body === undefined)
-            throw new Error('a SQL statement binds bytes the request does not carry')
-          const start = range[0]
-          const len = range[1]
-          statement[index] =
-            start === 0 &&
-            len === body.byteLength &&
-            body.byteOffset === 0 &&
-            body.byteLength === body.buffer.byteLength &&
-            body.buffer instanceof ArrayBuffer
-              ? body.buffer
-              : body.slice(start, start + len).buffer
-        }
-      }
-      return statements as Contracts.Statement[]
     },
 
     rows(statements: Contracts.SqlValue[][][]): Encoded {
@@ -4283,10 +4312,14 @@ function isFramed(value: unknown): value is Framed {
 }
 
 function prefixed(parts: readonly Uint8Array[]): Uint8Array {
-  let total = 0
+  return prefixedAt(parts, 0)
+}
+
+function prefixedAt(parts: readonly Uint8Array[], start: number): Uint8Array {
+  let total = start
   for (let i = 0; i < parts.length; i++) total += 4 + parts[i]!.byteLength
   const out = new Uint8Array(total)
-  let offset = 0
+  let offset = start
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]!
     writeU32(out, offset, part.byteLength)
@@ -4294,6 +4327,103 @@ function prefixed(parts: readonly Uint8Array[]): Uint8Array {
     offset += 4 + part.byteLength
   }
   return out
+}
+
+type SqlRequest = {
+  access: Contracts.SqlAccess
+  kind: Contracts.SqlKind
+  operation: string
+  statements: Contracts.Statement[]
+}
+
+const headBytesLength = 24
+
+function readU64(bytes: Uint8Array, offset: number): number {
+  return readU32(bytes, offset) + readU32(bytes, offset + 4) * 4294967296
+}
+
+function writeU64(bytes: Uint8Array, offset: number, value: number): void {
+  if (!Number.isInteger(value) || value < 0 || value >= 18446744073709551616)
+    throw new Error(
+      'a gate shard returned a value that is not an unsigned 64-bit integer: ' + value,
+    )
+  const lo = value % 4294967296
+  writeU32(bytes, offset, lo)
+  writeU32(bytes, offset + 4, (value - lo) / 4294967296)
+}
+
+function readHead(bytes: Uint8Array, offset: number): Contracts.GateHead {
+  return {
+    epoch: readU64(bytes, offset),
+    last: readU64(bytes, offset + 8),
+    root: readU64(bytes, offset + 16),
+  }
+}
+
+function writeHead(bytes: Uint8Array, offset: number, head: Contracts.GateHead): void {
+  writeU64(bytes, offset, head.epoch)
+  writeU64(bytes, offset + 8, head.last)
+  writeU64(bytes, offset + 16, head.root)
+}
+
+function headBytes(head: Contracts.GateHead): Uint8Array {
+  const out = new Uint8Array(headBytesLength)
+  writeHead(out, 0, head)
+  return out
+}
+
+function appendedBytes(appended: Contracts.GateAppended): Uint8Array {
+  if (appended.status === 'uncertain') return Uint8Array.of(2)
+  const out = new Uint8Array(1 + headBytesLength)
+  out[0] = appended.status === 'committed' ? 0 : 1
+  writeHead(out, 1, appended.head)
+  return out
+}
+
+function liveBytes(live: Contracts.GateLive): Uint8Array {
+  const out = prefixedAt(live.gates, headBytesLength)
+  writeHead(out, 0, live.head)
+  return out
+}
+
+function tipBytes(tip: Contracts.GateTip | null): Uint8Array {
+  if (tip === null) return Uint8Array.of(0)
+  const out = new Uint8Array(2 + headBytesLength + 8)
+  out[0] = 1
+  writeHead(out, 1, tip.head)
+  if (tip.check !== null) {
+    const check = BigInt(tip.check)
+    if (check < 0n || check > 0xffffffffffffffffn)
+      throw new Error('a gate shard returned a check that is not an unsigned 64-bit integer')
+    out[1 + headBytesLength] = 1
+    new DataView(out.buffer).setBigUint64(2 + headBytesLength, check, true)
+  }
+  return out
+}
+
+function decodeLive(frame: Uint8Array, decoder: TextDecoder): Contracts.LoggedEvent[] {
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength)
+  const count = readU32(frame, 1)
+  const events: Contracts.LoggedEvent[] = new Array(count)
+  let at = 5
+  for (let index = 0; index < count; index++) {
+    const seq = view.getFloat64(at, true)
+    const created_at = view.getFloat64(at + 8, true)
+    const idLength = readU32(frame, at + 16)
+    at += 20
+    let request_id: string | null = null
+    if (idLength !== 0xffffffff) {
+      request_id = decoder.decode(frame.subarray(at, at + idLength))
+      at += idLength
+    }
+    const length = readU32(frame, at)
+    at += 4
+    const event: unknown = JSON.parse(decoder.decode(frame.subarray(at, at + length)))
+    at += length
+    events[index] = { seq, request_id, created_at, event }
+  }
+  if (at !== frame.byteLength) throw new Error('a live event frame has trailing bytes')
+  return events
 }
 
 const snapshotPrefixBytes = sharedEncoder.encode('\0nanocode-snapshot\0')

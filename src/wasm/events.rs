@@ -4,10 +4,9 @@ use super::bridge::HostFuture;
 use nanocode::session_host::{InboxHost, LoggedEvent};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_code_mode::remote::CodeModeExecutors;
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::bridge::{call_with, monotonic_ms, notify_bytes, notify_with};
+use super::bridge::{OpTag, monotonic_ms, notify_bytes, settle, start_binary_with};
 #[cfg(not(nanocode_gates_only))]
 use super::remote;
 
@@ -112,10 +111,17 @@ impl WorkerInbox {
 
 const EVENTS_FRAME: u8 = 1;
 
+const LIVE_FRAME: u8 = 2;
+
 pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
     if events.is_empty() || !PUBLISHED.get() {
         return Ok(());
     }
+    notify_bytes(&frame(EVENTS_FRAME, &events, true)?);
+    Ok(())
+}
+
+fn frame(tag: u8, events: &[LoggedEvent], filtered: bool) -> Result<Vec<u8>, String> {
     let size = events
         .iter()
         .map(|event| {
@@ -123,9 +129,9 @@ pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
         })
         .sum::<usize>();
     let mut frame = Vec::with_capacity(5 + size);
-    frame.push(EVENTS_FRAME);
+    frame.push(tag);
     frame.extend_from_slice(&length(events.len())?);
-    for event in &events {
+    for event in events {
         frame.extend_from_slice(&(event.seq as f64).to_le_bytes());
         frame.extend_from_slice(&(event.created_at as f64).to_le_bytes());
         match &event.request_id {
@@ -136,7 +142,7 @@ pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
             None => frame.extend_from_slice(&u32::MAX.to_le_bytes()),
         }
         let body = event.event.get();
-        match unread(body) {
+        match if filtered { unread(body) } else { None } {
             Some(kind) => {
                 frame.extend_from_slice(&u32::MAX.to_le_bytes());
                 frame.extend_from_slice(&length(kind.len())?);
@@ -148,14 +154,7 @@ pub async fn publish(events: Vec<LoggedEvent>) -> Result<(), String> {
             }
         }
     }
-    notify_bytes(&frame);
-    Ok(())
-}
-
-#[derive(Serialize)]
-struct Live<'a> {
-    op: &'static str,
-    events: &'a [LoggedEvent],
+    Ok(frame)
 }
 
 impl InboxHost for WorkerInbox {
@@ -176,10 +175,8 @@ impl InboxHost for WorkerInbox {
             if events.is_empty() || !LIVE.get() {
                 return Ok(());
             }
-            notify_with(&Live {
-                op: "live_events",
-                events: &events,
-            })
+            notify_bytes(&frame(LIVE_FRAME, &events, false)?);
+            Ok(())
         })
     }
 
@@ -196,19 +193,13 @@ impl InboxHost for WorkerInbox {
         if !FINISHING.get() {
             return Box::pin(std::future::ready(Map::new()));
         }
-        #[derive(Serialize)]
-        struct TurnFinished<'a> {
-            op: &'static str,
-            request_id: &'a str,
-        }
         let request_id = request_id.to_owned();
         Box::pin(async move {
-            match call_with(&TurnFinished {
-                op: "turn_finished",
-                request_id: &request_id,
-            })
-            .await
-            {
+            let request = start_binary_with(|buf| {
+                buf.extend_from_slice(&(OpTag::TurnFinished as u16).to_le_bytes());
+                buf.extend_from_slice(request_id.as_bytes());
+            });
+            match settle(request.wait().await) {
                 Ok(Value::Object(fields)) => fields,
                 _ => Map::new(),
             }

@@ -199,6 +199,7 @@ export type AgentConfiguration = {
   providers?: Partial<Record<ToolProvider, ProviderEndpoint>>
   remote?: boolean
   code_mode?: boolean
+  host_cells?: boolean
   executor?: string
   hands?: boolean
   attached_hands?: readonly { connection: string; hand: string }[]
@@ -771,6 +772,10 @@ export type RuntimeOptions = {
   }
   workspace?: WorkspaceHost
   fetch?(input: string, init: RequestInit, subagent: Subagent | null): Promise<Response>
+  cells?: {
+    cancel(id: number): void
+    execute(request: { op: string } & Record<string, unknown>, id: number): Promise<unknown>
+  }
   mcp?: {
     cacheMs?: number
     failureMs?: number

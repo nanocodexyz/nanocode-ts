@@ -552,9 +552,7 @@ export function create(options: create.Options = {}): create.ReturnType {
     }
     const moduleSource: WasmModule.Source =
       options.module ??
-      (options.codeMode === false && session.provider === 'claude' && !handed
-        ? Wasm.gates
-        : Wasm.load)
+      (lean(options) && session.provider === 'claude' && !handed ? Wasm.gates : Wasm.load)
     const resumeSource: WasmModule.Source | undefined =
       options.resumeModule ?? (Wasm.hasResume() ? Wasm.resume : undefined)
     const runtime =
@@ -1365,6 +1363,15 @@ export declare namespace exceeds {
     id: string
     limit: number | undefined
   }
+}
+
+export function lean(options: create.Options): boolean {
+  return (
+    options.codeMode === false &&
+    options.subagents === false &&
+    options.workspace === false &&
+    !options.mcp?.servers.length
+  )
 }
 
 export function recordedSession(state: SessionState): Session | undefined {

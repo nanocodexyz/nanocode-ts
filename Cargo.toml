@@ -16,7 +16,7 @@ doctest = false
 bench = false
 
 [features]
-default = ["full"]
+default = ["full", "local-cells"]
 board = [
     "dep:futures-channel",
     "dep:futures-executor",
@@ -30,7 +30,8 @@ board = [
     "dep:serde_json",
     "dep:tracing",
 ]
-code-mode = ["dep:nanocode-code-mode"]
+code-mode = [
+    "nanocode/code-mode","dep:nanocode-code-mode"]
 agents = [
     "dep:futures-channel",
     "dep:futures-executor",
@@ -48,7 +49,16 @@ agents = [
     "dep:tracing",
 ]
 resume-only = ["dep:memchr", "dep:nanocode-gatelog", "dep:nanocode-zstd"]
-full = ["agents", "board", "code-mode", "nanocode/local-cells", "nanocode/subagents"]
+full = [
+    "agents",
+    "board",
+    "code-mode",
+    "nanocode/antigravity",
+    "nanocode/codex",
+    "nanocode/pi",
+    "nanocode/subagents",
+]
+local-cells = ["code-mode", "nanocode/local-cells"]
 heap-count = ["agents"]
 
 [dependencies]

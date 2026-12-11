@@ -51,15 +51,18 @@ unsafe extern "C" {
     fn random(pointer: *mut u8, length: usize);
     fn reply(id: u32, pointer: *const u8, length: usize);
     fn panicked(pointer: *const u8, length: usize);
+    #[cfg(feature = "local-cells")]
     fn snapshot_length(setup: u64) -> usize;
+    #[cfg(feature = "local-cells")]
     fn snapshot_read(setup: u64, pointer: *mut u8, length: usize);
+    #[cfg(feature = "local-cells")]
     fn snapshot_write(setup: u64, pointer: *const u8, length: usize);
 }
 
-#[cfg(feature = "full")]
+#[cfg(feature = "local-cells")]
 pub struct HostSnapshots;
 
-#[cfg(feature = "full")]
+#[cfg(feature = "local-cells")]
 impl nanocode_code_mode::code_mode::SnapshotStore for HostSnapshots {
     fn load(&self, setup: u64) -> Option<Vec<u8>> {
         let length = unsafe { snapshot_length(setup) };
@@ -366,7 +369,17 @@ pub enum OpTag {
     HttpRead = 1,
     ToolCall = 3,
     HttpStart = 4,
+    Sql = 5,
     Sleep = 10,
+    TurnFinished = 21,
+    GateAppend = 30,
+    GateChunks = 31,
+    GateClaim = 32,
+    GateLive = 33,
+    GateLiveAfter = 34,
+    GateTemplate = 35,
+    GateTip = 36,
+    GatePutTemplate = 37,
 }
 
 pub fn encode_tag_u32(tag: OpTag, value: u32) -> [u8; 6] {
@@ -419,6 +432,18 @@ pub fn start_binary_with(fill: impl FnOnce(&mut Vec<u8>)) -> BinaryRequest {
 }
 
 pub fn start_binary_body(fill: impl FnOnce(&mut Vec<u8>), body: BinaryBody<'_>) -> BinaryRequest {
+    ENCODE_BUF.with_borrow_mut(|bytes| {
+        bytes.clear();
+        fill(bytes);
+        let request = start_binary_slice(bytes, body);
+        if bytes.capacity() > 64 * 1024 {
+            *bytes = Vec::with_capacity(1024);
+        }
+        request
+    })
+}
+
+pub fn start_binary_slice(bytes: &[u8], body: BinaryBody<'_>) -> BinaryRequest {
     let id = NEXT.with_borrow_mut(|next| {
         *next = next
             .checked_add(1)
@@ -428,23 +453,30 @@ pub fn start_binary_body(fill: impl FnOnce(&mut Vec<u8>), body: BinaryBody<'_>) 
     let (sender, receiver) = oneshot::channel();
     PENDING.with_borrow_mut(|pending| pending.insert(id, sender));
     let guard = Pending(id);
-    ENCODE_BUF.with_borrow_mut(|bytes| {
-        bytes.clear();
-        fill(bytes);
-        match body {
-            BinaryBody::Inline(body) => unsafe {
-                dispatch_body(id, bytes.as_ptr(), bytes.len(), body.as_ptr(), body.len());
-            },
-            BinaryBody::None => unsafe { dispatch(id, bytes.as_ptr(), bytes.len()) },
-            BinaryBody::Pushed(slot) => unsafe {
-                dispatch_pushed(id, bytes.as_ptr(), bytes.len(), slot);
-            },
-        }
-        if bytes.capacity() > 64 * 1024 {
-            *bytes = Vec::with_capacity(1024);
-        }
-    });
+    match body {
+        BinaryBody::Inline(body) => unsafe {
+            dispatch_body(id, bytes.as_ptr(), bytes.len(), body.as_ptr(), body.len());
+        },
+        BinaryBody::None => unsafe { dispatch(id, bytes.as_ptr(), bytes.len()) },
+        BinaryBody::Pushed(slot) => unsafe {
+            dispatch_pushed(id, bytes.as_ptr(), bytes.len(), slot);
+        },
+    }
     BinaryRequest { guard, receiver }
+}
+
+pub fn binary_bytes(reply: Reply) -> Result<Vec<u8>, Value> {
+    match reply {
+        Reply::Bytes(bytes) => Ok(bytes),
+        reply => settle(reply).and(Err(Value::from("expected a binary host reply"))),
+    }
+}
+
+pub fn binary_optional(reply: Reply) -> Result<Option<Vec<u8>>, Value> {
+    match reply {
+        Reply::Bytes(bytes) => Ok(Some(bytes)),
+        reply => settle(reply).map(|_| None),
+    }
 }
 
 pub async fn bytes_binary(bytes: &[u8]) -> Result<Option<Vec<u8>>, Value> {
@@ -516,12 +548,6 @@ pub async fn call_with(request: &impl serde::Serialize) -> Result<Value, Value> 
     settle(send_encoded(request, None::<&[u8]>).await)
 }
 
-pub fn notify_with(request: &impl serde::Serialize) -> Result<(), String> {
-    let bytes = serde_json::to_vec(request).map_err(|error| error.to_string())?;
-    notify_bytes(&bytes);
-    Ok(())
-}
-
 pub fn notify_bytes(bytes: &[u8]) {
     unsafe { dispatch(0, bytes.as_ptr(), bytes.len()) };
 }
@@ -530,23 +556,13 @@ pub async fn call_bytes_with(
     request: &impl serde::Serialize,
     body: Option<&[u8]>,
 ) -> Result<Vec<u8>, Value> {
-    match send_encoded(request, body).await {
-        Reply::Bytes(bytes) => Ok(bytes),
-        reply => settle(reply).and(Err(Value::from("expected a binary host reply"))),
-    }
-}
-
-pub async fn call_optional_bytes(request: Value) -> Result<Option<Vec<u8>>, Value> {
-    call_optional_bytes_with(&request).await
+    binary_bytes(send_encoded(request, body).await)
 }
 
 pub async fn call_optional_bytes_with(
     request: &impl serde::Serialize,
 ) -> Result<Option<Vec<u8>>, Value> {
-    match request_with(request).await {
-        Reply::Bytes(bytes) => Ok(Some(bytes)),
-        reply => settle(reply).map(|_| None),
-    }
+    binary_optional(request_with(request).await)
 }
 
 pub struct PushedBody {
@@ -657,10 +673,6 @@ pub fn settle(reply: Reply) -> Result<Value, Value> {
             .expect("host response envelope")
             .take())
     }
-}
-
-pub async fn bytes_with(request: Value, body: &[u8]) -> Result<Option<Vec<u8>>, Value> {
-    optional(send_encoded(&request, Some(body)).await)
 }
 
 fn optional(reply: Reply) -> Result<Option<Vec<u8>>, Value> {

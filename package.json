@@ -57,6 +57,10 @@
       "types": "./dist/cloudflare/Slim.d.ts",
       "default": "./dist/cloudflare/Slim.js"
     },
+    "./cloudflare/gates": {
+      "types": "./dist/cloudflare/Gates.d.ts",
+      "default": "./dist/cloudflare/Gates.js"
+    },
     "./cloudflare/objects": {
       "types": "./dist/cloudflare/Objects.d.ts",
       "default": "./dist/cloudflare/Objects.js"
