@@ -671,6 +671,10 @@ export type HostOptions = {
   published?(events: LoggedEvent[], bytes: number[]): void
   reads?: readonly string[] | 'all'
   resume?: boolean
+  read_module?:
+    | WebAssembly.Module
+    | Promise<WebAssembly.Module>
+    | (() => Promise<WebAssembly.Module>)
   resume_module?:
     | WebAssembly.Module
     | Promise<WebAssembly.Module>
