@@ -11,6 +11,7 @@ import * as Remote from '../Remote.ts'
 import type * as AppRunner from './internal/AppRunner.ts'
 import * as Blobs from './internal/Blobs.ts'
 import * as Checkpoints from './internal/Checkpoints.ts'
+import * as ControlChannel from './internal/ControlChannel.ts'
 import * as Executor from './internal/Executor.ts'
 import * as HandToken from './internal/HandToken.ts'
 import { headerJson, json } from './internal/Http.ts'
@@ -246,6 +247,7 @@ function uuidv7(now = Date.now()): string {
 
 const tooLarge = "request exceeds the session's storage limit"
 
+const controlTag = 'control'
 const watchTag = 'watch'
 
 const optionalTables = {
@@ -759,7 +761,7 @@ export function compose<E extends Env>(
       if (this.leaseHeartbeatAt !== null && this.metadata.get('child_notices') === undefined) {
         const currentEpoch = Lease.current(this.metadata)
         if (currentEpoch > 0 && currentEpoch === this.leaseEpoch) {
-          const due = this.leaseHeartbeatAt + recoveryDelayMs
+          const due = this.leaseHeartbeatAt + effectiveRecoveryDelayMs
           if (due > Date.now()) {
             await this.writeAlarm(due)
             return
@@ -767,7 +769,7 @@ export function compose<E extends Env>(
         }
       }
       if (this.recovering && this.metadata.get('child_notices') === undefined) {
-        await this.writeAlarm(Date.now() + recoveryDelayMs)
+        await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
         return
       }
       this.leaseHeartbeatAt = null
@@ -1012,8 +1014,8 @@ export function compose<E extends Env>(
         const delay = aborted
           ? 250
           : capacity
-            ? Math.min(recoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500))
-            : recoveryDelayMs
+            ? Math.min(effectiveRecoveryDelayMs, 1_000 + Math.floor(Math.random() * 1_500))
+            : effectiveRecoveryDelayMs
         const now = Date.now()
         if (
           aborted ||
@@ -1192,6 +1194,7 @@ export function compose<E extends Env>(
       let readAhead: Lease.ReadAhead[] | undefined
       let workspaceInfo: { empty: boolean; instructions?: string | null | undefined } | undefined
       if (!leased.reused) {
+        this.fenceControlSockets(leased.epoch)
         freshGates =
           !hasGates &&
           !this.tables.has('nanocode_formats') &&
@@ -1294,6 +1297,7 @@ export function compose<E extends Env>(
       if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       this.cancelled.add(request.request_id)
+      this.pushControl({ cancelled: [request.request_id], t: 'sb' })
       return { cancelled: false, running: true }
     }
 
@@ -2193,6 +2197,10 @@ export function compose<E extends Env>(
         this.handFrame(socket, message)
         return
       }
+      if (this.ctx.getTags(socket).includes(controlTag)) {
+        await this.controlMessage(socket, message)
+        return
+      }
       if (this.ctx.getTags(socket).includes(watchTag)) {
         await this.watcherMessage(socket, message)
         return
@@ -2212,6 +2220,129 @@ export function compose<E extends Env>(
       const allowed = await options.active(descriptor.account_id, descriptor.grant, this.env)
       this.activeCache.set(cacheKey, { allowed, at: Date.now() })
       return allowed
+    }
+
+    private attachControl(url: URL, request: Request): Response {
+      if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket')
+        return json({ error: 'control channel requires WebSocket upgrade' }, 426)
+      const requested = Number(url.searchParams.get('epoch') ?? '0')
+      const current = Lease.current(this.metadata)
+      if (!Number.isSafeInteger(requested) || requested <= 0 || requested !== current)
+        return json({ current, error: 'stale runner epoch' }, 409)
+      const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket]
+      this.ctx.acceptWebSocket(server, [controlTag, 'epoch:' + requested])
+      return new Response(null, { status: 101, webSocket: client })
+    }
+
+    private controlEpoch(socket: WebSocket): number {
+      for (const tag of this.ctx.getTags(socket)) {
+        if (tag.startsWith('epoch:')) return Number(tag.slice(6)) || 0
+      }
+      return 0
+    }
+
+    private pushControl(frame: ControlChannel.SidebandFrame): void {
+      const encoded = JSON.stringify(frame)
+      for (const socket of this.ctx.getWebSockets(controlTag)) {
+        try {
+          socket.send(encoded)
+        } catch {}
+      }
+    }
+
+    private fenceControlSockets(currentEpoch: number): void {
+      const encoded = JSON.stringify({ stale: currentEpoch, t: 'sb' })
+      for (const socket of this.ctx.getWebSockets(controlTag)) {
+        if (this.controlEpoch(socket) === currentEpoch) continue
+        try {
+          socket.send(encoded)
+        } catch {}
+        try {
+          socket.close(1000, 'runner lease moved')
+        } catch {}
+      }
+    }
+
+    private async controlMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+      if (typeof message !== 'string') return
+      let frame: ControlChannel.ClientFrame
+      try {
+        frame = JSON.parse(message) as ControlChannel.ClientFrame
+      } catch {
+        return
+      }
+      const epoch = this.controlEpoch(socket)
+      if (frame.t === 'sql') {
+        const res = await this.sqlTransaction(ControlChannel.unpackSqlRequest(frame.req))
+        const reply: ControlChannel.ServerFrame = {
+          id: frame.id,
+          res: ControlChannel.packSqlResult(res),
+          t: 'res',
+        }
+        try {
+          socket.send(JSON.stringify(reply))
+        } catch {}
+        return
+      }
+      if (frame.t === 'ev') {
+        const res = await this.deliverEvents(frame.req)
+        if (res.kind === 'stale') {
+          try {
+            socket.send(
+              JSON.stringify({
+                ...(res.deleted ? { deleted: true } : {}),
+                stale: res.epoch,
+                t: 'sb',
+              }),
+            )
+            socket.close(1000, res.deleted ? 'session deleted' : 'runner lease moved')
+          } catch {}
+        } else if (res.watched !== frame.watched) {
+          try {
+            socket.send(JSON.stringify({ t: 'sb', watched: res.watched }))
+          } catch {}
+        }
+        return
+      }
+      if (frame.t === 'hb') {
+        const res = await this.heartbeat({
+          epoch,
+          ...(frame.request_id === undefined ? {} : { request_id: frame.request_id }),
+        })
+        if (res.kind === 'deleted') {
+          try {
+            socket.send(JSON.stringify({ deleted: true, t: 'sb' }))
+            socket.close(1000, 'session deleted')
+          } catch {}
+          return
+        }
+        if (res.kind === 'stale') {
+          try {
+            socket.send(
+              JSON.stringify({
+                ...(res.deleted ? { deleted: true } : {}),
+                stale: res.epoch,
+                t: 'sb',
+              }),
+            )
+            socket.close(1000, res.deleted ? 'session deleted' : 'runner lease moved')
+          } catch {}
+          return
+        }
+        if (res.cancelled?.length || res.hand_version > frame.hand_version) {
+          try {
+            socket.send(
+              JSON.stringify({
+                ...(res.cancelled?.length ? { cancelled: res.cancelled } : {}),
+                ...(res.hand_version > frame.hand_version
+                  ? { hand_version: res.hand_version }
+                  : {}),
+                t: 'sb',
+              }),
+            )
+          } catch {}
+        }
+      }
     }
 
     private attachHand(
@@ -2269,7 +2400,9 @@ export function compose<E extends Env>(
         scope,
         JSON.stringify(descriptor),
       )
+      const wasWatched = this.isWatched()
       this.watchSockets.set(server, { descriptor, scope, state })
+      if (!wasWatched) this.pushControl({ t: 'sb', watched: true })
       return new Response(null, {
         headers: Remote.bearerAccepted(request),
         status: 101,
@@ -2303,6 +2436,7 @@ export function compose<E extends Env>(
 
     private async destroy(): Promise<Response> {
       this.deleted = true
+      this.pushControl({ deleted: true, t: 'sb' })
       this.notifyAllHandWaiters()
       const sockets = this.ctx.getWebSockets()
       const executors = new Set<HandExecutor>()
@@ -2357,6 +2491,7 @@ export function compose<E extends Env>(
       if (this.deleted) return
       this.handVersion++
       this.metadata.set('hand_version', String(this.handVersion))
+      this.pushControl({ hand_version: this.handVersion, t: 'sb' })
     }
 
     private notifyHandWaiters(scope: string, hand: string): void {
@@ -2485,6 +2620,7 @@ export function compose<E extends Env>(
       this.watchSockets.delete(socket)
       if (this.tables.has('watch_sockets'))
         this.ctx.storage.sql.exec('DELETE FROM watch_sockets WHERE id = ?', watcher.state.watch)
+      if (!this.isWatched()) this.pushControl({ t: 'sb', watched: false })
     }
 
     private hasPendingHandRequests(hand: string, runtime: string | undefined): boolean {
@@ -3215,6 +3351,8 @@ export function compose<E extends Env>(
       }
       if (parts[2] === 'delete' && request.method === 'POST') return this.destroy()
       if (this.deleted) return json({ error: 'session deleted' }, 410)
+      if (parts[2] === 'control' && request.method === 'GET')
+        return this.attachControl(url, request)
 
       const header = request.headers.get('x-nanocode-descriptor')
       if (!header) return json({ error: 'missing session descriptor' }, 400)
@@ -3539,7 +3677,9 @@ export function compose<E extends Env>(
               await stub.armRecoveryAlarm({ delay_ms: 250, handoff: true }).catch(() => undefined)
               state = 'busy'
             } else if (state === 'busy') {
-              await stub.armRecoveryAlarm({ delay_ms: recoveryDelayMs }).catch(() => undefined)
+              await stub
+                .armRecoveryAlarm({ delay_ms: effectiveRecoveryDelayMs })
+                .catch(() => undefined)
             } else if (typeof claimed.alarm_at === 'number') {
               await stub
                 .clearRecoveryAlarm({ expected_alarm_at: claimed.alarm_at })
@@ -3561,7 +3701,7 @@ export function compose<E extends Env>(
         })
         const writer = writable.getWriter()
         void writer.closed.catch(() => abortSlice('recover stream closed'))
-        const keepaliveMs = Math.max(1_000, Math.min(recoveryDelayMs, 5_000))
+        const keepaliveMs = Math.max(1_000, Math.min(effectiveRecoveryDelayMs, 5_000))
         const streamWork = (async () => {
           const writeChunk = async (chunk: string) => {
             try {
