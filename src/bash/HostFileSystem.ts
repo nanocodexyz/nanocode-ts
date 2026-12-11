@@ -192,6 +192,87 @@ export function create(options: create.Options): HostFileSystem {
       if (!body) throw new FsError('ENOENT', path)
       return body
     },
+    readMany: async (paths) => {
+      if (!paths.length) return []
+      const targets = paths.map((path) => normalize(path))
+      const out = new Map<string, Uint8Array | null>()
+      const pending: Promise<void>[] = []
+      const toFetch: string[] = []
+      const seen = new Set<string>()
+      for (const target of targets) {
+        if (seen.has(target)) continue
+        seen.add(target)
+        if (target === '/') {
+          out.set(target, null)
+          continue
+        }
+        const cachedBody = bodies.get(target)
+        if (cachedBody !== undefined) {
+          out.set(target, cachedBody)
+          continue
+        }
+        const known = stats.get(target)
+        if (known !== undefined && known?.kind !== 'file') {
+          out.set(target, null)
+          continue
+        }
+        const active = inflight.get(target)
+        if (active) {
+          pending.push(
+            active.then(
+              (data) => void out.set(target, data),
+              (error) => {
+                if (
+                  error instanceof FsError &&
+                  (error.code === 'ENOENT' || error.code === 'EISDIR')
+                )
+                  out.set(target, null)
+                else throw error
+              },
+            ),
+          )
+          continue
+        }
+        toFetch.push(target)
+      }
+      if (toFetch.length) {
+        const chunks: string[][] = []
+        let chunk: string[] = []
+        let chunkBytes = 0
+        for (const target of toFetch) {
+          const size = stats.get(target)?.size ?? 0
+          if (
+            chunk.length &&
+            (chunk.length >= 64 || (size > 0 && chunkBytes + size > batchBytes))
+          ) {
+            chunks.push(chunk)
+            chunk = []
+            chunkBytes = 0
+          }
+          chunk.push(target)
+          chunkBytes += size
+        }
+        if (chunk.length) chunks.push(chunk)
+        for (const group of chunks) {
+          const request = batch(group[0]!, group).catch((error) => {
+            if (error instanceof FsError && (error.code === 'ENOENT' || error.code === 'EISDIR'))
+              return new Map<string, Uint8Array>()
+            throw error
+          })
+          for (const each of group) {
+            const one = request.then((found) => found.get(each) ?? null)
+            inflight.set(each, one)
+            one.then(
+              () => inflight.delete(each),
+              () => inflight.delete(each),
+            )
+            pending.push(one.then((data) => void out.set(each, data)))
+          }
+        }
+      }
+      if (pending.length) await Promise.all(pending)
+      return targets.map((target) => out.get(target) ?? null)
+    },
     list: async (path) => {
       const target = normalize(path)
       return [...(await list(target)).entries.keys()].sort()

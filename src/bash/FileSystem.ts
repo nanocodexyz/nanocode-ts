@@ -67,6 +67,7 @@ export type NewFile = {
   path: string
   data: Uint8Array
   mtime: number
+  mode?: number | undefined
   source?: string | undefined
 }
 

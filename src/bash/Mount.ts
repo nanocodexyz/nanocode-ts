@@ -38,15 +38,31 @@ export function create(base: FileSystem, options: create.Options): FileSystem {
       throw error
     }
   }
-  const parents = async (path: string) => {
-    if (route(path).point) return
-    let current = ''
-    for (const part of path.split('/').filter(Boolean).slice(0, -1)) {
-      current += '/' + part
-      if (table.some((mount) => inside(mount.point, current)) && !(await base.stat(current)))
-        await base.mkdir(current)
+  const ensureParents = async (paths: Iterable<string>) => {
+    const needed: string[] = []
+    const seen = new Set<string>()
+    for (const path of paths) {
+      if (route(path).point) continue
+      let current = ''
+      for (const part of path.split('/').filter(Boolean).slice(0, -1)) {
+        current += '/' + part
+        if (seen.has(current)) continue
+        if (table.some((mount) => inside(mount.point, current))) {
+          seen.add(current)
+          needed.push(current)
+        }
+      }
+    }
+    if (!needed.length) return
+    needed.sort()
+    const stats = needed.length > 1 && base.statMany ? await base.statMany(needed) : undefined
+    for (let i = 0; i < needed.length; i++) {
+      const dir = needed[i]!
+      if (!(stats ? stats[i] : await base.stat(dir))) await base.mkdir(dir)
     }
   }
+
+  const parents = (path: string) => ensureParents([path])
 
   const change = async <T>(
     path: string,
@@ -212,7 +228,7 @@ export function create(base: FileSystem, options: create.Options): FileSystem {
       : {}),
     mkdir: (path) => change(path, (fs, inner) => fs.mkdir(inner)),
     writeMany: async (dirs, files) => {
-      for (const path of [...dirs, ...files.map((file) => file.path)]) await parents(path)
+      await ensureParents([...dirs, ...files.map((file) => file.path)])
       const groups = new Map<
         FileSystem,
         { point: string; dirs: string[]; files: NewFile[]; outer: NewFile[] }

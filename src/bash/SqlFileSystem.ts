@@ -260,7 +260,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     }
     const [rows] = await run('stat', [
       [
-        `SELECT kind, ${sized}, data IS NULL, mtime, mode, CASE WHEN ? THEN data END, (SELECT s.source FROM ${sourcesTable} s WHERE s.scope = f.scope AND s.path = f.path) FROM ${filesTable} f WHERE scope = ? AND path = ?`,
+        `SELECT f.kind, ${sized}, f.data IS NULL, f.mtime, f.mode, CASE WHEN ? THEN f.data END, s.source FROM ${filesTable} f LEFT JOIN ${sourcesTable} s ON s.scope = f.scope AND s.path = f.path WHERE f.scope = ? AND f.path = ?`,
         inline ? 1 : 0,
         scope,
         path,
@@ -281,6 +281,59 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     }
   }
 
+  async function metasOf(
+    paths: readonly string[],
+    inlinePath?: string,
+  ): Promise<Map<string, Meta>> {
+    const out = new Map<string, Meta>()
+    if (listed.size && Date.now() - listedAt > listedMs) listed.clear()
+    const missing: string[] = []
+    const seen = new Set<string>()
+    for (const path of paths) {
+      if (path === '/') {
+        out.set('/', { kind: 'directory', size: 4096, chunked: false, mtime: 0, mode: 0o755 })
+        continue
+      }
+      if (knownEmpty) continue
+      if (path !== inlinePath) {
+        const cached = listed.get(path)
+        if (cached) {
+          out.set(path, cached)
+          continue
+        }
+      }
+      if (seen.has(path)) continue
+      seen.add(path)
+      missing.push(path)
+    }
+    if (!missing.length) return out
+    const wantInline = inlinePath !== undefined && seen.has(inlinePath)
+    const [rows] = await run('stat', [
+      [
+        `SELECT f.path, f.kind, ${sized}, f.data IS NULL, f.mtime, f.mode, CASE WHEN ? AND f.path = ? THEN f.data END, s.source FROM ${filesTable} f LEFT JOIN ${sourcesTable} s ON s.scope = f.scope AND s.path = f.path WHERE f.scope = ? AND f.path IN (${placeholders(missing.length)})`,
+        wantInline ? 1 : 0,
+        inlinePath ?? '',
+        scope,
+        ...missing,
+      ],
+    ])
+    for (const row of rows ?? []) {
+      const path = String(row[0])
+      const kind = kindOf(row[1] ?? null)
+      const chunked = kind === 'file' && Number(row[3]) === 1
+      out.set(path, {
+        kind,
+        size: Number(row[2] ?? 0),
+        chunked,
+        mtime: Number(row[4]),
+        mode: Number(row[5]),
+        ...(wantInline && path === inlinePath && !chunked ? { inline: bytes(row[6] ?? null) } : {}),
+        ...(typeof row[7] === 'string' ? { source: row[7] } : {}),
+      })
+    }
+    return out
+  }
+
   async function rowOf(path: string): Promise<Row | undefined> {
     if (path === '/')
       return {
@@ -292,21 +345,27 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         mode: 0o755,
       }
     if (knownEmpty) return undefined
-    const [rows, chunks, remote] = await run('get', [
+    const knownChunked =
+      listed.size > 0 && Date.now() - listedAt <= listedMs && listed.get(path)?.chunked === true
+    const statements: Contracts.Statement[] = [
       [
-        `SELECT kind, data, mtime, mode FROM ${filesTable} WHERE scope = ? AND path = ?`,
+        `SELECT f.kind, f.data, f.mtime, f.mode, s.source, s.size FROM ${filesTable} f LEFT JOIN ${sourcesTable} s ON s.scope = f.scope AND s.path = f.path WHERE f.scope = ? AND f.path = ?`,
         scope,
         path,
       ],
-      [`SELECT data FROM ${chunksTable} WHERE scope = ? AND path = ? ORDER BY seq`, scope, path],
-      [`SELECT source, size FROM ${sourcesTable} WHERE scope = ? AND path = ?`, scope, path],
-    ])
+    ]
+    if (knownChunked)
+      statements.push([
+        `SELECT data FROM ${chunksTable} WHERE scope = ? AND path = ? ORDER BY seq`,
+        scope,
+        path,
+      ])
+    const [rows, prefetchedChunks] = await run('get', statements)
     const row = rows?.[0]
     if (!row) return undefined
     const kind = kindOf(row[0] ?? null)
-    const source = remote?.[0]
-    if (kind === 'file' && source) {
-      const data = await fetched(path, String(source[0]), Number(source[1]))
+    if (kind === 'file' && typeof row[4] === 'string') {
+      const data = await fetched(path, row[4], Number(row[5] ?? 0))
       return {
         kind,
         size: data.length,
@@ -316,16 +375,36 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         mode: Number(row[3]),
       }
     }
-    const chunked = kind === 'file' && row[1] === null && Boolean(chunks?.length)
-    const parts = chunked
-      ? chunks!.map((chunk) => bytes(chunk[0] ?? null))
-      : [bytes(row[1] ?? null)]
-    const size = parts.reduce((total, part) => total + part.length, 0)
+    if (kind === 'file' && row[1] === null) {
+      const chunks =
+        prefetchedChunks ??
+        (
+          await run('get', [
+            [
+              `SELECT data FROM ${chunksTable} WHERE scope = ? AND path = ? ORDER BY seq`,
+              scope,
+              path,
+            ],
+          ])
+        )[0]
+      const chunked = Boolean(chunks?.length)
+      const parts = chunked ? chunks!.map((chunk) => bytes(chunk[0] ?? null)) : [new Uint8Array()]
+      const size = parts.reduce((total, part) => total + part.length, 0)
+      return {
+        kind,
+        size,
+        chunked,
+        data: joined(parts, size),
+        mtime: Number(row[2]),
+        mode: Number(row[3]),
+      }
+    }
+    const data = bytes(row[1] ?? null)
     return {
       kind,
-      size,
-      chunked,
-      data: joined(parts, size),
+      size: data.length,
+      chunked: false,
+      data,
       mtime: Number(row[2]),
       mode: Number(row[3]),
     }
@@ -389,12 +468,6 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     }
   }
 
-  async function directory(path: string): Promise<void> {
-    const row = await metaOf(await real(path))
-    if (!row) throw new FsError('ENOENT', path)
-    if (row.kind !== 'directory') throw new FsError('ENOTDIR', path)
-  }
-
   function insert(
     path: string,
     kind: Kind,
@@ -442,7 +515,12 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     return statements
   }
 
-  async function staged(target: string, data: Uint8Array, mode: number): Promise<void> {
+  async function staged(
+    target: string,
+    data: Uint8Array,
+    mode: number,
+    mtime = Date.now(),
+  ): Promise<void> {
     const staging = stagingPrefix + target
     await run('write.stage', drop(staging))
     try {
@@ -454,7 +532,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         )
       await run('write', [
         ...drop(target),
-        insert(target, 'file', null, mode),
+        insert(target, 'file', null, mode, mtime),
         [`UPDATE ${chunksTable} SET path = ? WHERE scope = ? AND path = ?`, target, scope, staging],
       ])
     } catch (error) {
@@ -486,6 +564,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         return targets.map((target) =>
           target === '/' ? { kind: 'directory', mode: 0o755, mtime: 0, size: 4096 } : null,
         )
+      const generation = version
       if (listed.size && Date.now() - listedAt > listedMs) listed.clear()
       const missing: string[] = []
       const seen = new Set<string>()
@@ -501,16 +580,22 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
           scope,
           ...chunk,
         ])
-        for (const rows of await run('stat.many', statements))
+        const results = await run('stat.many', statements)
+        if (Date.now() - listedAt > listedMs) listed.clear()
+        if (!listed.size) listedAt = Date.now()
+        for (const rows of results)
           for (const row of rows ?? []) {
+            const path = String(row[0])
             const kind = kindOf(row[1] ?? null)
-            fetchedMeta.set(String(row[0]), {
+            const meta: Meta = {
               chunked: kind === 'file' && Number(row[3]) === 1,
               kind,
               mode: Number(row[5]),
               mtime: Number(row[4]),
               size: Number(row[2] ?? 0),
-            })
+            }
+            fetchedMeta.set(path, meta)
+            if (generation === version) listed.set(path, meta)
           }
       }
       return targets.map((target) => {
@@ -541,65 +626,65 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       const unique = [...new Set(targets.filter((t): t is string => t !== null && t !== '/'))]
       if (!unique.length) return targets.map(() => null)
       const groups = chunksOf(unique, batchParams)
-      const statements: Contracts.Statement[] = []
-      for (const group of groups) {
-        const marks = placeholders(group.length)
-        statements.push(
-          [
-            `SELECT path, kind, data FROM ${filesTable} WHERE scope = ? AND path IN (${marks})`,
-            scope,
-            ...group,
-          ],
-          [
-            `SELECT path, data FROM ${chunksTable} WHERE scope = ? AND path IN (${marks}) ORDER BY path, seq`,
-            scope,
-            ...group,
-          ],
-          [
-            `SELECT path, source, size FROM ${sourcesTable} WHERE scope = ? AND path IN (${marks})`,
-            scope,
-            ...group,
-          ],
-        )
-      }
+      const statements: Contracts.Statement[] = groups.map((group) => [
+        `SELECT f.path, f.kind, f.data, s.source, s.size FROM ${filesTable} f LEFT JOIN ${sourcesTable} s ON s.scope = f.scope AND s.path = f.path WHERE f.scope = ? AND f.path IN (${placeholders(group.length)})`,
+        scope,
+        ...group,
+      ])
       const results = await run('read.many', statements)
-      const filesMap = new Map<string, { data: Contracts.SqlValue; kind: Kind }>()
-      const chunksMap = new Map<string, Uint8Array[]>()
-      const sourcesMap = new Map<string, { size: number; source: string }>()
-      for (let i = 0; i < groups.length; i++) {
-        for (const row of results[i * 3] ?? [])
-          filesMap.set(String(row[0]), { data: row[2] ?? null, kind: kindOf(row[1] ?? null) })
-        for (const row of results[i * 3 + 1] ?? []) {
-          const key = String(row[0])
-          let parts = chunksMap.get(key)
-          if (!parts) {
-            parts = []
-            chunksMap.set(key, parts)
-          }
-          parts.push(bytes(row[1] ?? null))
-        }
-        for (const row of results[i * 3 + 2] ?? [])
-          sourcesMap.set(String(row[0]), { size: Number(row[2]), source: String(row[1]) })
-      }
       const dataByPath = new Map<string, Uint8Array>()
+      const chunkedPaths: string[] = []
       const remotes: Promise<void>[] = []
-      for (const [path, entry] of filesMap) {
-        if (entry.kind !== 'file') continue
-        const source = sourcesMap.get(path)
-        if (source) {
-          remotes.push(
-            fetched(path, source.source, source.size).then((data) => {
-              dataByPath.set(path, data)
-            }),
-          )
-          continue
+      for (const rows of results) {
+        for (const row of rows ?? []) {
+          const path = String(row[0])
+          const kind = kindOf(row[1] ?? null)
+          if (kind !== 'file') continue
+          if (typeof row[3] === 'string') {
+            remotes.push(
+              fetched(path, row[3], Number(row[4] ?? 0)).then((data) => {
+                dataByPath.set(path, data)
+              }),
+            )
+            continue
+          }
+          if (row[2] === null) {
+            chunkedPaths.push(path)
+            continue
+          }
+          dataByPath.set(path, bytes(row[2]))
         }
-        const chunkParts = entry.data === null ? chunksMap.get(path) : undefined
-        if (chunkParts?.length) {
-          const size = chunkParts.reduce((total, part) => total + part.length, 0)
-          dataByPath.set(path, joined(chunkParts, size))
-        } else {
-          dataByPath.set(path, bytes(entry.data))
+      }
+      if (chunkedPaths.length) {
+        const chunkGroups = chunksOf(chunkedPaths, batchParams)
+        const chunkResults = await run(
+          'read.many',
+          chunkGroups.map((group) => [
+            `SELECT path, data FROM ${chunksTable} WHERE scope = ? AND path IN (${placeholders(group.length)}) ORDER BY path, seq`,
+            scope,
+            ...group,
+          ]),
+        )
+        const chunksMap = new Map<string, Uint8Array[]>()
+        for (const rows of chunkResults) {
+          for (const row of rows ?? []) {
+            const key = String(row[0])
+            let parts = chunksMap.get(key)
+            if (!parts) {
+              parts = []
+              chunksMap.set(key, parts)
+            }
+            parts.push(bytes(row[1] ?? null))
+          }
+        }
+        for (const path of chunkedPaths) {
+          const chunkParts = chunksMap.get(path)
+          if (chunkParts?.length) {
+            const size = chunkParts.reduce((total, part) => total + part.length, 0)
+            dataByPath.set(path, joined(chunkParts, size))
+          } else {
+            dataByPath.set(path, new Uint8Array())
+          }
         }
       }
       if (remotes.length) await Promise.all(remotes)
@@ -609,18 +694,26 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     async write(path: string, data: Uint8Array, append = false): Promise<void> {
       const target = await real(path)
       if (target === '/') throw new FsError('EISDIR', path)
-      await directory(parentOf(target))
-      const existing = await metaOf(target, append)
+      const parent = parentOf(target)
+      const metas = await metasOf([parent, target], append ? target : undefined)
+      const parentRow = metas.get(parent)
+      if (!parentRow) throw new FsError('ENOENT', parent)
+      if (parentRow.kind !== 'directory') throw new FsError('ENOTDIR', parent)
+      const existing = metas.get(target)
       if (existing?.kind === 'directory') throw new FsError('EISDIR', path)
       if (existing?.kind === 'link') throw new FsError('ENOENT', path)
       const mode = existing?.mode ?? 0o644
+      const needsDrop = Boolean(existing && (existing.chunked || existing.source))
       if (!append || !existing) {
         if (data.length > maxFileBytes) throw new FsError('EFBIG', path)
         if (data.length <= chunkBytes)
-          await run('write', [...drop(target), insert(target, 'file', data, mode)])
+          await run('write', [
+            ...(needsDrop ? drop(target) : []),
+            insert(target, 'file', data, mode),
+          ])
         else if (data.length <= stagedBytes)
           await run('write', [
-            ...drop(target),
+            ...(needsDrop ? drop(target) : []),
             insert(target, 'file', null, mode),
             ...chunkStatements(target, data, 0),
           ])
@@ -679,6 +772,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     async writeMany(dirs: string[], files: NewFile[]): Promise<string[]> {
       if ((await loadLinks()).size) return writeEach(fs, dirs, files)
       const refused: string[] = []
+      let wasEmpty = knownEmpty
       let batch: Contracts.Statement[] = dirs
         .filter((dir) => dir !== '/')
         .map((dir) => [
@@ -689,20 +783,50 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
           Date.now(),
           0o755,
         ])
-      let bytes = 0
+      let batchPaths: string[] = []
+      const seenInBatch = new Set<string>()
+      let batchBytes = 0
       const flush = async () => {
-        if (batch.length) await run('write.many', batch)
+        if (!batch.length) return
+        const drops: Contracts.Statement[] = []
+        if (!wasEmpty && batchPaths.length) {
+          for (const group of chunksOf(batchPaths, batchParams)) {
+            const marks = placeholders(group.length)
+            drops.push(
+              [
+                `DELETE FROM ${chunksTable} WHERE scope = ? AND path IN (${marks})`,
+                scope,
+                ...group,
+              ],
+              [
+                `DELETE FROM ${sourcesTable} WHERE scope = ? AND path IN (${marks})`,
+                scope,
+                ...group,
+              ],
+            )
+          }
+        }
+        await run('write.many', drops.length ? [...drops, ...batch] : batch)
+        wasEmpty = false
         batch = []
-        bytes = 0
+        batchPaths = []
+        seenInBatch.clear()
+        batchBytes = 0
       }
       for (const file of files) {
         if (file.data.length > maxFileBytes) {
           refused.push(file.path)
           continue
         }
+        const mode = file.mode !== undefined ? file.mode & 0o7777 : 0o644
         if (options.sources && file.source) {
           options.sources.prime(file.source, file.data)
-          batch.push(...drop(file.path), insert(file.path, 'file', null, 0o644, file.mtime), [
+          if (seenInBatch.has(file.path)) batch.push(...drop(file.path))
+          else {
+            seenInBatch.add(file.path)
+            if (!wasEmpty) batchPaths.push(file.path)
+          }
+          batch.push(insert(file.path, 'file', null, mode, file.mtime), [
             `INSERT INTO ${sourcesTable} (scope, path, source, size) VALUES (?, ?, ?, ?)`,
             scope,
             file.path,
@@ -713,27 +837,24 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         }
         if (file.data.length > stagedBytes) {
           await flush()
-          await staged(file.path, file.data, 0o644)
-          await run('utimes', [
-            [
-              `UPDATE ${filesTable} SET mtime = ? WHERE scope = ? AND path = ?`,
-              file.mtime,
-              scope,
-              file.path,
-            ],
-          ])
+          await staged(file.path, file.data, mode, file.mtime)
+          wasEmpty = false
           continue
         }
-        if (bytes + file.data.length > stagedBytes) await flush()
-        batch.push(...drop(file.path))
+        if (batchBytes + file.data.length > stagedBytes) await flush()
+        if (seenInBatch.has(file.path)) batch.push(...drop(file.path))
+        else {
+          seenInBatch.add(file.path)
+          if (!wasEmpty) batchPaths.push(file.path)
+        }
         if (file.data.length <= chunkBytes)
-          batch.push(insert(file.path, 'file', file.data, 0o644, file.mtime))
+          batch.push(insert(file.path, 'file', file.data, mode, file.mtime))
         else
           batch.push(
-            insert(file.path, 'file', null, 0o644, file.mtime),
+            insert(file.path, 'file', null, mode, file.mtime),
             ...chunkStatements(file.path, file.data, 0),
           )
-        bytes += file.data.length
+        batchBytes += file.data.length
       }
       await flush()
       for (const file of files)
@@ -766,12 +887,26 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
           rows = children
         } else {
           const [metaRows, children] = await run('list', [
-            [`SELECT kind FROM ${filesTable} WHERE scope = ? AND path = ?`, scope, target],
+            [
+              `SELECT kind, mtime, mode FROM ${filesTable} WHERE scope = ? AND path = ?`,
+              scope,
+              target,
+            ],
             listQuery,
           ])
           const row = metaRows?.[0]
           if (!row) throw new FsError('ENOENT', path)
           if (kindOf(row[0] ?? null) !== 'directory') throw new FsError('ENOTDIR', path)
+          if (Date.now() - listedAt > listedMs) listed.clear()
+          listedAt = Date.now()
+          if (generation === version)
+            listed.set(target, {
+              kind: 'directory',
+              size: 4096,
+              chunked: false,
+              mtime: Number(row[1]),
+              mode: Number(row[2]),
+            })
           rows = children
         }
       }
@@ -825,7 +960,7 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       const statements: Contracts.Statement[] = [
         ...metaChunks.map(
           (chunk): Contracts.Statement => [
-            `SELECT path, kind FROM ${filesTable} WHERE scope = ? AND path IN (${placeholders(chunk.length)})`,
+            `SELECT path, kind, mtime, mode FROM ${filesTable} WHERE scope = ? AND path IN (${placeholders(chunk.length)})`,
             scope,
             ...chunk,
           ],
@@ -841,11 +976,23 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       const byParent = new Map<string, string[]>()
       if (statements.length) {
         const results = await run('list.many', statements)
-        for (let i = 0; i < metaChunks.length; i++)
-          for (const row of results[i] ?? [])
-            if (kindOf(row[1] ?? null) === 'directory') validDirs.add(String(row[0]))
         if (Date.now() - listedAt > listedMs) listed.clear()
-        if (childChunks.length) listedAt = Date.now()
+        if (metaChunks.length || childChunks.length) listedAt = Date.now()
+        for (let i = 0; i < metaChunks.length; i++)
+          for (const row of results[i] ?? []) {
+            if (kindOf(row[1] ?? null) === 'directory') {
+              const dirPath = String(row[0])
+              validDirs.add(dirPath)
+              if (generation === version)
+                listed.set(dirPath, {
+                  chunked: false,
+                  kind: 'directory',
+                  mode: Number(row[3]),
+                  mtime: Number(row[2]),
+                  size: 4096,
+                })
+            }
+          }
         for (let i = 0; i < childChunks.length; i++)
           for (const row of results[metaChunks.length + i] ?? []) {
             const parent = String(row[0])
@@ -878,25 +1025,53 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
 
     async mkdir(path: string): Promise<void> {
       const target = await real(path, false)
-      await directory(parentOf(target))
-      if (await metaOf(target)) throw new FsError('EEXIST', path)
+      if (target === '/') throw new FsError('EEXIST', path)
+      const parent = parentOf(target)
+      const metas = await metasOf([parent, target])
+      const parentRow = metas.get(parent)
+      if (!parentRow) throw new FsError('ENOENT', parent)
+      if (parentRow.kind !== 'directory') throw new FsError('ENOTDIR', parent)
+      if (metas.has(target)) throw new FsError('EEXIST', path)
       await run('mkdir', [insert(target, 'directory', null, 0o755)])
     },
 
     async remove(path: string): Promise<void> {
       const target = await real(path, false)
       if (target === '/') throw new FsError('EINVAL', path)
-      const row = await metaOf(target)
-      if (!row) throw new FsError('ENOENT', path)
-      if (row.kind === 'directory') {
-        const [children] = await run('children', [
-          [`SELECT 1 FROM ${filesTable} WHERE scope = ? AND parent = ? LIMIT 1`, scope, target],
-        ])
-        if (children?.length) throw new FsError('ENOTEMPTY', path)
+      let row: Meta | undefined
+      let hasChild = false
+      if (!knownEmpty) {
+        if (listed.size && Date.now() - listedAt > listedMs) listed.clear()
+        const cached = listed.get(target)
+        if (cached && cached.kind !== 'directory') {
+          row = cached
+        } else {
+          const [rows] = await run('stat', [
+            [
+              `SELECT f.kind, f.data IS NULL, EXISTS(SELECT 1 FROM ${filesTable} c WHERE c.scope = f.scope AND c.parent = f.path) FROM ${filesTable} f WHERE f.scope = ? AND f.path = ?`,
+              scope,
+              target,
+            ],
+          ])
+          const found = rows?.[0]
+          if (found) {
+            const kind = kindOf(found[0] ?? null)
+            row = {
+              kind,
+              size: 0,
+              chunked: kind === 'file' && Number(found[1]) === 1,
+              mtime: 0,
+              mode: 0,
+            }
+            hasChild = Number(found[2]) === 1
+          }
+        }
       }
+      if (!row) throw new FsError('ENOENT', path)
+      if (row.kind === 'directory' && hasChild) throw new FsError('ENOTEMPTY', path)
       await run('remove', [
         [`DELETE FROM ${filesTable} WHERE scope = ? AND path = ?`, scope, target],
-        ...drop(target),
+        ...(row.chunked || row.source ? drop(target) : []),
       ])
       if (row.kind === 'link' && linkState.kind === 'ready') linkState.links.delete(target)
       if (row.kind === 'directory' || InstructionsCache.isInstructionFile(target))
@@ -934,8 +1109,12 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     async symlink(target: string, path: string): Promise<void> {
       const link = await real(path, false)
       if (link === '/') throw new FsError('EEXIST', path)
-      await directory(parentOf(link))
-      if (await metaOf(link)) throw new FsError('EEXIST', path)
+      const parent = parentOf(link)
+      const metas = await metasOf([parent, link])
+      const parentRow = metas.get(parent)
+      if (!parentRow) throw new FsError('ENOENT', parent)
+      if (parentRow.kind !== 'directory') throw new FsError('ENOTDIR', parent)
+      if (metas.has(link)) throw new FsError('EEXIST', path)
       await run('symlink', [insert(link, 'link', encode(target), 0o777)])
       if (linkState.kind === 'ready') linkState.links.set(link, target)
       else linkState = { kind: 'unknown' }
@@ -974,44 +1153,54 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       const target = await real(to, false)
       if (target === source) return
       if (target.startsWith(source + '/') || source === '/') throw new FsError('EINVAL', to)
-      const node = await metaOf(source)
+      const parent = parentOf(target)
+      const metas = await metasOf([source, parent, target])
+      const node = metas.get(source)
       if (!node) throw new FsError('ENOENT', from)
-      await directory(parentOf(target))
-      const existing = await metaOf(target)
+      const parentRow = metas.get(parent)
+      if (!parentRow) throw new FsError('ENOENT', parent)
+      if (parentRow.kind !== 'directory') throw new FsError('ENOTDIR', parent)
+      const existing = metas.get(target)
       if (existing?.kind === 'directory') throw new FsError('EISDIR', to)
       if (node.kind === 'directory' && existing) throw new FsError('ENOTDIR', to)
       const within = '(path = ? OR substr(path, 1, ?) = ?)'
       const subtree = [source, source.length + 1, source + '/']
       const tail = source.length + 1
-      await run('rename', [
-        [`DELETE FROM ${filesTable} WHERE scope = ? AND path = ?`, scope, target],
-        ...drop(target),
-        [
-          `UPDATE ${filesTable} SET parent = CASE WHEN path = ? THEN ? ELSE ? || substr(parent, ?) END, path = ? || substr(path, ?) WHERE scope = ? AND ${within}`,
-          source,
-          parentOf(target),
-          target,
-          tail,
-          target,
-          tail,
-          scope,
-          ...subtree,
-        ],
-        [
-          `UPDATE ${chunksTable} SET path = ? || substr(path, ?) WHERE scope = ? AND ${within}`,
-          target,
-          tail,
-          scope,
-          ...subtree,
-        ],
-        [
-          `UPDATE ${sourcesTable} SET path = ? || substr(path, ?) WHERE scope = ? AND ${within}`,
-          target,
-          tail,
-          scope,
-          ...subtree,
-        ],
+      const statements: Contracts.Statement[] = []
+      if (existing) {
+        statements.push([`DELETE FROM ${filesTable} WHERE scope = ? AND path = ?`, scope, target])
+        if (existing.chunked || existing.source) statements.push(...drop(target))
+      }
+      statements.push([
+        `UPDATE ${filesTable} SET parent = CASE WHEN path = ? THEN ? ELSE ? || substr(parent, ?) END, path = ? || substr(path, ?) WHERE scope = ? AND ${within}`,
+        source,
+        parent,
+        target,
+        tail,
+        target,
+        tail,
+        scope,
+        ...subtree,
       ])
+      if (node.kind === 'directory' || node.chunked || node.source) {
+        statements.push(
+          [
+            `UPDATE ${chunksTable} SET path = ? || substr(path, ?) WHERE scope = ? AND ${within}`,
+            target,
+            tail,
+            scope,
+            ...subtree,
+          ],
+          [
+            `UPDATE ${sourcesTable} SET path = ? || substr(path, ?) WHERE scope = ? AND ${within}`,
+            target,
+            tail,
+            scope,
+            ...subtree,
+          ],
+        )
+      }
+      await run('rename', statements)
       if (node.kind === 'link' || node.kind === 'directory' || existing?.kind === 'link')
         linkState = { kind: 'unknown' }
       if (

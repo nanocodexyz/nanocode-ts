@@ -892,7 +892,8 @@ export function layered(
     bytes.set(path, data)
   }
   const fits = (more: number) => held + more <= options.limits.maxMemoryBytes
-  const linked = async (path: string) => (await fs.lstat?.(path))?.kind === 'symlink'
+  const linked = async (path: string) =>
+    fs.readlink ? (await fs.readlink(path)) !== null : (await fs.lstat?.(path))?.kind === 'symlink'
   const prefetch = async (root: string): Promise<void> => {
     trees.add(root)
     let level = [root]
