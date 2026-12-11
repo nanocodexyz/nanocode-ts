@@ -1189,6 +1189,14 @@ function budgeted(
           },
         }
       : {}),
+    ...(fs.removeTree
+      ? {
+          removeTree: (path: string) => {
+            charge()
+            return fs.removeTree!(path)
+          },
+        }
+      : {}),
     ...(fs.writeMany
       ? {
           writeMany: (dirs: string[], files: FileSystem.NewFile[]) => {

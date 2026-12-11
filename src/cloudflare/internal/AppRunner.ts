@@ -6,6 +6,7 @@ import * as GitHub from '../../bash/GitHub.ts'
 import * as Mount from '../../bash/Mount.ts'
 import type * as Python from '../../bash/Python.ts'
 import * as PythonSci from '../../bash/PythonSci.ts'
+import * as Sources from '../../bash/Sources.ts'
 import * as SqlFileSystem from '../../bash/SqlFileSystem.ts'
 import * as PlanModels from '../../client/Plans.ts'
 import * as Subagents from '../../client/Subagents.ts'
@@ -1514,10 +1515,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (app.workspace === false || descriptor.executor_id) return undefined
     const workspace = app.workspace
     const plainWorkspace = !workspace?.mounts && !workspace?.files
+    const sources = Sources.create({
+      archive:
+        workspace?.github?.archive === false
+          ? undefined
+          : (workspace?.github?.archive ??
+            ((owner, repo, ref) => GitHub.codeload({ owner, ref, repo }))),
+      fetch: cellFetch,
+      maxBytes: 32 * 1024 * 1024,
+      maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
+      token: workspace?.github?.token,
+    })
     const storage = SqlFileSystem.create(sql, {
+      cache: true,
       ...(plainWorkspace && workspaceEmpty ? { empty: true } : {}),
       maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
       scope,
+      sources,
     })
     const fs = workspace?.mounts
       ? Mount.create(storage, { mounts: workspace.mounts(authority, env) })
@@ -3078,85 +3092,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     ) {
       const boundError = validateImmutableBindings(existing.metadata, true, input, descriptor)
       if (boundError) return { error: boundError }
-      if (
-        descriptor.hand !== undefined &&
-        !existing.attachedHands.some((entry) => entry.hand === descriptor.hand)
-      ) {
-        // Do not reuse a handless warm session when a named hand is required.
-      } else {
-        const held = stub
-          .leaseHeld({ epoch: existing.epoch, scope })
-          .then((found) => Lease.alive(found))
-          .catch(() => ({ attached_hands: [], held: false }))
-        shapeTurn(descriptor, input)
-        if (
-          descriptor.max_output_tokens === undefined &&
-          existing.metadata.max_output_tokens !== undefined
-        ) {
-          const boundMax = Number(existing.metadata.max_output_tokens)
-          if (Number.isFinite(boundMax)) descriptor.max_output_tokens = boundMax
-        }
-        const warmBoundThinking =
-          typeof existing.metadata.thinking === 'string' &&
-          thinkingLevels.includes(existing.metadata.thinking as Contracts.Thinking)
-            ? (existing.metadata.thinking as Contracts.Thinking)
-            : undefined
-        descriptor.thinking =
-          (input.thinking as Contracts.Thinking | undefined) ?? warmBoundThinking
-        descriptor.web_search = input.web_search as boolean | undefined
-        descriptor.project_instructions =
-          (input.project_instructions as string | undefined) || undefined
-        await resolveSubscription(
-          descriptor,
-          descriptor.provider ?? 'claude',
-          descriptor.model,
-          descriptor.payer,
-          env,
-        )
-        if (
-          !subscribes &&
-          Contracts.wireProvider(descriptor.provider ?? 'claude', descriptor.model) === 'codex'
-        )
-          descriptor.subscription = descriptor.codex_subscription ?? true
-        const subscribed = descriptor.subscription
-        descriptor.subscription = served(
-          descriptor.provider ?? 'claude',
-          descriptor.model,
-          descriptor.subscription,
-          descriptor.payer,
-        )
-        if (descriptor.payer === 'plan' && !descriptor.subscription)
-          return {
-            error: json(
-              {
-                error: subscribed
-                  ? `${descriptor.model ?? 'this model'} is not on your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan`
-                  : `sign in to your ${PlanModels.name(planProvider(descriptor.provider ?? 'claude', descriptor.model))} plan first, or choose another payer`,
-              },
-              403,
-            ),
-          }
-        const lease = await held
-        const nextConfigKey = configDigest(
-          descriptor,
-          descriptor.provider ?? 'claude',
-          descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
-          lease.attached_hands,
-        )
-        if (existing.configKey === nextConfigKey && lease.held) {
-          existing.ref.abort = new AbortController()
-          existing.ref.env = env
-          existing.ref.stub = stub
-          if (descriptor.thinking !== undefined) {
-            const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
-            if (thinkingError) return { error: thinkingError }
-          }
-          existing.ref.descriptor = descriptor
-          existing.lastUsedAt = Date.now()
-          if (acquireOptions.active) beginUse(key, existing)
-          return { session: existing }
-        }
-      }
     }
 
     const started = subscribing(descriptor, input, env)

@@ -4,7 +4,7 @@ import { RelayContainer, relay } from '../plans/cloudflare/RelayContainer.ts'
 export { PlanVault, RelayContainer }
 
 export type Env = {
-  PLAN_SECRET: string
+  PLAN_SECRET?: string
 }
 
 export type PrivateBinding = { fetch(request: Request): Promise<Response> }
@@ -39,7 +39,9 @@ export function create<E extends Env>(
       fallback: options.egress,
       relay: (env) => {
         const namespace = options.relay?.(env)
-        return namespace ? relay(namespace, { secret: env.PLAN_SECRET }) : undefined
+        return namespace
+          ? relay(namespace, env.PLAN_SECRET ? { secret: env.PLAN_SECRET } : undefined)
+          : undefined
       },
     }),
     subscription: Egress.subscription<E>({ plans }),
