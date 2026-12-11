@@ -1,5 +1,3 @@
-import interpreter from 'nanocode-ts/interpreter.wasm'
-import wasm from 'nanocode-ts/nanocode_wasm.wasm'
 import * as AgentRuntime from '../../AgentRuntime.ts'
 import * as Bash from '../../bash/Bash.ts'
 import * as GitHub from '../../bash/GitHub.ts'
@@ -18,6 +16,7 @@ import * as Published from '../../internal/Published.ts'
 import * as Mcp from '../../Mcp.ts'
 import type * as App from '../App.ts'
 import * as Plans from '../Plans.ts'
+import * as Sandbox from '../Sandbox.ts'
 import * as Executor from './Executor.ts'
 import { headerJson, json } from './Http.ts'
 import {
@@ -72,6 +71,7 @@ export type ReadMeta = {
 }
 
 export type AgentSessionStub = RemoteSql.Stub & {
+  readonly id?: { toString(): string }
   ackSteers(request: {
     epoch: number
     ids: readonly number[]
@@ -1509,12 +1509,31 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     descriptor: App.SessionDescriptor,
     authority: App.SessionAuthority,
     cellFetch: typeof fetch,
+    epoch: number,
+    stub: AgentSessionStub,
     workspaceEmpty?: boolean,
     workspaceInstructions?: string | null,
-  ): Promise<Bash.Bash | undefined> {
+  ): Promise<Pick<Bash.Bash, 'cwd' | 'workspace'> | undefined> {
     if (app.workspace === false || descriptor.executor_id) return undefined
     const workspace = app.workspace
     const plainWorkspace = !workspace?.mounts && !workspace?.files
+    const sandbox = workspace?.sandbox?.(env)
+    const objectId = stub.id?.toString()
+    if (sandbox && objectId && plainWorkspace) {
+      const baseEnv =
+        typeof workspace?.env === 'function' ? await workspace.env(authority, env) : workspace?.env
+      return Sandbox.workspace(sandbox, {
+        account: authority.account_id,
+        cwd: workspace?.cwd ?? '/workspace',
+        ...(baseEnv ? { env: baseEnv } : {}),
+        epoch,
+        maxFileBytes: workspace?.maxFileBytes ?? workspaceFileBytes,
+        object: objectId,
+        scope,
+        ...(sql.value_limit !== undefined ? { valueLimit: sql.value_limit } : {}),
+        ...(workspaceEmpty ? { workspaceEmpty: true } : {}),
+      })
+    }
     const sources = Sources.create({
       archive:
         workspace?.github?.archive === false
@@ -1552,7 +1571,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       workspace?.pythonModule && workspace.pythonModule !== false
         ? workspace.pythonModule
         : undefined
-    const sci = workspace?.pythonSci?.(env)
+    const pythonService = workspace?.python?.(env)
+    const sci = pythonService
+      ? { ...PythonSci.rpc(pythonService), mode: 'all' as const }
+      : workspace?.pythonSci?.(env)
     const python =
       pythonModule || sci || workspace?.pythonUnavailable
         ? {
@@ -1560,7 +1582,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             data: workspace?.pythonData ? () => workspace.pythonData!(env) : () => assetData(env),
             maxConcurrency: 1,
             maxRetainBytes: Math.floor(workspaceMemoryBytes * 0.75),
-            module: pythonModule,
+            module: pythonService ? false : pythonModule,
             ...sciOption(sci),
             stepsPerMs: pythonStepsPerMs,
             unavailable: workspace?.pythonUnavailable,
@@ -1587,9 +1609,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       limits: { maxMemoryBytes: workspaceMemoryBytes, ...workspace?.limits },
       ...(workspace?.psh ? { psh: workspace.psh } : {}),
       ...(python ? { python } : {}),
-      ...(workspace?.interpreter === false
-        ? {}
-        : { wasm: { interpreter: workspace?.interpreter ?? interpreter } }),
+      ...(workspace?.interpreter && workspace.interpreter !== false
+        ? { wasm: { interpreter: workspace.interpreter } }
+        : {}),
     })
   }
 
@@ -1725,6 +1747,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           descriptor,
           authority,
           cellFetch.cell,
+          openOptions.epoch,
+          openOptions.stub,
           openOptions.workspaceEmpty,
           openOptions.workspaceInstructions,
         )
@@ -2017,7 +2041,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
 
     const memoryBudget = runtimeMemoryBudgetBytes
-    const runtime = await AgentRuntime.instantiate(app.module ?? wasm, sql, {
+    if (!app.module) throw new Error('App.create requires a WebAssembly module')
+    const runtime = await AgentRuntime.instantiate(app.module, sql, {
       ...(app.resumeModule ? { resume_module: app.resumeModule } : {}),
       ...(openOptions.readOnly
         ? {}

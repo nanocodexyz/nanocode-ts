@@ -318,7 +318,7 @@ export declare namespace config {
     provider: Contracts.ModelProvider
     scope: string
     sessionId: string
-    shell: Bash.Bash | undefined
+    shell: Pick<Bash.Bash, 'cwd' | 'workspace'> | undefined
   }
 }
 
@@ -730,7 +730,7 @@ export declare namespace runtime {
       connecting: Promise<HandExecutor> | undefined
       failed(): boolean
     }
-    shell: Bash.Bash | undefined
+    shell: Pick<Bash.Bash, 'cwd' | 'workspace'> | undefined
     valueLimit: number
   }
 }
