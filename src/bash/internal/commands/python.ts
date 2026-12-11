@@ -330,9 +330,12 @@ export function pythonCommands(
       )
       return 0
     }
-    if (mode !== 'version' && mode.kind === 'pip')
-      return pip(ctx, mode.argv, options.packages, carriedKey)
-    if (mode !== 'version' && mode.kind === 'venv') return createVenv(ctx, mode.target)
+    if (mode === 'version') {
+      ctx.stdout.write('Python 3.14.0.alpha\n')
+      return 0
+    }
+    if (mode.kind === 'pip') return pip(ctx, mode.argv, options.packages, carriedKey)
+    if (mode.kind === 'venv') return createVenv(ctx, mode.target)
     const stdin = ctx.stdin.read()
     const sci = options.sci
     const modules = sci?.modules ?? sciModules
@@ -348,10 +351,7 @@ export function pythonCommands(
       cpuMs: options.cpuMs,
       stepsPerMs: options.stepsPerMs,
     }
-    if (
-      sci &&
-      (sci.mode === 'all' || (mode !== 'version' && (await importsAny(ctx, mode, stdin, modules))))
-    )
+    if (sci && (sci.mode === 'all' || (await importsAny(ctx, mode, stdin, modules))))
       return runSci(ctx, sci, run)
     const resolved = peekRustModule(options)
     const modulePromise = rustModule(options)
@@ -863,6 +863,7 @@ async function executeRust(
   const journal = Journal.create(overlay, {
     bytes: ctx.limits.maxMemoryBytes,
   })
+  const runMark = journal.mark()
   const files = journal.files
   const engine = options.engine
   const host = options.host
@@ -1084,7 +1085,9 @@ async function executeRust(
   const hosted = async (at: number, child: RustPython.Child, key: string) => {
     const started = journal.mark()
     const script = shellScript(child.argv) ?? words(child.argv)
-    const view = Journal.view(files, { retry, sync: !cache })
+    const view = Object.assign(Journal.view(files, { retry, sync: !cache }), {
+      dirty: () => journal.touched(runMark),
+    })
     sessionRoots.set(view, sessionRoot)
     const exited = await host!.run({
       cwd: child.cwd,
@@ -1386,13 +1389,16 @@ async function gather(
   ctx: CommandContext,
   cap: number,
   stdin: string,
+  manifestOnly = false,
 ): Promise<{
   dirs: Set<string>
   files: Map<string, Uint8Array>
   left: number
   links: Map<string, string>
+  manifest: [string, number, number][]
   modes: Record<string, number>
 }> {
+  const manifest: [string, number, number][] = []
   const dirs = new Set<string>()
   const files = new Map<string, Uint8Array>()
   const links = new Map<string, string>()
@@ -1460,6 +1466,10 @@ async function gather(
             dirPaths.push(path)
             continue
           }
+          if (manifestOnly) {
+            manifest.push([path, stat.size, stat.mode & 0o777])
+            continue
+          }
           if (reserved.bytes + stat.size > cap) {
             left++
             continue
@@ -1484,6 +1494,10 @@ async function gather(
             continue
           }
           if (stat.kind !== 'file') continue
+          if (manifestOnly) {
+            manifest.push([path, stat.size, stat.mode & 0o777])
+            continue
+          }
           if (reserved.bytes + stat.size > cap) {
             left++
             continue
@@ -1522,10 +1536,20 @@ async function gather(
       const path = ctx.resolve(arg)
       const stat = await ctx.fs.stat(path).catch(() => null)
       if (!stat) continue
-      await visit([path])
-      if (stat.kind === 'file' && path.endsWith('.py')) {
-        const cached = files.get(path)
-        sources.push(cached ? decode(cached) : ((await readText(ctx.fs, path)) ?? ''))
+      if (manifestOnly && stat.kind === 'file' && stat.size <= 16_384) {
+        seen.add(path)
+        const data = await ctx.fs.read(path).catch(() => null)
+        if (data) {
+          files.set(path, data)
+          modes[path] = stat.mode & 0o777
+          if (path.endsWith('.py')) sources.push(decode(data))
+        }
+      } else {
+        await visit([path])
+        if (stat.kind === 'file' && path.endsWith('.py')) {
+          const cached = files.get(path)
+          sources.push(cached ? decode(cached) : ((await readText(ctx.fs, path)) ?? ''))
+        }
       }
     }
   const pending: { mode: number | undefined; path: string }[] = []
@@ -1540,7 +1564,7 @@ async function gather(
   await visit([sitePackages], false, pending, reserved)
   await visit(['/'], false, pending, reserved)
   await readQueued(pending)
-  return { dirs, files, left, links, modes }
+  return { dirs, files, left, links, manifest, modes }
 }
 
 async function runSci(
@@ -1565,8 +1589,14 @@ async function runSci(
     return status === 'sci' ? 127 : status
   }
   const cap = sci.sendBytes ?? ctx.limits.maxMemoryBytes
-  const { dirs, files, left, links, modes } = await gather(ctx, cap, run.stdin)
-  if (left) {
+  const demandPaged = sci.demandPaged === true
+  const { dirs, files, left, links, manifest, modes } = await gather(
+    ctx,
+    cap,
+    run.stdin,
+    demandPaged,
+  )
+  if (!demandPaged && left) {
     ctx.stderr.write(
       'python3: the scientific interpreter was not dispatched: ' +
         left +
@@ -1576,6 +1606,11 @@ async function runSci(
     )
     return 1
   }
+  const vfs = demandPaged
+    ? {
+        read: (path: string) => ctx.fs.read(path).catch(() => null),
+      }
+    : undefined
   let result
   try {
     result = await sci.run(
@@ -1587,6 +1622,7 @@ async function runSci(
         env: { ...ctx.env, PWD: ctx.cwd },
         files: [...files],
         ...(links.size ? { links: [...links] } : {}),
+        ...(manifest.length ? { manifest } : {}),
         memory: ctx.limits.maxMemoryBytes,
         ...(Object.keys(modes).length ? { modes } : {}),
         stdin: encode(run.stdin),
@@ -1595,6 +1631,7 @@ async function runSci(
       },
       ctx.signal,
       run.host && spawner(ctx, run.host),
+      vfs,
     )
   } catch (error) {
     if (ctx.signal.aborted) return 130
@@ -1709,22 +1746,59 @@ async function changed(fs: FileSystem, touched: Set<string>, moved: Set<string>)
   const links: [string, string][] = []
   const modes: Record<string, number> = {}
   const deleted: string[] = []
-  const visit = async (path: string, deep: boolean): Promise<void> => {
-    const stat = fs.lstat ? await fs.lstat(path) : await fs.stat(path)
-    if (!stat) return void deleted.push(path)
-    if (stat.kind === 'directory') {
-      dirs.push(path)
-      if (deep) for (const name of await fs.list(path)) await visit(join(path, name), true)
-    } else if (stat.kind === 'symlink') {
-      const target = stat.target ?? (await fs.readlink?.(path))
-      if (target) links.push([path, target])
-    } else {
-      files.push([path, await fs.read(path)])
-      modes[path] = stat.mode & 0o777
+  const toRead: { mode: number; path: string }[] = []
+  const statBatch = async (paths: string[]) =>
+    !fs.lstat && fs.statMany
+      ? fs.statMany(paths)
+      : Promise.all(paths.map((p) => (fs.lstat ? fs.lstat(p) : fs.stat(p)).catch(() => null)))
+  const processLevel = async (paths: string[], deep: boolean): Promise<void> => {
+    if (!paths.length) return
+    const stats = await statBatch(paths)
+    const nextDirs: string[] = []
+    for (let i = 0; i < paths.length; i++) {
+      const path = paths[i]!
+      const stat = stats[i]
+      if (!stat) {
+        deleted.push(path)
+        continue
+      }
+      if (stat.kind === 'directory') {
+        dirs.push(path)
+        if (deep) nextDirs.push(path)
+      } else if (stat.kind === 'symlink') {
+        const target = stat.target ?? (await fs.readlink?.(path))
+        if (target) links.push([path, target])
+      } else {
+        toRead.push({ mode: stat.mode & 0o777, path })
+      }
+    }
+    if (deep && nextDirs.length) {
+      const lists = fs.listMany
+        ? await fs.listMany(nextDirs)
+        : await Promise.all(nextDirs.map((d) => fs.list(d).catch(() => null)))
+      const children: string[] = []
+      for (let i = 0; i < nextDirs.length; i++) {
+        const dir = nextDirs[i]!
+        for (const name of lists[i] ?? []) children.push(join(dir, name))
+      }
+      await processLevel(children, true)
     }
   }
-  for (const path of touched) if (!moved.has(path)) await visit(path, false)
-  for (const path of moved) await visit(path, true)
+  const shallow = [...touched].filter((path) => !moved.has(path))
+  await processLevel(shallow, false)
+  await processLevel([...moved], true)
+  if (toRead.length) {
+    const paths = toRead.map((item) => item.path)
+    const dataList = fs.readMany
+      ? await fs.readMany(paths)
+      : await Promise.all(paths.map((p) => fs.read(p).catch(() => null)))
+    for (let i = 0; i < toRead.length; i++) {
+      const data = dataList[i]
+      if (!data) continue
+      files.push([toRead[i]!.path, data])
+      modes[toRead[i]!.path] = toRead[i]!.mode
+    }
+  }
   return {
     ...(deleted.length ? { deleted } : {}),
     ...(dirs.length ? { dirs: dirs.sort() } : {}),
