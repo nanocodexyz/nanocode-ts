@@ -159,7 +159,7 @@ let previous;
 try { previous = readFileSync("dist/nanocode_wasm.wasm"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 if (!previous?.equals(bytes)) writeFileSync("dist/nanocode_wasm.wasm", bytes);
 
-const front = spawnSync("cargo", [...toolchainArgs, "rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "front", "--no-default-features", "--features", "front", "--target-dir", "target/front", ...buildStdArgs], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_claude_codex_only", "-C link-arg=-zstack-size=" + gatesStackBytes) } });
+const front = spawnSync("cargo", [...toolchainArgs, "rustc", "--locked", "--offline", "--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--profile", "front", "--no-default-features", "--features", "front,local-cells", "--target-dir", "target/front", ...buildStdArgs], { stdio: "inherit", env: { ...process.env, RUSTFLAGS: rustflags("--cfg nanocode_claude_codex_only", "-C link-arg=-zstack-size=" + gatesStackBytes) } });
 if (front.error) throw front.error;
 if (front.status !== 0) process.exit(front.status ?? 1);
 optimize("target/front/wasm32-unknown-unknown/front/nanocode_wasm.wasm", "target/front/wasm32-unknown-unknown/front/nanocode_wasm_front.opt.wasm", convergeFlags);

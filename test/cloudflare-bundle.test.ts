@@ -104,3 +104,24 @@ test('cloudflare/app, cloudflare/sandbox, and cloudflare/python bundle no wasm b
     assert.deepEqual(modules, [])
   }
 })
+
+test('cloudflare/front bundles only slim front, gates, and resume WASM', async () => {
+  const { imports, text } = await bundle(
+    [
+      "import * as Front from 'nanocode-ts/cloudflare/front'",
+      'export default Front.create({',
+      "  authenticate: () => 'demo',",
+      '  egress: (env) => env.AI,',
+      '})',
+    ].join('\n'),
+  )
+  const wasm = imports.filter((entry) => entry.endsWith('.wasm')).sort()
+  assert.deepEqual(wasm, [
+    'nanocode-ts/nanocode_resume.wasm',
+    'nanocode-ts/nanocode_wasm_front.wasm',
+    'nanocode-ts/nanocode_wasm_gates.wasm',
+  ])
+  for (const symbol of ['python.wasm', 'psh.wasm', 'interpreter.wasm', 'nanocode_wasm.wasm']) {
+    assert.ok(!text.includes(symbol), 'front bundle should not mention ' + symbol)
+  }
+})
