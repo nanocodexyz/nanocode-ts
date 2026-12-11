@@ -18,7 +18,7 @@ export type Env = { PLAN_SECRET: string }
  */
 export class RelayContainer<E extends Env = Env> extends Container<E> {
   override defaultPort = 8080
-  override sleepAfter: string | number = '10m'
+  override sleepAfter: string | number = '2m'
   #secret: Promise<string> | undefined
 
   override async fetch(request: Request): Promise<Response> {

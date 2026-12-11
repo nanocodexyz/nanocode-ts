@@ -1,6 +1,8 @@
 import { WorkerEntrypoint } from 'cloudflare:workers'
+import * as RustPython from '../bash/internal/commands/rustpython.ts'
 import type * as PythonTypes from '../bash/Python.ts'
 import * as PythonSci from '../bash/PythonSci.ts'
+import * as IsolateMemory from './internal/IsolateMemory.ts'
 
 export type Env = {
   ASSETS?: Fetcher
@@ -9,40 +11,68 @@ export type Env = {
 export type Service = PythonSci.Service
 
 const defaultAssetPath = '/nanocode-ts/python.data'
+const defaultMaxMemoryBytes = 48 * 1024 * 1024
 
 function assetLoader(
   options: create.Options<Env>,
 ): (env: Env) => () => Promise<Uint8Array | ArrayBuffer> {
   const path = options.assetPath ?? defaultAssetPath
-  let cached: Uint8Array | ArrayBuffer | undefined
+  let pending: Promise<Uint8Array | ArrayBuffer> | undefined
   return (env) => async () => {
-    if (cached !== undefined) return cached
-    if (options.data) {
-      const loaded = await options.data(env)
-      cached = loaded
-      return loaded
+    if (pending !== undefined) return pending
+    const load = (async () => {
+      if (options.data) return options.data(env)
+      if (!env.ASSETS) throw new Error('ASSETS binding is required for python.data')
+      const response = await env.ASSETS.fetch(new Request('https://assets.invalid' + path))
+      if (!response.ok) throw new Error('ASSETS answered ' + response.status + ' for ' + path)
+      return new Uint8Array(await response.arrayBuffer())
+    })()
+    pending = load
+    try {
+      return await load
+    } finally {
+      if (pending === load) pending = undefined
     }
-    if (!env.ASSETS) throw new Error('ASSETS binding is required for python.data')
-    const response = await env.ASSETS.fetch(new Request('https://assets.invalid' + path))
-    if (!response.ok) throw new Error(`ASSETS answered ${response.status} for ${path}`)
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    cached = bytes
-    return bytes
   }
 }
 
 export function create<E extends Env = Env>(options: create.Options<E>): create.ReturnType<E> {
   const loadData = assetLoader(options as create.Options<Env>)
+  const activeControllers = new Map<string, AbortController>()
+  const maxMemoryBytes = options.maxMemoryBytes ?? defaultMaxMemoryBytes
+
+  IsolateMemory.registerOverhead('python', () => RustPython.retainedBytes())
 
   class PythonRunner extends WorkerEntrypoint<E> implements Service {
-    run(request: PythonTypes.SciRequest, spawn?: PythonTypes.Spawn) {
-      return PythonSci.run(request, {
-        data: loadData(this.env),
-        ...(options.maxConcurrency !== undefined ? { maxConcurrency: options.maxConcurrency } : {}),
-        ...(options.maxMemoryBytes !== undefined ? { maxMemoryBytes: options.maxMemoryBytes } : {}),
-        ...(options.maxRetainBytes !== undefined ? { maxRetainBytes: options.maxRetainBytes } : {}),
-        module: options.module,
-        ...(spawn ? { spawn } : {}),
+    async cancel(runId: string): Promise<void> {
+      const controller = activeControllers.get(runId)
+      if (!controller) return
+      activeControllers.delete(runId)
+      if (!controller.signal.aborted) controller.abort(new Error('python run cancelled'))
+    }
+
+    run(request: PythonTypes.SciRequest, spawn?: PythonTypes.Spawn, vfs?: PythonTypes.Vfs) {
+      const controller = request.runId ? new AbortController() : undefined
+      if (request.runId && controller) activeControllers.set(request.runId, controller)
+      return PythonSci.run(
+        request,
+        {
+          data: loadData(this.env),
+          ...(options.maxConcurrency !== undefined
+            ? { maxConcurrency: options.maxConcurrency }
+            : {}),
+          maxMemoryBytes,
+          ...(options.maxRetainBytes !== undefined
+            ? { maxRetainBytes: options.maxRetainBytes }
+            : {}),
+          module: options.module,
+          ...(spawn ? { spawn } : {}),
+          ...(vfs ? { vfs } : {}),
+        },
+        controller?.signal,
+      ).finally(() => {
+        if (request.runId && activeControllers.get(request.runId) === controller)
+          activeControllers.delete(request.runId)
       })
     }
   }
@@ -52,7 +82,7 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
       return PythonSci.serve(request, {
         data: loadData(env),
         ...(options.maxConcurrency !== undefined ? { maxConcurrency: options.maxConcurrency } : {}),
-        ...(options.maxMemoryBytes !== undefined ? { maxMemoryBytes: options.maxMemoryBytes } : {}),
+        maxMemoryBytes,
         ...(options.maxRetainBytes !== undefined ? { maxRetainBytes: options.maxRetainBytes } : {}),
         module: options.module,
       })

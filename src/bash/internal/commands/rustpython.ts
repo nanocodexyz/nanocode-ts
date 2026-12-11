@@ -717,6 +717,7 @@ async function instantiate(
       const bytes = options.memory ?? (await inflateImage(module, image))
       if (bytes.length !== image.length) throw new Error('its memory image is corrupt')
       new Uint8Array(state.exports.memory.buffer, image.base, bytes.length).set(bytes)
+      if (!isNode) releaseImageMemory(module)
     }
     state.held = state.exports.python_held?.() ?? 0
     return state
@@ -1447,6 +1448,7 @@ async function resetSnapshot(module: WebAssembly.Module, instance: Instance): Pr
   full.fill(0, 0, image.base)
   full.set(bytes, image.base)
   full.fill(0, image.base + bytes.length)
+  if (!isNode) releaseImageMemory(module)
   instance.held = instance.exports.python_held?.() ?? 0
   instance.session = undefined
   return true

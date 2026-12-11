@@ -241,6 +241,7 @@ export declare namespace read {
     kind: Contracts.SqlKind
     operation: string
     statements: Contracts.Statement[]
+    turn_report?: { report: string; request_id: string; scope: string } | undefined
   }
   type ReturnType = SqlError | { kind: 'rows'; rows: Contracts.SqlValue[][][] }
 }
@@ -678,6 +679,7 @@ export declare namespace transaction {
     access?: Contracts.SqlAccess | undefined
     alarm_ms?: number | null | undefined
     bind?: Record<string, string> | undefined
+    clear_cancelled?: string | undefined
     clear_pending_turn?: string | undefined
     epoch: number
     kind: Contracts.SqlKind
@@ -686,6 +688,7 @@ export declare namespace transaction {
     session_id?: string | undefined
     set_metadata?: Record<string, string> | undefined
     statements: Contracts.Statement[]
+    turn_report?: { report: string; request_id: string; scope: string } | undefined
   }
   type ReturnType =
     | SqlError

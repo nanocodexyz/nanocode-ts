@@ -42,6 +42,10 @@ const breathOperations = 64
 
 const listedMs = 1000
 
+const casPrefix = 'cas:'
+
+const defaultExternalThresholdBytes = 32 * 1024
+
 const contentCacheMaxBytes = 32 * 1024 * 1024
 
 const contentCacheEntryMaxBytes = 4 * 1024 * 1024
@@ -143,6 +147,31 @@ function kindOf(value: Contracts.SqlValue): Kind {
   return value === 'directory' ? 'directory' : value === 'link' ? 'link' : 'file'
 }
 
+async function sha256Hex(data: Uint8Array): Promise<string> {
+  const copy =
+    data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+      ? (data.buffer as ArrayBuffer)
+      : data.slice().buffer
+  const hash = await crypto.subtle.digest('SHA-256', copy)
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function expandVirtualDirs(dirs: readonly string[] | undefined): string[] {
+  if (!dirs?.length) return []
+  const set = new Set<string>()
+  for (const raw of dirs) {
+    const clean = normalize(raw)
+    if (clean === '/') continue
+    const parts = clean.split('/').filter(Boolean)
+    let cur = ''
+    for (const part of parts) {
+      cur += '/' + part
+      set.add(cur)
+    }
+  }
+  return [...set].sort((a, b) => a.length - b.length || a.localeCompare(b))
+}
+
 function bytes(value: Contracts.SqlValue): Uint8Array {
   if (value instanceof ArrayBuffer) return new Uint8Array(value)
   if (ArrayBuffer.isView(value))
@@ -170,8 +199,15 @@ function joined(parts: Uint8Array[], size: number): Uint8Array {
   return out
 }
 
-export type SqlFileSystem = FileSystem &
-  Required<
+export type BlobStore = {
+  get(digest: string): Promise<Uint8Array | null>
+  put(digest: string, data: Uint8Array): Promise<void>
+}
+
+export type SqlFileSystem = FileSystem & {
+  cacheBytes(): number
+  evictCache(targetBytes?: number): void
+} & Required<
     Pick<
       FileSystem,
       | 'chmod'
@@ -199,12 +235,31 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       ? defaultChunkBytes
       : Math.min(defaultChunkBytes, Math.max(4096, Math.floor(sql.value_limit / 2)))
   const cached = options.cache === true
+  const maxCacheBytes = options.cacheMaxBytes ?? contentCacheMaxBytes
+  const blobs = options.blobs
+  const externalThreshold = options.externalThresholdBytes ?? defaultExternalThresholdBytes
   let knownEmpty = options.empty === true
+  const virtualList = knownEmpty ? expandVirtualDirs(options.virtualDirs) : []
+  const virtualSet = new Set<string>(virtualList)
+  let virtualPending = virtualList.length > 0
   let linkState: LinkState = knownEmpty ? { kind: 'ready', links: new Map() } : { kind: 'unknown' }
+  const initialTree = (): Tree => {
+    const tree: Tree = { children: new Map([['/', new Set()]]), nodes: new Map() }
+    for (const dir of virtualList) {
+      tree.nodes.set(dir, { chunked: false, kind: 'directory', mode: 0o755, mtime: 0, size: 4096 })
+      const parent = parentOf(dir)
+      let siblings = tree.children.get(parent)
+      if (!siblings) {
+        siblings = new Set()
+        tree.children.set(parent, siblings)
+      }
+      siblings.add(dir)
+      if (!tree.children.has(dir)) tree.children.set(dir, new Set())
+    }
+    return tree
+  }
   let treeState: TreeState =
-    cached && knownEmpty
-      ? { kind: 'ready', tree: { children: new Map([['/', new Set()]]), nodes: new Map() } }
-      : { kind: 'unknown' }
+    cached && knownEmpty ? { kind: 'ready', tree: initialTree() } : { kind: 'unknown' }
   const contentCache = new Map<string, Uint8Array>()
   let contentCacheBytes = 0
   const listed = new Map<string, Meta>()
@@ -243,12 +298,12 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     if (!cached) return
     contentDelete(path)
     if (data.length > contentCacheEntryMaxBytes) return
-    while (contentCacheBytes + data.length > contentCacheMaxBytes && contentCache.size > 0) {
+    while (contentCacheBytes + data.length > maxCacheBytes && contentCache.size > 0) {
       const oldest = contentCache.keys().next().value
       if (oldest === undefined) break
       contentDelete(oldest)
     }
-    if (contentCacheBytes + data.length <= contentCacheMaxBytes) {
+    if (contentCacheBytes + data.length <= maxCacheBytes) {
       contentCache.set(path, data)
       contentCacheBytes += data.length
     }
@@ -393,6 +448,27 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     const read = reads.has(operation)
     if (!read) knownEmpty = false
     await ensureSchema()
+    let toRun = statements
+    let prepended = 0
+    if (!read && virtualPending) {
+      const now = Date.now()
+      const creates: Contracts.Statement[] = virtualList.map((dir) => [
+        'INSERT OR IGNORE INTO ' +
+          filesTable +
+          ' (scope, path, parent, kind, data, mtime, mode) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        scope,
+        dir,
+        parentOf(dir),
+        'directory',
+        null,
+        now,
+        0o755,
+      ])
+      prepended = creates.length
+      toRun = [...creates, ...statements]
+      virtualPending = false
+      virtualSet.clear()
+    }
     if (!read) {
       version++
       listed.clear()
@@ -400,14 +476,18 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     try {
       const results = await sql.transaction(
         'store',
-        `files.${operation}`,
-        statements,
+        'files.' + operation,
+        toRun,
         read ? 'read' : 'write',
       )
-      await breathe(statements, results)
-      return results
+      await breathe(toRun, results)
+      return prepended > 0 ? results.slice(prepended) : results
     } catch (error) {
-      if (!read) clearCaches()
+      if (prepended > 0) {
+        virtualPending = true
+        for (const dir of virtualList) virtualSet.add(dir)
+      }
+      if (!read && !(error instanceof FsError)) clearCaches()
       throw error
     }
   }
@@ -415,7 +495,11 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
   async function metaOf(path: string, inline = false): Promise<Meta | undefined> {
     if (path === '/')
       return { kind: 'directory', size: 4096, chunked: false, mtime: 0, mode: 0o755 }
-    if (knownEmpty) return undefined
+    if (knownEmpty) {
+      if (virtualSet.has(path))
+        return { kind: 'directory', size: 4096, chunked: false, mtime: 0, mode: 0o755 }
+      return undefined
+    }
     if (cached && !inline) {
       const tree = await loadTree()
       return tree.nodes.get(path)
@@ -496,7 +580,11 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         out.set('/', { kind: 'directory', size: 4096, chunked: false, mtime: 0, mode: 0o755 })
         continue
       }
-      if (knownEmpty) continue
+      if (knownEmpty) {
+        if (virtualSet.has(path))
+          out.set(path, { kind: 'directory', size: 4096, chunked: false, mtime: 0, mode: 0o755 })
+        continue
+      }
       if (path !== inlinePath) {
         const cachedMeta = listed.get(path)
         if (cachedMeta) {
@@ -546,11 +634,24 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
         mtime: 0,
         mode: 0o755,
       }
-    if (knownEmpty) return undefined
+    if (knownEmpty) {
+      if (virtualSet.has(path))
+        return {
+          kind: 'directory',
+          size: 4096,
+          chunked: false,
+          data: new Uint8Array(),
+          mtime: 0,
+          mode: 0o755,
+        }
+      return undefined
+    }
+    let cachedMeta: Meta | undefined
     if (cached) {
       const tree = await loadTree()
       const meta = tree.nodes.get(path)
       if (!meta) return undefined
+      cachedMeta = meta
       if (meta.kind === 'directory') return { ...meta, data: new Uint8Array() }
       if (meta.kind === 'file') {
         const hit = contentGet(path)
@@ -562,7 +663,8 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       }
     }
     const knownChunked =
-      listed.size > 0 && Date.now() - listedAt <= listedMs && listed.get(path)?.chunked === true
+      cachedMeta?.chunked === true ||
+      (listed.size > 0 && Date.now() - listedAt <= listedMs && listed.get(path)?.chunked === true)
     const statements: Contracts.Statement[] = [
       [
         `SELECT f.kind, f.data, f.mtime, f.mode, s.source, s.size FROM ${filesTable} f LEFT JOIN ${sourcesTable} s ON s.scope = f.scope AND s.path = f.path WHERE f.scope = ? AND f.path = ?`,
@@ -718,7 +820,23 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     ]
   }
 
+  async function casStore(data: Uint8Array): Promise<string> {
+    const digest = await sha256Hex(data)
+    await blobs!.put(digest, data)
+    return casPrefix + digest
+  }
+
   async function fetched(path: string, source: string, size: number): Promise<Uint8Array> {
+    if (source.startsWith(casPrefix)) {
+      if (!blobs)
+        throw new Error(
+          path + ': its contents are in external blob storage, which this filesystem cannot read',
+        )
+      const data = await blobs.get(source.slice(casPrefix.length))
+      if (!data) throw new FsError('ENOENT', path)
+      contentPut(path, data)
+      return data
+    }
     if (!options.sources)
       throw new Error(
         path + ': its contents are at ' + source + ', which this filesystem cannot read',
@@ -775,6 +893,16 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
   }
 
   const fs: SqlFileSystem = {
+    cacheBytes(): number {
+      return contentCacheBytes
+    },
+    evictCache(targetBytes = 0): void {
+      while (contentCacheBytes > targetBytes && contentCache.size > 0) {
+        const oldest = contentCache.keys().next().value
+        if (oldest === undefined) break
+        contentDelete(oldest)
+      }
+    },
     maxFileBytes,
     scope,
 
@@ -795,7 +923,9 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       const targets = await Promise.all(paths.map((path) => resolved(path)))
       if (knownEmpty)
         return targets.map((target) =>
-          target === '/' ? { kind: 'directory', mode: 0o755, mtime: 0, size: 4096 } : null,
+          target === '/' || (target !== null && virtualSet.has(target))
+            ? { kind: 'directory', mode: 0o755, mtime: 0, size: 4096 }
+            : null,
         )
       if (cached) {
         const tree = await loadTree()
@@ -985,7 +1115,32 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
       const needsDrop = Boolean(existing && (existing.chunked || existing.source))
       if (!append || !existing) {
         if (data.length > maxFileBytes) throw new FsError('EFBIG', path)
-        if (data.length <= chunkBytes) {
+        if (blobs && data.length > externalThreshold) {
+          const source = await casStore(data)
+          await run('write', [
+            ...(needsDrop ? drop(target) : []),
+            insert(target, 'file', null, mode, mtime),
+            [
+              'INSERT OR REPLACE INTO ' +
+                sourcesTable +
+                ' (scope, path, source, size) VALUES (?, ?, ?, ?)',
+              scope,
+              target,
+              source,
+              data.length,
+            ],
+          ])
+          if (treeState.kind === 'ready')
+            treePut(treeState.tree, target, {
+              chunked: false,
+              kind: 'file',
+              mode,
+              mtime,
+              size: data.length,
+              source,
+            })
+          contentPut(target, data)
+        } else if (data.length <= chunkBytes) {
           await run('write', [
             ...(needsDrop ? drop(target) : []),
             insert(target, 'file', data, mode, mtime),
@@ -1259,6 +1414,11 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
           sourcedQueue.push({ file, mode, source: file.source })
           continue
         }
+        if (blobs && file.data.length > externalThreshold) {
+          const source = await casStore(file.data)
+          sourcedQueue.push({ file, mode, source })
+          continue
+        }
         if (file.data.length > stagedBytes) {
           await flush()
           await staged(file.path, file.data, mode, file.mtime)
@@ -1305,8 +1465,15 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     async list(path: string): Promise<string[]> {
       const target = await real(path)
       if (knownEmpty) {
-        if (target !== '/') throw new FsError('ENOENT', path)
-        return []
+        if (target !== '/' && !virtualSet.has(target)) throw new FsError('ENOENT', path)
+        const names: string[] = []
+        for (const dir of virtualList) {
+          if (parentOf(dir) === target) {
+            const name = baseOf(dir)
+            if (name) names.push(name)
+          }
+        }
+        return names.sort()
       }
       if (cached) {
         const tree = await loadTree()
@@ -1387,7 +1554,18 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
     async listMany(paths: readonly string[]): Promise<(string[] | null)[]> {
       if (!paths.length) return []
       const targets = await Promise.all(paths.map((path) => resolved(path)))
-      if (knownEmpty) return targets.map((target) => (target === '/' ? [] : null))
+      if (knownEmpty)
+        return targets.map((target) => {
+          if (target === null || (target !== '/' && !virtualSet.has(target))) return null
+          const names: string[] = []
+          for (const dir of virtualList) {
+            if (parentOf(dir) === target) {
+              const name = baseOf(dir)
+              if (name) names.push(name)
+            }
+          }
+          return names.sort()
+        })
       if (cached) {
         const tree = await loadTree()
         return targets.map((target) => {
@@ -1769,10 +1947,14 @@ export function create(sql: Contracts.SqlHost, options: create.Options = {}): Sq
 
 export declare namespace create {
   type Options = {
+    blobs?: BlobStore | undefined
     cache?: boolean | undefined
+    cacheMaxBytes?: number | undefined
     empty?: boolean | undefined
+    externalThresholdBytes?: number | undefined
     maxFileBytes?: number | undefined
     scope?: string | undefined
     sources?: Sources.Sources | undefined
+    virtualDirs?: readonly string[] | undefined
   }
 }

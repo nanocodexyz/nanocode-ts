@@ -55,7 +55,8 @@ export type Sci = (
   | {
       // spawn runs a command the script starts in the calling shell, on its workspace; a runner that
       // ignores it runs those commands in its own shell, which has only its builtins and files.
-      run(request: SciRequest, signal: AbortSignal, spawn?: Spawn): Promise<SciResult>
+      demandPaged?: boolean | undefined
+      run(request: SciRequest, signal: AbortSignal, spawn?: Spawn, vfs?: Vfs): Promise<SciResult>
       module?: undefined
     }
 ) & {
@@ -74,7 +75,9 @@ export type SciRequest = {
   env: Record<string, string>
   files: [path: string, bytes: Uint8Array][]
   links?: readonly [path: string, target: string][]
+  manifest?: readonly [path: string, size: number, mode: number][] | undefined
   memory: number
+  runId?: string | undefined
   modes?: Record<string, number>
   stdin: Uint8Array
   stepsPerMs?: number | undefined
@@ -123,3 +126,7 @@ export type SpawnResult = {
 }
 
 export type Spawn = (request: SpawnRequest) => Promise<SpawnResult>
+
+export type Vfs = {
+  read(path: string): Promise<Uint8Array | null>
+}

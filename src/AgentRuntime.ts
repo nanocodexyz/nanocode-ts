@@ -3840,9 +3840,23 @@ async function create(
       scope: string,
       after: number,
       limit: number,
-      options?: string | Contracts.LogPageOptions,
+      pageOptions?: string | Contracts.LogPageOptions,
     ): Promise<Contracts.LogPage> {
-      const page = typeof options === 'string' ? { request_id: options } : options
+      const page = typeof pageOptions === 'string' ? { request_id: pageOptions } : pageOptions
+      if (!state.engine && hostOptions.read_module && !hostOptions.engine && state.lastInit) {
+        const reader = await create(hostOptions.read_module, sql, {
+          reads: 'all',
+          resume: true,
+        })
+        try {
+          await reader.open(state.lastInit as Contracts.AgentConfiguration, {
+            dispatch: () => Promise.reject(new Error('read-only runtime')),
+          })
+          return await reader.page(scope, after, limit, page)
+        } finally {
+          await reader.dispose()
+        }
+      }
       return (await internal.command('page', { scope, after, limit, ...page })) as Contracts.LogPage
     },
 

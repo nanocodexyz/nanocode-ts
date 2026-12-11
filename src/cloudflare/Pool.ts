@@ -4,6 +4,8 @@ export type Env = {
   SESSIONS: DurableObjectNamespace
 }
 
+const idleDisarmMs = 300_000
+
 const keepaliveMs = 30_000
 
 const poolSize = 4
@@ -29,11 +31,15 @@ export class SessionPool extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     ctx.storage.sql.exec(
-      'CREATE TABLE IF NOT EXISTS bindings (key TEXT PRIMARY KEY, id TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS ready (id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS sealed (at INTEGER NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS bindings (key TEXT PRIMARY KEY, id TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS ready (id TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS sealed (at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS activity (id INTEGER PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID',
     )
   }
 
   async alarm(): Promise<void> {
+    if (!this.active()) {
+      await this.ctx.storage.deleteAlarm()
+      return
+    }
     const ready = this.ctx.storage.sql
       .exec<{ id: string }>('SELECT id FROM ready')
       .toArray()
@@ -48,6 +54,7 @@ export class SessionPool extends DurableObject<Env> {
   }
 
   async forward(key: string, request: Request): Promise<Response> {
+    this.touch()
     const arrived = Date.now()
     const started = performance.now()
     const claim = this.claim(key)
@@ -99,6 +106,7 @@ export class SessionPool extends DurableObject<Env> {
   }
 
   async resolve(key: string): Promise<string> {
+    this.touch()
     return this.claim(key).id
   }
 
@@ -106,6 +114,7 @@ export class SessionPool extends DurableObject<Env> {
     const sql = this.ctx.storage.sql
     this.ctx.storage.transactionSync(() => {
       if (!this.sealed()) sql.exec('INSERT INTO sealed (at) VALUES (?)', Date.now())
+      this.touch()
     })
 
     await this.refill()
@@ -113,6 +122,7 @@ export class SessionPool extends DurableObject<Env> {
   }
 
   async warm(): Promise<number> {
+    this.touch()
     await this.refill()
     return this.ctx.storage.sql.exec('SELECT 1 FROM ready').toArray().length
   }
@@ -163,8 +173,23 @@ export class SessionPool extends DurableObject<Env> {
     return claim
   }
 
+  private active(): boolean {
+    const row = this.ctx.storage.sql
+      .exec<{ at: number }>('SELECT at FROM activity WHERE id = 1')
+      .toArray()[0]
+    if (!row) return false
+    return Date.now() - row.at < idleDisarmMs
+  }
+
   private sealed(): boolean {
     return this.ctx.storage.sql.exec('SELECT 1 FROM sealed').toArray().length > 0
+  }
+
+  private touch(): void {
+    this.ctx.storage.sql.exec(
+      'INSERT INTO activity (id, at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET at = excluded.at',
+      Date.now(),
+    )
   }
 
   private async start(id: string): Promise<boolean> {

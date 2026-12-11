@@ -58,10 +58,19 @@ const maxReadWaiters = 64
 
 const runtimes = new Map<symbol, TrackedRuntime>()
 const reservations = new Map<symbol, { bytes: number; child: boolean; readOnly: boolean }>()
+const evictors = new Map<string, (targetBytes: number) => void>()
 const overheads = new Map<string, () => number>()
 
 export function registerOverhead(name: string, measure: () => number): void {
   overheads.set(name, measure)
+}
+
+export function registerEvictor(name: string, evict: (targetBytes: number) => void): void {
+  evictors.set(name, evict)
+}
+
+export function unregisterEvictor(name: string): void {
+  evictors.delete(name)
 }
 const evicting = new Set<symbol>()
 const waiters = new Set<() => void>()
@@ -189,6 +198,14 @@ export async function evictIdleToFit(
   targetBytes = isolateMemoryBudgetBytes,
   exclude?: symbol,
 ): Promise<void> {
+  if (totalBytes() > targetBytes && evictors.size > 0) {
+    for (const evict of evictors.values()) {
+      if (totalBytes() <= targetBytes) break
+      try {
+        evict(targetBytes)
+      } catch {}
+    }
+  }
   const tried = new Set<symbol>()
   while (totalBytes() > targetBytes) {
     let oldestId: symbol | undefined
