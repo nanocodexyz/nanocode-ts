@@ -129,10 +129,13 @@ function headersEqual(
   return true
 }
 
+const emptyBytes = new Uint8Array(0)
+
 const binaryOpNames: Record<number, string> = {
   0: 'wake',
   1: 'http_read',
   2: 'http_close',
+  3: 'tool_call',
   10: 'sleep',
   20: 'http_start',
   21: 'turn_finished',
@@ -640,6 +643,7 @@ function engineHostImports(
   storedOf: () => Map<bigint, Uint8Array>,
   hostOf: () => Contracts.EngineHost,
 ) {
+  let sqlReply: Uint8Array = emptyBytes
   return {
     body_begin: (slot: number, length: number) => pusherOf().begin(slot, length),
     body_drop: (slot: number) => pusherOf().drop(slot),
@@ -666,6 +670,34 @@ function engineHostImports(
       if (!body || body.byteLength !== length) return 0
       getMem().set(body, pointer)
       return 1
+    },
+    sql_sync: (pointer: number, length: number, body: number, bodyLength: number) => {
+      const fn = hostOf().sqlSync
+      if (!fn) return -1
+      const mem = getMem()
+      try {
+        const encoded = fn(
+          mem.subarray(pointer, pointer + length),
+          mem.subarray(body, body + bodyLength),
+        )
+        if (encoded === null) return -1
+        sqlReply = encoded
+        return encoded.byteLength
+      } catch (error) {
+        const msg = sharedEncoder.encode(error instanceof Error ? error.message : String(error))
+        sqlReply = msg
+        return -(msg.byteLength + 2)
+      }
+    },
+    sql_read: (pointer: number) => {
+      getMem().set(sqlReply, pointer)
+      sqlReply = emptyBytes
+    },
+    wake_sync: () => {
+      hostOf().wakeSync?.()
+    },
+    http_close_sync: (bodyId: number) => {
+      hostOf().httpCloseSync?.(bodyId)
     },
     dispatch: (id: number, pointer: number, length: number) =>
       hostOf().dispatch(id, getMem().subarray(pointer, pointer + length)),
@@ -1201,11 +1233,17 @@ async function create(
       state.counters.host_calls++
       if (id === 0) {
         if (bytes[0] === Published.frameTag) {
+          if (!state.options.published) {
+            state.counters.event_batches++
+            state.counters.events += readU32(bytes, 1)
+            internal.notify()
+            return
+          }
           const published = Published.decode(bytes)
           state.timings.record('bridge.decode', performance.now() - received)
           state.counters.event_batches++
           state.counters.events += published.events.length
-          state.options.published?.(published.events, published.bytes)
+          state.options.published(published.events, published.bytes)
           internal.notify()
           return
         }
@@ -1308,6 +1346,125 @@ async function create(
       const names = state.opNames.get(op) ?? internal.cacheOp(op)
       const started = performance.now()
       state.timings.record(names.queue, started - received)
+      if (tag === 1) {
+        const bodyId = readU32(raw, 2)
+        const body = state.bodies.get(bodyId)
+        if (!body) {
+          state.timings.record(names.host, performance.now() - started)
+          if (state.depth > 0)
+            queueMicrotask(() =>
+              internal.completeError(id, new Error('provider response body is closed')),
+            )
+          else internal.completeError(id, new Error('provider response body is closed'))
+          return
+        }
+        const { reader, timing } = body
+        state.counters.body_reads++
+        internal.onCancel(id, () => {
+          state.bodies.delete(bodyId)
+          internal.finishModel(timing, 'cancelled')
+          void reader.cancel().catch(() => undefined)
+          body.controller?.abort()
+        })
+        const readStarted = performance.now()
+        reader.read().then(
+          (chunk) => {
+            timing.body_read_wait_ms += performance.now() - readStarted
+            timing.body_reads++
+            if (chunk.done) {
+              state.bodies.delete(bodyId)
+              reader.releaseLock()
+              internal.finishModel(timing, 'eof')
+              internal.completeOk(id, null)
+            } else {
+              const at = internal.elapsed() - timing.started_ms
+              if (chunk.value.byteLength) timing.first_byte_ms ??= at
+              if (timing.last_byte_ms !== undefined)
+                timing.max_chunk_gap_ms = Math.max(
+                  timing.max_chunk_gap_ms,
+                  at - timing.last_byte_ms,
+                )
+              timing.last_byte_ms = at
+              timing.bytes += chunk.value.byteLength
+              internal.completeOk(id, chunk.value)
+            }
+            state.timings.record(names.host, performance.now() - started)
+          },
+          (error) => {
+            timing.body_read_wait_ms += performance.now() - readStarted
+            timing.body_reads++
+            internal.finishModel(timing, 'failed')
+            internal.completeError(id, error)
+            state.timings.record(names.host, performance.now() - started)
+          },
+        )
+        return
+      }
+      if (tag === 3) {
+        if (!state.options.tools) {
+          const err = new Error('host tools are not configured')
+          state.timings.record(names.host, performance.now() - started)
+          if (state.depth > 0) queueMicrotask(() => internal.completeError(id, err))
+          else internal.completeError(id, err)
+          return
+        }
+        let pos = 2
+        const nameLen = raw[pos]! | (raw[pos + 1]! << 8)
+        pos += 2
+        const name = state.decoder.decode(raw.subarray(pos, pos + nameLen))
+        pos += nameLen
+        const inputLen = readU32(raw, pos)
+        pos += 4
+        const input = JSON.parse(state.decoder.decode(raw.subarray(pos, pos + inputLen)))
+        pos += inputLen
+        const ctxLen = readU32(raw, pos)
+        pos += 4
+        const context = JSON.parse(state.decoder.decode(raw.subarray(pos, pos + ctxLen)))
+        state.counters.tool_calls++
+        const controller = new AbortController()
+        internal.onCancel(id, () => controller.abort())
+        const finishTool = (value: unknown) => {
+          let replyVal: unknown
+          if (typeof value === 'string') {
+            const encoded = state.encoder.encode(value)
+            replyVal = encodedReply(encoded.byteLength, (target) => {
+              target.set(encoded)
+            })
+          } else {
+            replyVal = value ?? null
+          }
+          state.timings.record(names.host, performance.now() - started)
+          if (state.depth > 0) queueMicrotask(() => internal.completeOk(id, replyVal))
+          else internal.completeOk(id, replyVal)
+        }
+        const failTool = (error: unknown) => {
+          internal.completeError(id, error)
+          state.timings.record(names.host, performance.now() - started)
+        }
+        const settleTool = (called: unknown) => {
+          if (called !== Contracts.running) {
+            finishTool(called)
+            return
+          }
+          internal.awaitDelivery(context.call_id, controller.signal).then((delivery) => {
+            if (delivery.is_error) failTool(new Error(String(delivery.content)))
+            else finishTool(delivery.content)
+          }, failTool)
+        }
+        try {
+          const pending = state.options.tools.call(name, input, controller.signal, context)
+          if (pending instanceof Promise) {
+            pending.then(settleTool, failTool)
+          } else {
+            settleTool(pending)
+          }
+        } catch (error) {
+          state.timings.record(names.host, performance.now() - started)
+          if (state.depth > 0) queueMicrotask(() => internal.completeError(id, error))
+          else internal.completeError(id, error)
+        }
+        return
+      }
       if (tag === 0 || tag === 2) {
         try {
           if (tag === 0) {
@@ -1472,7 +1629,173 @@ async function create(
           if (!(body instanceof ArrayBuffer) || body.byteLength !== length) return null
           return new Uint8Array(body)
         },
+        sqlSync: (req, body) => internal.sqlSync(req, body),
+        wakeSync: () => {
+          state.counters.host_calls++
+          internal.notify()
+          state.options.wake?.()
+        },
+        httpCloseSync: (bodyId) => {
+          state.counters.host_calls++
+          const body = state.bodies.get(bodyId)
+          if (body) {
+            state.bodies.delete(bodyId)
+            internal.finishModel(body.timing, 'closed')
+            void body.reader.cancel().catch(() => undefined)
+            body.controller?.abort()
+          }
+        },
       }
+    },
+
+    sqlSync(req: Uint8Array, body: Uint8Array): Uint8Array | null {
+      if (state.sql.sync_reads !== true || state.stopped) return null
+      const kind: Contracts.SqlKind = req[0] === 0 ? 'log' : 'store'
+      const accessByte = req[1]!
+      const access: Contracts.SqlAccess =
+        accessByte === 0 ? 'read' : accessByte === 1 ? 'write' : 'schema'
+      let pos = 2
+      const opLen = req[pos]! | (req[pos + 1]! << 8)
+      pos += 2
+      const operation = state.decoder.decode(req.subarray(pos, pos + opLen))
+      pos += opLen
+      const stmtCount = req[pos]! | (req[pos + 1]! << 8)
+      pos += 2
+      const statements: Contracts.Statement[] = new Array(stmtCount)
+      for (let s = 0; s < stmtCount; s++) {
+        const isNew = req[pos++]!
+        const sqlId = readU32(req, pos)
+        pos += 4
+        let query: string
+        if (isNew === 1) {
+          const sqlLen = readU32(req, pos)
+          pos += 4
+          query = state.decoder.decode(req.subarray(pos, pos + sqlLen))
+          pos += sqlLen
+          state.queries.set(sqlId, query)
+        } else {
+          const found = state.queries.get(sqlId)
+          if (found === undefined) throw new Error('unknown interned SQL statement ' + sqlId)
+          query = found
+        }
+        const paramCount = req[pos]! | (req[pos + 1]! << 8)
+        pos += 2
+        const stmt = new Array(1 + paramCount)
+        stmt[0] = query
+        for (let p = 0; p < paramCount; p++) {
+          const tag = req[pos++]!
+          if (tag === 0) {
+            const len = readU32(req, pos)
+            pos += 4
+            stmt[1 + p] = state.decoder.decode(req.subarray(pos, pos + len))
+            pos += len
+          } else if (tag === 1) {
+            const lo = readU32(req, pos)
+            const hi =
+              req[pos + 4]! | (req[pos + 5]! << 8) | (req[pos + 6]! << 16) | (req[pos + 7]! << 24)
+            pos += 8
+            stmt[1 + p] = String(lo + hi * 4294967296)
+          } else if (tag === 2) {
+            const off = readU32(req, pos)
+            const len = readU32(req, pos + 4)
+            pos += 8
+            stmt[1 + p] = body.slice(off, off + len).buffer
+          }
+        }
+        statements[s] = stmt as Contracts.Statement
+      }
+      state.counters.host_calls++
+      state.counters.bridge_request_bytes += req.byteLength + body.byteLength
+      if (kind === 'log') state.counters.log_calls++
+      else state.counters.store_calls++
+      const started = performance.now()
+      const result = state.sql.transaction(kind, operation, statements, access)
+      if (result instanceof Promise)
+        throw new Error('sync_reads SQL host returned a Promise')
+      if (kind === 'store')
+        state.checkpointTimings.record(operation, performance.now() - started)
+      const encoded = internal.encodeRowsToScratch(result)
+      state.counters.bridge_reply_bytes += encoded.byteLength
+      const names = state.opNames.get(kind) ?? internal.cacheOp(kind)
+      state.timings.record(names.host, performance.now() - started)
+      return encoded
+    },
+
+    sqlScratch: new Uint8Array(4096),
+
+    encodeRowsToScratch(statements: Contracts.SqlValue[][][]): Uint8Array {
+      let length = 4
+      const cells: (string | Uint8Array | null)[] = []
+      for (let s = 0; s < statements.length; s++) {
+        const rows = statements[s]!
+        length += 4
+        for (let r = 0; r < rows.length; r++) {
+          const row = rows[r]!
+          length += 4 + 4 * row.length
+          for (let c = 0; c < row.length; c++) {
+            const cell = row[c]
+            let prepared: string | Uint8Array | null
+            if (cell === null) {
+              prepared = null
+            } else if (cell instanceof Uint8Array) {
+              prepared = cell
+            } else if (cell instanceof ArrayBuffer) {
+              prepared = new Uint8Array(cell)
+            } else if (ArrayBuffer.isView(cell)) {
+              prepared = new Uint8Array(cell.buffer, cell.byteOffset, cell.byteLength)
+            } else if (typeof cell === 'string') {
+              prepared = Utf8.ascii(cell) ? cell : state.encoder.encode(cell)
+            } else {
+              throw new Error('SQL host returned a value that is neither text, bytes nor null')
+            }
+            cells.push(prepared)
+            if (prepared !== null) length += prepared.length
+          }
+        }
+      }
+      if (length > internal.sqlScratch.byteLength) {
+        internal.sqlScratch = new Uint8Array(Math.max(length, internal.sqlScratch.byteLength * 2))
+      } else if (internal.sqlScratch.byteLength > 262_144 && length <= 65_536) {
+        internal.sqlScratch = new Uint8Array(65_536)
+      }
+      const bytes = internal.sqlScratch
+      let offset = 0
+      let next = 0
+      writeU32(bytes, offset, statements.length)
+      offset += 4
+      for (let s = 0; s < statements.length; s++) {
+        const rows = statements[s]!
+        writeU32(bytes, offset, rows.length)
+        offset += 4
+        for (let r = 0; r < rows.length; r++) {
+          const row = rows[r]!
+          const columns = row.length
+          writeU32(bytes, offset, columns)
+          offset += 4
+          for (let column = 0; column < columns; column++) {
+            const cell = cells[next++] as string | Uint8Array | null
+            if (cell === null) {
+              writeU32(bytes, offset, NULL_CELL)
+              offset += 4
+              continue
+            }
+            const cellLength = cell.length
+            writeU32(bytes, offset, cellLength)
+            offset += 4
+            if (typeof cell === 'string') {
+              if (cellLength <= 256) {
+                for (let i = 0; i < cellLength; i++) bytes[offset + i] = cell.charCodeAt(i)
+              } else {
+                state.encoder.encodeInto(cell, bytes.subarray(offset, offset + cellLength))
+              }
+            } else {
+              bytes.set(cell, offset)
+            }
+            offset += cellLength
+          }
+        }
+      }
+      return bytes.subarray(0, length)
     },
 
     children(): Contracts.ChildHost {
@@ -1717,7 +2040,39 @@ async function create(
             void reader.cancel().catch(() => undefined)
             held?.abort()
           })
-          return { id: responseBody, status: response.status, headers: [...response.headers] }
+          const hdrPairs: [Uint8Array, Uint8Array][] = []
+          let hdrBytes = 8
+          response.headers.forEach((value, name) => {
+            const kb = state.encoder.encode(name)
+            const vb = state.encoder.encode(value)
+            hdrPairs.push([kb, vb])
+            hdrBytes += 4 + kb.byteLength + vb.byteLength
+          })
+          const status = response.status
+          return encodedReply(hdrBytes, (out) => {
+            writeU32(out, 0, responseBody)
+            out[4] = status & 0xff
+            out[5] = (status >>> 8) & 0xff
+            const count = hdrPairs.length
+            out[6] = count & 0xff
+            out[7] = (count >>> 8) & 0xff
+            let at = 8
+            for (let i = 0; i < count; i++) {
+              const pair = hdrPairs[i]!
+              const kb = pair[0]
+              const vb = pair[1]
+              const kl = kb.byteLength
+              const vl = vb.byteLength
+              out[at] = kl & 0xff
+              out[at + 1] = (kl >>> 8) & 0xff
+              out.set(kb, at + 2)
+              at += 2 + kl
+              out[at] = vl & 0xff
+              out[at + 1] = (vl >>> 8) & 0xff
+              out.set(vb, at + 2)
+              at += 2 + vl
+            }
+          })
         }
         case 'http_read': {
           const body = state.bodies.get(request.id)
@@ -2188,10 +2543,10 @@ async function create(
           const body: Uint8Array = request.body
           const noChunks = request.gate === body.byteLength
           return await internal.shard(request.session.key).append({
-            chunks: noChunks ? new Uint8Array(0) : body.slice(request.gate),
+            chunks: noChunks ? emptyBytes : body.subarray(request.gate),
             compaction: request.compaction,
             epoch: request.epoch,
-            gate: noChunks ? body : body.slice(0, request.gate),
+            gate: noChunks ? body : body.subarray(0, request.gate),
             head: request.head,
             seq: request.seq,
             session: internal.gateSession(request.session),
@@ -2202,7 +2557,7 @@ async function create(
           const positions: [number, number][] = request.keys
           const size = body.byteLength / positions.length
           const keys = positions.map(([seq, ord], index) => ({
-            hash: body.slice(index * size, (index + 1) * size),
+            hash: body.subarray(index * size, (index + 1) * size),
             ord,
             seq,
           }))
@@ -2238,8 +2593,8 @@ async function create(
         case 'gate_put_template': {
           const body: Uint8Array = request.body
           await internal.shard(request.key).putTemplate({
-            body: body.slice(request.digest),
-            digest: body.slice(0, request.digest),
+            body: body.subarray(request.digest),
+            digest: body.subarray(0, request.digest),
           })
           return null
         }
@@ -2247,17 +2602,16 @@ async function create(
           const shard = internal.shard(request.session.key)
           if (!shard.putSnapshotRows) return false
           const body: Uint8Array = request.body
-          const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
           let offset = 0
           const readSlice = (): Uint8Array => {
-            const len = view.getUint32(offset, true)
+            const len = readU32(body, offset)
             offset += 4
-            const slice = body.slice(offset, offset + len)
+            const slice = body.subarray(offset, offset + len)
             offset += len
             return slice
           }
           const head = readSlice()
-          const rowCount = view.getUint32(offset, true)
+          const rowCount = readU32(body, offset)
           offset += 4
           const rows: Contracts.GateSnapshotRow[] = []
           for (let i = 0; i < rowCount; i++) {
@@ -2265,7 +2619,7 @@ async function create(
             const value = readSlice()
             rows.push({ body: value, key })
           }
-          const droppedCount = view.getUint32(offset, true)
+          const droppedCount = readU32(body, offset)
           offset += 4
           const dropped: Uint8Array[] = []
           for (let i = 0; i < droppedCount; i++) dropped.push(readSlice())
@@ -2284,16 +2638,15 @@ async function create(
           const shard = internal.shard(request.session.key)
           if (!shard.stageSnapshotRows) return false
           const body: Uint8Array = request.body
-          const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
           let offset = 0
           const readSlice = (): Uint8Array => {
-            const len = view.getUint32(offset, true)
+            const len = readU32(body, offset)
             offset += 4
-            const slice = body.slice(offset, offset + len)
+            const slice = body.subarray(offset, offset + len)
             offset += len
             return slice
           }
-          const rowCount = view.getUint32(offset, true)
+          const rowCount = readU32(body, offset)
           offset += 4
           const rows: Contracts.GateSnapshotRow[] = []
           for (let i = 0; i < rowCount; i++) {

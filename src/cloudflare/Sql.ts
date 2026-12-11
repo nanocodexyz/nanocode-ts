@@ -81,14 +81,29 @@ export function create(storage: Storage, options: create.Options = {}): Host {
       const started = observe ? performance.now() : 0
       let rows_read = 0
       let rows_written = 0
-      const run = () =>
-        statements.map(([query, ...values]) => {
-          const cursor = storage.sql.exec(query, ...values)
-          const rows = [...cursor.raw()]
-          rows_read += cursor.rowsRead
-          rows_written += cursor.rowsWritten
-          return rows
-        })
+      const run = () => {
+        const out: Contracts.SqlValue[][][] = new Array(statements.length)
+        for (let i = 0; i < statements.length; i++) {
+          const s = statements[i]!
+          const n = s.length
+          let cursor: Cursor
+          if (n === 1) cursor = storage.sql.exec(s[0])
+          else if (n === 2) cursor = storage.sql.exec(s[0], s[1]!)
+          else if (n === 3) cursor = storage.sql.exec(s[0], s[1]!, s[2]!)
+          else if (n === 4) cursor = storage.sql.exec(s[0], s[1]!, s[2]!, s[3]!)
+          else if (n === 5) cursor = storage.sql.exec(s[0], s[1]!, s[2]!, s[3]!, s[4]!)
+          else if (n === 6) cursor = storage.sql.exec(s[0], s[1]!, s[2]!, s[3]!, s[4]!, s[5]!)
+          else cursor = storage.sql.exec(s[0], ...(s.slice(1) as Contracts.SqlValue[]))
+          const rows: Contracts.SqlValue[][] = []
+          for (const row of cursor.raw()) rows.push(row)
+          if (observe) {
+            rows_read += cursor.rowsRead
+            rows_written += cursor.rowsWritten
+          }
+          out[i] = rows
+        }
+        return out
+      }
       try {
         return access === 'read' ? run() : storage.transactionSync(run)
       } finally {

@@ -9,7 +9,7 @@ use nanocode_turnlog::EffectClass;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::bridge::{Reply, request_with, settle};
+use super::bridge::{OpTag, Reply, request_with, settle, start_binary_with};
 
 #[derive(Deserialize)]
 pub struct HostTool {
@@ -75,13 +75,26 @@ impl FunctionHandler for Bridge {
         context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            let call = ToolCall {
-                op: "tool_call",
-                name,
-                input: Some(&input),
-                context: call_context(&context).await,
-            };
-            match request_with(&call).await {
+            let tool_context = call_context(&context).await;
+            let req = start_binary_with(|buf| {
+                buf.extend_from_slice(&(OpTag::ToolCall as u16).to_le_bytes());
+                let name_bytes = name.as_bytes();
+                buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                buf.extend_from_slice(name_bytes);
+                let input_at = buf.len();
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                serde_json::to_writer(&mut *buf, &input).expect("encode tool input");
+                let input_len = (buf.len() - input_at - 4) as u32;
+                buf[input_at..input_at + 4].copy_from_slice(&input_len.to_le_bytes());
+                let ctx_at = buf.len();
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                serde_json::to_writer(&mut *buf, &tool_context).expect("encode tool context");
+                let ctx_len = (buf.len() - ctx_at - 4) as u32;
+                buf[ctx_at..ctx_at + 4].copy_from_slice(&ctx_len.to_le_bytes());
+            });
+            drop(tool_context);
+            drop(input);
+            match req.wait().await {
                 Reply::Bytes(bytes) => String::from_utf8(bytes)
                     .map(Value::String)
                     .map_err(|error| format!("invalid UTF-8 tool output: {error}")),

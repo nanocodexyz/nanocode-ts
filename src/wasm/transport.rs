@@ -22,9 +22,9 @@ use nanocode_sync::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 
-#[cfg(feature = "full")]
-use super::bridge::{Reply, request_with};
-use super::bridge::{PushedBody, call_with, call_with_body_ref};
+use super::bridge::{
+    PushedBody, Reply, call_with, call_with_body_ref, request_with, request_with_body_ref, settle,
+};
 
 #[derive(Clone, Copy)]
 pub struct WorkerTransport(Option<&'static str>);
@@ -112,6 +112,53 @@ fn header_map(value: &Value) -> Result<HeaderMap, String> {
         );
     }
     Ok(headers)
+}
+
+fn parse_started_bytes(bytes: &[u8]) -> Result<(u32, StatusCode, HeaderMap), String> {
+    if bytes.len() < 8 {
+        return Err("truncated binary HTTP response".to_owned());
+    }
+    let id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let code = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let count = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let status_code = StatusCode::from_u16(code).map_err(text)?;
+    let mut headers = HeaderMap::with_capacity(count);
+    let mut at = 8usize;
+    for _ in 0..count {
+        if at + 2 > bytes.len() {
+            return Err("truncated binary HTTP header name length".to_owned());
+        }
+        let kl = u16::from_le_bytes([bytes[at], bytes[at + 1]]) as usize;
+        at += 2;
+        if at + kl + 2 > bytes.len() {
+            return Err("truncated binary HTTP header name".to_owned());
+        }
+        let name = HeaderName::from_bytes(&bytes[at..at + kl]).map_err(text)?;
+        at += kl;
+        let vl = u16::from_le_bytes([bytes[at], bytes[at + 1]]) as usize;
+        at += 2;
+        if at + vl > bytes.len() {
+            return Err("truncated binary HTTP header value".to_owned());
+        }
+        let val = HeaderValue::from_bytes(&bytes[at..at + vl]).map_err(text)?;
+        at += vl;
+        headers.append(name, val);
+    }
+    Ok((id, status_code, headers))
+}
+
+fn parse_started(reply: Reply) -> Result<(u32, StatusCode, HeaderMap), Error> {
+    match reply {
+        Reply::Bytes(bytes) => parse_started_bytes(&bytes).map_err(layer_error),
+        other => {
+            let value = settle(other).map_err(transport_layer_error)?;
+            Ok((
+                response_id(&value).map_err(layer_error)?,
+                status(&value).map_err(layer_error)?,
+                header_map(&value).map_err(layer_error)?,
+            ))
+        }
+    }
 }
 
 fn header_pairs(headers: &HeaderMap) -> Result<Vec<(&str, &str)>, String> {
@@ -217,14 +264,7 @@ struct Body {
 impl Drop for Body {
     fn drop(&mut self) {
         if !self.eof {
-            let id = self.id;
-            super::bridge::spawn(async move {
-                let _ = super::bridge::call_binary(&super::bridge::encode_tag_u32(
-                    super::bridge::OpTag::HttpClose,
-                    id,
-                ))
-                .await;
-            });
+            super::bridge::http_close_sync_call(self.id);
         }
     }
 }
@@ -259,7 +299,7 @@ impl Sender for WorkerTransport {
                         upload: None,
                         length: None,
                     };
-                    let fut = call_with_body_ref(&start, bytes);
+                    let fut = request_with_body_ref(&start, bytes);
                     fut.await
                 }
                 None => match usize::try_from(body.length()).ok() {
@@ -324,7 +364,7 @@ impl Sender for WorkerTransport {
                             upload: None,
                             length: Some(length as u64),
                         };
-                        pushed.dispatch(&start).await
+                        pushed.dispatch_reply(&start).await
                     }
                     None => {
                         let upload = upload_id();
@@ -339,16 +379,15 @@ impl Sender for WorkerTransport {
                             upload: Some(upload),
                             length: Some(body.length()),
                         };
-                        let starting = call_with(&start);
+                        let starting = request_with(&start);
                         super::bridge::spawn(upload_body(upload, body));
                         starting.await
                     }
                 },
-            }
-            .map_err(transport_layer_error)?;
+            };
             drop(pairs);
             drop((headers, url));
-            let id = response_id(&started).map_err(layer_error)?;
+            let (id, resp_status, resp_headers) = parse_started(started)?;
             let body =
                 nanocode_sync::stream::try_unfold(Body { id, eof: false }, |mut body| async move {
                     let chunk = super::bridge::bytes_binary(&super::bridge::encode_tag_u32(
@@ -366,11 +405,7 @@ impl Sender for WorkerTransport {
                         }
                     }
                 });
-            Ok(Response::new(
-                status(&started).map_err(layer_error)?,
-                header_map(&started).map_err(layer_error)?,
-                Box::pin(body),
-            ))
+            Ok(Response::new(resp_status, resp_headers, Box::pin(body)))
         })
     }
 }
