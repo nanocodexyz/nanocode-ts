@@ -93,18 +93,20 @@ function unpackStatement(statement: PackedStatement): Contracts.Statement {
 }
 
 export function packSqlRequest(request: Lease.transaction.Request): PackedSqlRequest {
+  const { open_reads, statements, ...rest } = request
   return {
-    ...request,
-    ...(request.open_reads === undefined ? {} : { open_reads: request.open_reads.map((read) => ({ kind: read.kind, statements: read.statements.map(packStatement) })) }),
-    statements: request.statements.map(packStatement),
+    ...rest,
+    ...(open_reads === undefined ? {} : { open_reads: open_reads.map((read) => ({ kind: read.kind, statements: read.statements.map(packStatement) })) }),
+    statements: statements.map(packStatement),
   }
 }
 
 export function unpackSqlRequest(request: PackedSqlRequest): Lease.transaction.Request {
+  const { open_reads, statements, ...rest } = request
   return {
-    ...request,
-    ...(request.open_reads === undefined ? {} : { open_reads: request.open_reads.map((read) => ({ kind: read.kind, statements: read.statements.map(unpackStatement) })) }),
-    statements: request.statements.map(unpackStatement),
+    ...rest,
+    ...(open_reads === undefined ? {} : { open_reads: open_reads.map((read) => ({ kind: read.kind, statements: read.statements.map(unpackStatement) })) }),
+    statements: statements.map(unpackStatement),
   }
 }
 
