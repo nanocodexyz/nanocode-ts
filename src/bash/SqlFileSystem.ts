@@ -46,9 +46,9 @@ const contentCacheMaxBytes = 32 * 1024 * 1024
 
 const contentCacheEntryMaxBytes = 4 * 1024 * 1024
 
-const multiRowMaxDirs = 120
+const multiRowMaxDirs = 18
 
-const multiRowMaxFiles = 100
+const multiRowMaxFiles = 14
 
 const multiRowMaxInlineBytes = 512 * 1024
 
@@ -103,7 +103,7 @@ const reads = new Set([
   'tree',
 ])
 
-const batchParams = 500
+const batchParams = 90
 
 function chunksOf<T>(items: readonly T[], size: number): T[][] {
   const out: T[][] = []
