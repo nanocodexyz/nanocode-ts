@@ -114,7 +114,7 @@ export function create(
       statements.some(
         (statement) =>
           typeof statement[0] === 'string' &&
-          (statement[0].includes('INTO mws_gate') || statement[0].includes('INTO nanocode_log')),
+          statement[0].includes('INTO mws_gate'),
       )
     const attached = access !== 'read' ? pendingCommit : undefined
     const clearPending = writesGate ? attached?.clear_pending_turn : undefined
