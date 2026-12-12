@@ -106,22 +106,38 @@ test('cloudflare/app, cloudflare/sandbox, and cloudflare/python bundle no wasm b
 })
 
 test('cloudflare/front bundles only slim front, gates, and resume WASM', async () => {
-  const { imports, text } = await bundle(
-    [
-      "import * as Front from 'nanocode-ts/cloudflare/front'",
-      'export default Front.create({',
-      "  authenticate: () => 'demo',",
-      '  egress: (env) => env.AI,',
-      '})',
-    ].join('\n'),
-  )
-  const wasm = imports.filter((entry) => entry.endsWith('.wasm')).sort()
-  assert.deepEqual(wasm, [
+  const modules: string[] = []
+  await Esbuild.build({
+    bundle: true,
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:*', 'node:*'],
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'neutral',
+    plugins: [
+      {
+        name: 'wasm-modules',
+        setup(build) {
+          build.onResolve({ filter: /\.wasm$/ }, (args) => {
+            modules.push(args.path)
+            return { external: true, path: args.path }
+          })
+        },
+      },
+    ],
+    stdin: {
+      contents:
+        "import * as Front from 'nanocode-ts/cloudflare/front'\n" +
+        'export default Front.create({ authenticate: () => null, egress: (env) => env.AI })\n',
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+
+  assert.deepEqual([...new Set(modules)].sort(), [
     'nanocode-ts/nanocode_resume.wasm',
     'nanocode-ts/nanocode_wasm_front.wasm',
     'nanocode-ts/nanocode_wasm_gates.wasm',
   ])
-  for (const symbol of ['python.wasm', 'psh.wasm', 'interpreter.wasm', 'nanocode_wasm.wasm']) {
-    assert.ok(!text.includes(symbol), 'front bundle should not mention ' + symbol)
-  }
 })

@@ -67,6 +67,7 @@ export type ReadMeta = {
   /** Persisted settled TurnReport JSON when the requested turn has already reached a terminal state. */
   turn_report?: string | undefined
   value_limit: number
+  hadRecovery?: boolean | undefined
   watched: boolean
 }
 
@@ -290,6 +291,7 @@ type Subscribing = {
 }
 
 type RunnerRef<E extends App.Env> = {
+  hadRecovery?: boolean | undefined
   abort: AbortController
   attachedHands: Lease.AttachedHand[]
   cancelled: Set<string>
@@ -2168,22 +2170,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       wake() {},
     })
 
+    const gatesOnly = Boolean(openOptions.readOnly && app.readModule)
     const cfg = SessionOptions.config(descriptor, {
       app,
-      attached: openOptions.attachedHands,
-      both,
+      attached: gatesOnly ? [] : openOptions.attachedHands,
+      both: gatesOnly ? false : both,
       child: ref.child,
       codexEndpoint,
       date: () => openOptions.sessionDate,
-      enabled,
+      enabled: gatesOnly ? false : enabled,
       env,
-      hands: handsMode,
+      hands: gatesOnly ? false : handsMode,
       limits,
-      mcpServers: mcp.servers,
-      model,
+      mcpServers: gatesOnly ? [] : mcp.servers,
+      model: gatesOnly ? 'claude-sonnet-5-5' : model,
       other,
       otherLimits,
-      provider,
+      provider: gatesOnly ? 'claude' : provider,
       scope,
       sessionId,
       shell,
@@ -3178,7 +3181,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (missed === undefined && (!ref.watched || Published.unread(event))) missed = event.seq
       }
       declare()
-      if (!ref.watched) return
+      if (!ref.watched) {
+        if (ref.hadRecovery && events.some((entry) => { let o: unknown = entry.event; if (typeof o === 'string') { try { o = JSON.parse(o) } catch { return false } } const ev = o && typeof o === 'object' && (o as { source?: unknown }).source === 'agent' && (o as { event?: unknown }).event ? (o as { event: Record<string, unknown> }).event : (o as Record<string, unknown> | null); const t = ev?.type; return t === 'tool.result' || t === 'turn.completed' || t === 'assistant.message' || (t === 'model.call.completed' && Number(((ev?.payload as { usage?: { output_tokens?: unknown } } | undefined)?.usage?.output_tokens) ?? 0) > 0) })) {
+          ref.hadRecovery = false
+          enqueuePublished(() => ({ bytes, events }))
+        }
+        return
+      }
       if (missed === undefined) {
         enqueuePublished(() => ({ events, bytes }))
         return
@@ -4884,6 +4893,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       const session = acquired.session
       acquiredSession = session
+      session.ref.hadRecovery = true
       const deferredQueued = acquired.deferredQueued ?? []
       const delivery = attachEventDelivery(session.ref, session.runtime, stub, scope)
       let pending: Awaited<ReturnType<typeof session.runtime.pending>>
