@@ -30,14 +30,12 @@ import {
   remoteTimeoutMs,
 } from './internal/SessionOptions.ts'
 import type * as Plans from './Plans.ts'
-import * as Pool from './Pool.ts'
 import * as Relay from './Relay.ts'
 import * as Sql from './Sql.ts'
 
 export type Env = {
   CLAUDE_MODEL?: string
   SELF?: Fetcher
-  SESSION_POOL?: DurableObjectNamespace<Pool.SessionPool>
   SESSIONS: DurableObjectNamespace
   WORKERS_AI_ACCOUNT_ID?: string
 }
@@ -197,8 +195,6 @@ export type Principal = {
 
 type Binding = {
   account: string
-  bound: Map<string, string>
-  host: string
   name: string
 }
 
@@ -491,114 +487,8 @@ function sessionKey(options: Pick<Binding, 'account' | 'name'>): string {
   return JSON.stringify([options.account, options.name])
 }
 
-const boundNames = 10_000
-
-const bindingCacheSeconds = 86_400
-
-function bindingCache(env: Env, options: Binding): Request | undefined {
-  if (!env.SESSION_POOL) return undefined
-  return new Request(
-    `https://${options.host}/_nanocode/session-pool/${encodeURIComponent(sessionKey(options))}`,
-  )
-}
-
-async function boundSession(env: Env, options: Binding): Promise<string | undefined> {
-  const key = sessionKey(options)
-  const hit = options.bound.get(key)
-  if (hit) {
-    options.bound.delete(key)
-    options.bound.set(key, hit)
-    return hit
-  }
-  const shared = bindingCache(env, options)
-  if (!shared) return undefined
-  const cached = await caches.default.match(shared)
-  const id = cached ? await cached.text() : undefined
-  if (id) remember(env, options, { id, shared: undefined })
-  return id
-}
-
-function remember(
-  env: Env,
-  options: Binding,
-  value: { id: string; shared: Request | undefined },
-): void {
-  const key = sessionKey(options)
-  options.bound.delete(key)
-  options.bound.set(key, value.id)
-  while (options.bound.size > boundNames) options.bound.delete(options.bound.keys().next().value!)
-  if (value.shared) {
-    void caches.default
-      .put(
-        value.shared,
-        new Response(value.id, {
-          headers: { 'cache-control': `public, max-age=${bindingCacheSeconds}` },
-        }),
-      )
-      .catch(() => undefined)
-  }
-}
-
-async function sessionObject(env: Env, options: Binding): Promise<DurableObjectStub> {
-  const id = await (async () => {
-    if (!env.SESSION_POOL) return env.SESSIONS.idFromName(sessionKey(options))
-    const cached = await boundSession(env, options)
-    if (cached) return env.SESSIONS.idFromString(cached)
-
-    const resolved = await Pool.resolve(env.SESSION_POOL, {
-      key: sessionKey(options),
-    })
-    remember(env, options, { id: resolved, shared: bindingCache(env, options) })
-    return env.SESSIONS.idFromString(resolved)
-  })()
-  return env.SESSIONS.get(id)
-}
-
-async function sessionFetch(
-  env: Env,
-  options: Binding & { request: Request },
-): Promise<{ resolved: number; response: Response; route: 'object' | 'pool' }> {
-  const started = performance.now()
-  const pool = env.SESSION_POOL
-  if (!pool || options.request.headers.has('upgrade')) {
-    const session = await sessionObject(env, options)
-    const resolved = performance.now() - started
-    return { resolved, response: await session.fetch(options.request), route: 'object' }
-  }
-
-  const cached = await boundSession(env, options)
-  const resolved = performance.now() - started
-  if (cached)
-    return {
-      resolved,
-      response: await env.SESSIONS.get(env.SESSIONS.idFromString(cached)).fetch(options.request),
-      route: 'object',
-    }
-
-  options.request.headers.set(Pool.sentHeader, String(Date.now()))
-  const forwarded = await Pool.forward(pool, {
-    key: sessionKey(options),
-    request: options.request,
-  })
-  const id = forwarded.headers.get(Pool.objectHeader)
-  if (!id) throw new Error(`the session pool answered without ${Pool.objectHeader}`)
-  remember(env, options, { id, shared: bindingCache(env, options) })
-  const headers = new Headers(forwarded.headers)
-  headers.delete(Pool.objectHeader)
-  headers.delete(Pool.returnedHeader)
-  headers.append(
-    'server-timing',
-    `pool_out;dur=${Date.now() - Number(forwarded.headers.get(Pool.returnedHeader))}`,
-  )
-  return {
-    resolved,
-    response: new Response(forwarded.body, {
-      headers,
-      status: forwarded.status,
-      statusText: forwarded.statusText,
-    }),
-    route: 'pool',
-  }
+function sessionObject(env: Env, options: Binding): DurableObjectStub {
+  return env.SESSIONS.get(env.SESSIONS.idFromName(sessionKey(options)))
 }
 
 // Builds the session object class and the Worker's routes around a runner. App.create passes the
@@ -623,18 +513,12 @@ export function compose<E extends Env>(
   const valueLimit = options.valueLimit ?? Sql.valueLimitBytes
   const runner = makeRunner({
     session: async (env, target) =>
-      (await sessionObject(env, {
-        account: target.account,
-        bound,
-        host: 'session.internal',
-        name: target.name,
-      })) as unknown as AppRunner.AgentSessionStub,
+      sessionObject(env, { account: target.account, name: target.name }) as unknown as AppRunner.AgentSessionStub,
     valueLimit,
   })
   const plans = runner.plans
   const egress = (env: E): PrivateBinding =>
     plans ? plans.egress(env as E & Plans.Env) : options.egress(env)
-  const bound = new Map<string, string>()
 
   class AgentSession extends DurableObject<E> implements AppRunner.AgentSessionStub {
     private activeCache = new Map<string, { allowed: boolean; at: number }>()
@@ -708,21 +592,6 @@ export function compose<E extends Env>(
           this.metadata.insert('schema', '1')
         })
         this.tables.add('metadata')
-      } else if (this.metadata.get('schema') !== '1') {
-        ctx.storage.transactionSync(() => {
-          for (const legacy of ['scoped_events', 'scoped_request_events', 'grant_fences']) {
-            if (this.tables.has(legacy)) {
-              ctx.storage.sql.exec(`DROP TABLE IF EXISTS ${legacy}`)
-              this.tables.delete(legacy)
-            }
-          }
-          if (this.tables.has('blobs')) {
-            Blobs.migrate(ctx.storage)
-            this.tables.delete('blobs')
-            this.tables.add('blob_parts')
-          }
-          this.metadata.set('schema', '1')
-        })
       }
       this.blobs = Blobs.create(ctx.storage, { partBytes: valueLimit })
       this.observesPublished = this.published !== AgentSession.prototype.published
@@ -1106,12 +975,7 @@ export function compose<E extends Env>(
               parentName = parsed.session_name
             }
           } catch {}
-          const parentStub = (await sessionObject(this.env, {
-            account: parentAccount,
-            bound,
-            host: 'session.internal',
-            name: parentName,
-          })) as unknown as AppRunner.AgentSessionStub
+          const parentStub = sessionObject(this.env, { account: parentAccount, name: parentName }) as unknown as AppRunner.AgentSessionStub
           await parentStub.childDone({
             request_id: childRequestId,
             session_id: childInfo.spec.session_id,
@@ -1456,7 +1320,6 @@ export function compose<E extends Env>(
       if (response.webSocket || response.status === 101) return response
       const headers = new Headers(response.headers)
       headers.append('server-timing', `session;dur=${Math.round(performance.now() - started)}`)
-      headers.set(Pool.returnedHeader, String(Date.now()))
       return new Response(response.body, {
         headers,
         status: response.status,
@@ -3862,12 +3725,7 @@ export function compose<E extends Env>(
       route === 'side_question' ||
       route === 'subagents'
     ) {
-      const stub = (await sessionObject(env, {
-        account,
-        bound,
-        host: url.hostname,
-        name,
-      })) as unknown as AppRunner.AgentSessionStub
+      const stub = sessionObject(env, { account, name }) as unknown as AppRunner.AgentSessionStub
       const params: AppRunner.SessionParams = {
         account,
         descriptor,
@@ -3936,25 +3794,21 @@ export function compose<E extends Env>(
     target.pathname = path
 
     const resolving = performance.now()
-    const sent = await sessionFetch(env, {
-      account,
-      bound,
-      host: target.hostname,
-      name,
-      request: new Request(target, {
+    const session = sessionObject(env, { account, name })
+    const resolved = performance.now() - resolving
+    const response = await session.fetch(
+      new Request(target, {
         body: head ? null : request.body,
         headers,
         method: head ? 'GET' : request.method,
         redirect: 'manual',
       }),
-    })
-    const response = sent.response
+    )
     if (response.webSocket) return response
     const responseHeaders = new Headers(response.headers)
-    responseHeaders.delete(Pool.returnedHeader)
     responseHeaders.append(
       'server-timing',
-      `public_pre_session;dur=${resolving - started}, session_resolve;dur=${sent.resolved}, session_response;dur=${performance.now() - resolving - sent.resolved}, session_route;desc=${sent.route}`,
+      `public_pre_session;dur=${resolving - started}, session_resolve;dur=${resolved}, session_response;dur=${performance.now() - resolving - resolved}, session_route;desc=object`,
     )
     if (head) await response.body?.cancel()
     return new Response(head ? null : response.body, {
@@ -3968,12 +3822,7 @@ export function compose<E extends Env>(
     env: E,
     target: { account: string; name: string },
   ): Promise<boolean> {
-    const stub = await sessionObject(env, {
-      account: target.account,
-      bound,
-      host: 'session.internal',
-      name: target.name,
-    })
+    const stub = sessionObject(env, { account: target.account, name: target.name })
     let response: Response
     try {
       response = await stub.fetch(

@@ -615,6 +615,9 @@ export async function instantiate(_wasm, sql, options = {}) {
       }
       if (
         specifier === 'nanocode-ts/nanocode_wasm.wasm' ||
+        specifier === 'nanocode-ts/nanocode_wasm_front.wasm' ||
+        specifier === 'nanocode-ts/nanocode_wasm_gates.wasm' ||
+        specifier === 'nanocode-ts/nanocode_resume.wasm' ||
         specifier === 'nanocode-ts/interpreter.wasm'
       ) {
         return { shortCircuit: true, url: 'dst:wasm:' + specifier }

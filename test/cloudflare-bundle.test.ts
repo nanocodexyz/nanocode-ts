@@ -30,7 +30,7 @@ test('a Cloudflare app that passes no python module bundles no python.wasm', asy
   })
 
   assert.ok(
-    modules.includes('nanocode-ts/nanocode_wasm.wasm'),
+    modules.includes('nanocode-ts/nanocode_wasm_front.wasm') && modules.includes('nanocode-ts/nanocode_wasm_gates.wasm') && modules.includes('nanocode-ts/nanocode_resume.wasm') && !modules.includes('nanocode-ts/nanocode_wasm.wasm'),
     'the bundle imports ' + modules.join(', '),
   )
   assert.deepEqual(
@@ -63,7 +63,7 @@ test('a script holding only the session objects bundles no wasm', async () => {
       contents:
         "import * as Objects from 'nanocode-ts/cloudflare/objects'\n" +
         'export const { AgentSession } = Objects.create({ runner: (env) => env.RUNNER })\n' +
-        "export { HandRelay, McpListings, PlanVault, PublicLimit, RelayContainer, SessionPool } from 'nanocode-ts/cloudflare/objects'\n",
+        "export { HandRelay, PlanVault, RelayContainer } from 'nanocode-ts/cloudflare/objects'\n",
       loader: 'ts',
       resolveDir: import.meta.dirname,
     },

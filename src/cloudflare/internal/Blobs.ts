@@ -83,16 +83,3 @@ export declare namespace create {
   }
 }
 
-export function migrate(storage: Sql.Storage): void {
-  const tables = new Map(
-    [
-      ...storage.sql
-        .exec(
-          "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name IN ('blobs', 'blob_parts')",
-        )
-        .raw(),
-    ].map((row) => [String(row[0]), String(row[1])]),
-  )
-  if (tables.get('blobs')?.includes('part INTEGER') && !tables.has('blob_parts'))
-    storage.sql.exec('ALTER TABLE blobs RENAME TO blob_parts')
-}
