@@ -1,22 +1,17 @@
-import interpreter from 'nanocode-ts/interpreter.wasm'
-import wasm from 'nanocode-ts/nanocode_wasm.wasm'
+import resume from 'nanocode-ts/nanocode_resume.wasm'
+import front from 'nanocode-ts/nanocode_wasm_front.wasm'
+import gates from 'nanocode-ts/nanocode_wasm_gates.wasm'
 import type * as App from '../App.ts'
 import * as Slim from '../Slim.ts'
 
 export * from '../App.ts'
 
 export function create<E extends App.Env>(options: create.Options<E>): create.ReturnType<E> {
-  const workspace =
-    options.workspace === false
-      ? false
-      : {
-          ...options.workspace,
-          ...(options.workspace?.interpreter === undefined ? { interpreter } : {}),
-        }
   return Slim.create<E>({
     ...options,
-    module: options.module ?? wasm,
-    workspace,
+    module: options.module ?? front,
+    readModule: options.readModule ?? gates,
+    resumeModule: options.resumeModule ?? resume,
   })
 }
 

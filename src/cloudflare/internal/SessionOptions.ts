@@ -236,7 +236,7 @@ export function config<E extends App.Env>(
     cell_interrupt_checks: cellInterruptChecks,
     cell_memory_bytes: Math.floor(runtimeMemoryBudgetBytes / 2),
     ...(app.cells ? { host_cells: true } : {}),
-    ...(app.cellYieldMs === undefined ? {} : { cell_yield_ms: app.cellYieldMs }),
+    cell_yield_ms: app.cellYieldMs ?? Math.max(45_000, (app.recoveryDelayMs ?? recoveryDelayMs) + 15_000),
     ...(descriptor.claude_orchestration === undefined
       ? {}
       : { claude_orchestration: descriptor.claude_orchestration }),
