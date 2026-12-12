@@ -225,7 +225,7 @@ async fn log_store() -> Result<SharedGates, StoreError> {
 async fn log_store() -> Result<SharedGates, StoreError> {
     Err(StoreError::Backend(
         "nanocode_wasm_gates.wasm opens gate sessions only on a sole_writer or sharded host; \
-         open a Postgres gate session with nanocode_wasm.wasm, which migrates its turn log"
+         open a Postgres gate session with nanocode_wasm.wasm"
             .to_owned(),
     ))
 }

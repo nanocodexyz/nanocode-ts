@@ -2443,27 +2443,6 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     }
 }
 
-#[cfg(feature = "front")]
-async fn migrate_onelog(
-    _scope: Option<String>,
-    session_id: String,
-) -> Result<Value, String> {
-    Err(format!(
-        "session {session_id} legacy turn log migration was removed in nanocode"
-    ))
-}
-
-#[cfg(all(not(feature = "front"), not(nanocode_gates_only)))]
-async fn migrate_onelog(
-    _scope: Option<String>,
-    session_id: String,
-) -> Result<Value, String> {
-    Err(format!(
-        "session {session_id} still holds a turn log (nanocode_log) with no gate log; \
-         nanocode_wasm_gates.wasm does not migrate it, so open it once with nanocode_wasm.wasm"
-    ))
-}
-
 async fn init(config: Box<RawValue>) -> Result<Value, String> {
     let config = match serde_json::from_str::<Configuration>(config.get()) {
         Ok(config) => config,
@@ -3238,12 +3217,6 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
         },
         #[cfg(feature = "front")]
         HandClosed {},
-        #[cfg(not(nanocode_gates_only))]
-        MigrateOneLog {
-            #[serde(default)]
-            scope: Option<String>,
-            session_id: String,
-        },
         Append {
             scope: String,
             events: Vec<Annotation>,
@@ -3456,10 +3429,6 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
         Cold::HandFrame { text } => ready_value(hand::receive(&text)),
         #[cfg(feature = "front")]
         Cold::HandClosed {} => pending_value(hand::closed()),
-        #[cfg(not(nanocode_gates_only))]
-        Cold::MigrateOneLog { scope, session_id } => {
-            pending_value(migrate_onelog(scope, session_id))
-        }
         Cold::Append { scope, events } => {
             pending_value(async move { append(&scope, events).await })
         }

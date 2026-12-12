@@ -7,7 +7,7 @@ use nanocode_durability_core::{
     BlobKey, BlobStore, Migrated, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlRow,
     SqlSink, SqlStatement, StoreError, StoreFuture,
 };
-#[cfg(any(feature = "board", feature = "front"))]
+#[cfg(feature = "board")]
 use nanocode_turnlog::SqlLog;
 use serde::Serialize;
 use serde_json::Value;
@@ -71,7 +71,7 @@ pub fn value_limit() -> Option<usize> {
     VALUE_LIMIT.get()
 }
 
-#[cfg(any(feature = "board", feature = "front"))]
+#[cfg(feature = "board")]
 pub async fn log_migrated() -> Result<Migrated, StoreError> {
     if let Some(migrated) = MIGRATED.with_borrow(Clone::clone) {
         return Ok(migrated);
