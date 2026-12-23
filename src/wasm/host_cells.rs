@@ -21,7 +21,7 @@ use nanocode_code_mode::{
         HostFuture, NestedToolCall, OwnedToolContext, declares_hand, host_owned_name,
         nested_tool_input, take_hand, tool_not_available,
     },
-    remote::{HandDescription, parse_copy_request},
+    remote::{CodeModeExecutors, HandDescription, parse_copy_request},
 };
 use nanocode_platform::Instant;
 use nanocode_sync::{
@@ -284,6 +284,60 @@ struct Dispatch {
     started: Instant,
     tools: Arc<Toolset>,
     updates: UnboundedSender<Update>,
+}
+
+fn wrapped_host_cells(sink: Option<Arc<dyn CellJournalSink>>) -> Arc<dyn CodeModeHost> {
+    let executors = CodeModeExecutors::new();
+    let name: Arc<str> = "local".into();
+    executors.insert(Arc::clone(&name), Arc::new(HostCells::with_sink(sink)));
+    executors.set_default(Some(name));
+    Arc::new(executors)
+}
+
+#[cfg(feature = "local-cells")]
+struct LocalOnlyHands;
+
+#[cfg(feature = "local-cells")]
+impl HandCalls for LocalOnlyHands {
+    fn here(&self, _hand: &str) -> bool {
+        false
+    }
+
+    fn call<'a>(
+        &'a self,
+        hand: &'a str,
+        _name: &'a str,
+        _input: Value,
+        _context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
+        let message = format!(
+            "hand `{hand}` is not attached (attached hands: local); nothing was dispatched"
+        );
+        Box::pin(async move { ToolOutput::error(message) })
+    }
+}
+
+#[cfg(feature = "local-cells")]
+pub fn local_only_host(
+    workspace: Option<&str>,
+    log: &super::logs::Log,
+    host: bool,
+) -> Arc<dyn CodeModeHost> {
+    if host {
+        return wrapped_host_cells(log.cell_journal_sink());
+    }
+    let cells = super::cells::host(workspace).journals(log.journals());
+    cells.route_hands("local", Arc::new(LocalOnlyHands));
+    Arc::new(cells)
+}
+
+#[cfg(not(feature = "local-cells"))]
+pub fn local_only_host(
+    _workspace: Option<&str>,
+    log: &super::logs::Log,
+    _host: bool,
+) -> Arc<dyn CodeModeHost> {
+    wrapped_host_cells(log.cell_journal_sink())
 }
 
 #[cfg(feature = "local-cells")]

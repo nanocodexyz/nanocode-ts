@@ -79,7 +79,7 @@ pub struct WorkerInbox {
     runtime_id: String,
     started_ms: f64,
     #[cfg(not(nanocode_gates_only))]
-    executors: CodeModeExecutors,
+    executors: Option<CodeModeExecutors>,
     live_deltas: bool,
 }
 
@@ -88,7 +88,7 @@ impl WorkerInbox {
     pub const fn new(
         runtime_id: String,
         started_ms: f64,
-        executors: CodeModeExecutors,
+        executors: Option<CodeModeExecutors>,
         live_deltas: bool,
     ) -> Self {
         Self {
@@ -208,8 +208,10 @@ impl InboxHost for WorkerInbox {
 
     #[cfg(not(nanocode_gates_only))]
     fn place(&self, session_id: &str, hand: Option<&str>) {
-        self.executors.select_prompt_hand(session_id, hand);
-        self.executors.await_replacement(false);
+        if let Some(executors) = &self.executors {
+            executors.select_prompt_hand(session_id, hand);
+            executors.await_replacement(false);
+        }
     }
 
     #[cfg(nanocode_gates_only)]

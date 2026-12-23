@@ -408,6 +408,7 @@ if (isMainThread) {
     await runtime.open(
       {
         endpoint: 'https://api.anthropic.com/v1/messages',
+        local_only: true,
         model: 'claude-sonnet-4-6',
         provider: 'claude',
         scope,

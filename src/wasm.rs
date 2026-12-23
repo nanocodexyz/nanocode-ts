@@ -462,6 +462,8 @@ struct Configuration {
     #[serde(default)]
     host_cells: bool,
     #[serde(default)]
+    local_only: bool,
+    #[serde(default)]
     event_coalesce_ms: u64,
     #[serde(default)]
     live_deltas: bool,
@@ -733,6 +735,13 @@ use logs::Log;
 #[cfg(not(nanocode_gates_only))]
 type Hand = (String, Arc<dyn CodeModeHost>);
 
+#[cfg(not(nanocode_gates_only))]
+struct RemoteHands {
+    attached: RefCell<HashMap<String, Hand>>,
+    executors: CodeModeExecutors,
+    tools: Arc<remote::ToolSelections>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Activity {
     Idle,
@@ -743,12 +752,10 @@ enum Activity {
 struct Session {
     activity: Cell<Activity>,
     #[cfg(not(nanocode_gates_only))]
-    executors: CodeModeExecutors,
-    #[cfg(not(nanocode_gates_only))]
-    hand_tools: Arc<remote::ToolSelections>,
-    #[cfg(not(nanocode_gates_only))]
-    hands: RefCell<HashMap<String, Hand>>,
+    hands: Option<RemoteHands>,
     inbox: TurnInbox<Log>,
+    #[cfg(nanocode_gates_only)]
+    local_only: bool,
     #[cfg(not(nanocode_gates_only))]
     mcp_unavailable: Vec<String>,
     model: ModelSelection,
@@ -1573,7 +1580,7 @@ fn build_workspace_tools(
 #[inline(never)]
 fn attach_code_mode_tools(
     tools: Tools,
-    executors: &CodeModeExecutors,
+    host: &Arc<dyn CodeModeHost>,
     local: bool,
     has_hands: bool,
     has_workspace: bool,
@@ -1592,7 +1599,7 @@ fn attach_code_mode_tools(
     let builder = tools
         .into_builder()
         .without_defaults()
-        .code_mode_host(executors.clone());
+        .code_mode_host(Arc::clone(host));
     #[cfg(feature = "code-mode")]
     let builder = match local && !has_hands {
         true => builder.code_tools_heading(host_cells::globals(has_workspace, &aliases)),
@@ -1707,8 +1714,26 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             "unsupported hand_tools backend: {backend}"
         )));
     }
+    #[cfg(not(nanocode_gates_only))]
+    let has_hand_tools = hand_tools_policy
+        .as_ref()
+        .is_some_and(|policy| !policy.is_empty());
     #[cfg(nanocode_gates_only)]
-    let _ = config.hand_tools.take();
+    let has_hand_tools = !parse_raw_or_default::<Map<String, Value>>(config.hand_tools.take())
+        .map_err(configuration)?
+        .is_empty();
+    if config.local_only
+        && (config.remote
+            || config.hands
+            || !attached_hands.is_empty()
+            || config.prompt_hand.is_some()
+            || config.executor.is_some()
+            || has_hand_tools)
+    {
+        return Err(configuration(
+            "local_only runs Code Mode in this host; leave remote, hands, attached_hands, prompt_hand, executor and hand_tools unset",
+        ));
+    }
     let placement = config.remote || config.hands;
     let local = code_mode;
     #[cfg(nanocode_gates_only)]
@@ -1933,14 +1958,34 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         None => None,
     };
     #[cfg(not(nanocode_gates_only))]
-    let executors = CodeModeExecutors::new();
+    let executors = (!config.local_only).then(CodeModeExecutors::new);
     #[cfg(not(nanocode_gates_only))]
-    let hand_tools = Arc::new(remote::ToolSelections::new(
-        hand_tools_policy.unwrap_or_default(),
-        claude_direct,
-    ));
+    let code_host: Option<Arc<dyn CodeModeHost>> = match &executors {
+        Some(executors) => {
+            (placement || local).then(|| Arc::new(executors.clone()) as Arc<dyn CodeModeHost>)
+        }
+        None => {
+            #[cfg(feature = "code-mode")]
+            {
+                local.then(|| {
+                    host_cells::local_only_host(
+                        config.workspace.as_deref(),
+                        &log,
+                        config.host_cells,
+                    )
+                })
+            }
+            #[cfg(not(feature = "code-mode"))]
+            {
+                None
+            }
+        }
+    };
     #[cfg(not(nanocode_gates_only))]
-    let hands = placement.then(|| Arc::new(executors.tool()) as Arc<dyn Tool>);
+    let hands = executors
+        .as_ref()
+        .filter(|_| placement)
+        .map(|executors| Arc::new(executors.tool()) as Arc<dyn Tool>);
     let mut shared: Vec<Arc<dyn Tool>> = Vec::new();
     #[cfg(not(nanocode_gates_only))]
     let mcp_servers: Vec<mcp::Server> =
@@ -2142,10 +2187,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             .map_err(configuration)?;
         let tools = tools.with_tool_recovery(Arc::new(tools::Recovery));
         #[cfg(not(nanocode_gates_only))]
-        if placement || local {
+        if let Some(code_host) = &code_host {
             return attach_code_mode_tools(
                 tools,
-                &executors,
+                code_host,
                 local,
                 config.hands,
                 config.workspace.is_some(),
@@ -2325,25 +2370,39 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         builder = builder.memory_budget(budget);
     }
     #[cfg(not(nanocode_gates_only))]
-    let hands = if config.remote || local || config.hands || !attached_hands.is_empty() {
-        setup_executors(
-            &executors,
-            &hand_tools,
-            &config.scope,
-            &config.session_id,
-            config.executor.as_deref(),
-            config.workspace.as_deref(),
-            config.prompt_hand.as_deref(),
-            config.remote,
-            local,
-            config.host_cells,
-            config.hands,
-            attached_hands,
-            &log,
-        )
-        .await?
-    } else {
-        HashMap::new()
+    let remote_hands = match executors {
+        Some(executors) => {
+            let tools = Arc::new(remote::ToolSelections::new(
+                hand_tools_policy.unwrap_or_default(),
+                claude_direct,
+            ));
+            let attached = if config.remote || local || config.hands || !attached_hands.is_empty() {
+                setup_executors(
+                    &executors,
+                    &tools,
+                    &config.scope,
+                    &config.session_id,
+                    config.executor.as_deref(),
+                    config.workspace.as_deref(),
+                    config.prompt_hand.as_deref(),
+                    config.remote,
+                    local,
+                    config.host_cells,
+                    config.hands,
+                    attached_hands,
+                    &log,
+                )
+                .await?
+            } else {
+                HashMap::new()
+            };
+            Some(RemoteHands {
+                attached: RefCell::new(attached),
+                executors,
+                tools,
+            })
+        }
+        None => None,
     };
     let session_instructions = instructions(config.instructions.as_deref());
     if !session_instructions.is_empty() {
@@ -2393,7 +2452,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
     let host = Arc::new(events::WorkerInbox::new(
         config.runtime_id,
         config.started_ms,
-        executors.clone(),
+        remote_hands.as_ref().map(|hands| hands.executors.clone()),
         config.live_deltas,
     ));
     #[cfg(nanocode_gates_only)]
@@ -2419,6 +2478,21 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
         .open(&config.session_id)
         .await
         .map_err(|error| Opening::Failed(error.to_string()))?;
+    if config.local_only {
+        let pending = match log.pending().await {
+            Ok(pending) => pending,
+            Err(error) => {
+                let _ = runtime.shutdown().await;
+                return Err(Opening::Failed(error.to_string()));
+            }
+        };
+        if pending.iter().any(|turn| turn.hand.is_some()) {
+            let _ = runtime.shutdown().await;
+            return Err(configuration(
+                "local_only cannot reopen a session with a pending turn assigned to a hand",
+            ));
+        }
+    }
     #[cfg(not(nanocode_gates_only))]
     let direct_without_subagents = !CHILD.get()
         && match config.provider {
@@ -2470,12 +2544,10 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
             Ok(Session {
                 activity: Cell::new(Activity::Idle),
                 #[cfg(not(nanocode_gates_only))]
-                executors,
-                #[cfg(not(nanocode_gates_only))]
-                hand_tools,
-                #[cfg(not(nanocode_gates_only))]
-                hands: RefCell::new(hands),
+                hands: remote_hands,
                 inbox,
+                #[cfg(nanocode_gates_only)]
+                local_only: config.local_only,
                 #[cfg(not(nanocode_gates_only))]
                 mcp_unavailable,
                 model,
@@ -2520,11 +2592,15 @@ async fn init(config: Box<RawValue>) -> Result<Value, String> {
     match open(config).await {
         Ok(session) => {
             #[cfg(not(nanocode_gates_only))]
+            let attached_hands = session.hands.as_ref().map_or_else(Vec::new, |hands| {
+                hands.attached.borrow().keys().cloned().collect()
+            });
+            #[cfg(not(nanocode_gates_only))]
             let summary = json!({
                 "session_id": session.inbox.session_id(),
                 "model": session.inbox.model(),
                 "mcp_unavailable": session.mcp_unavailable,
-                "attached_hands": session.hands.borrow().keys().collect::<Vec<_>>(),
+                "attached_hands": attached_hands,
             });
             #[cfg(nanocode_gates_only)]
             let summary = json!({
@@ -2550,20 +2626,35 @@ async fn init(config: Box<RawValue>) -> Result<Value, String> {
 }
 
 impl Session {
+    fn local_only(&self) -> bool {
+        #[cfg(not(nanocode_gates_only))]
+        {
+            self.hands.is_none()
+        }
+        #[cfg(nanocode_gates_only)]
+        {
+            self.local_only
+        }
+    }
+
     #[cfg(not(nanocode_gates_only))]
     async fn attach(&self, hand: String, connection: String) -> Result<Value, String> {
+        let Some(hands) = &self.hands else {
+            return Err("a local_only session takes no hand".into());
+        };
         let host = remote::host(Some(connection.clone()), &self.scope).await?;
-        let host: Arc<dyn CodeModeHost> =
-            Arc::new(host.with_tool_selection(self.hand_tools.clone()));
-        self.executors.insert(hand.as_str(), Arc::clone(&host));
-        self.hands.borrow_mut().insert(connection, (hand, host));
+        let host: Arc<dyn CodeModeHost> = Arc::new(host.with_tool_selection(hands.tools.clone()));
+        hands.executors.insert(hand.as_str(), Arc::clone(&host));
+        hands.attached.borrow_mut().insert(connection, (hand, host));
         Ok(Value::Null)
     }
 
     #[cfg(not(nanocode_gates_only))]
     fn detach(&self, connection: &str) -> Value {
-        if let Some((hand, host)) = self.hands.borrow_mut().remove(connection) {
-            self.executors.remove_host(&hand, &host);
+        if let Some(hands) = &self.hands
+            && let Some((hand, host)) = hands.attached.borrow_mut().remove(connection)
+        {
+            hands.executors.remove_host(&hand, &host);
         }
         Value::Null
     }
@@ -2588,8 +2679,10 @@ impl Session {
         }
         self.activity.set(Activity::Driving);
         #[cfg(not(nanocode_gates_only))]
-        if next.is_none() {
-            self.executors.await_replacement(false);
+        if next.is_none()
+            && let Some(hands) = &self.hands
+        {
+            hands.executors.await_replacement(false);
         }
         let driven = self.inbox.drive(next).await;
         self.activity.set(Activity::Idle);
@@ -2667,6 +2760,11 @@ fn submitted_prompt(
 }
 
 async fn submit(scope: &str, submission: Submission, buffered: bool) -> Result<Value, String> {
+    if submission.hand.is_some()
+        && current().is_some_and(|session| session.scope == scope && session.local_only())
+    {
+        return Err("a local_only session takes no hand".into());
+    }
     let log = log(scope).await?;
     let submitted = if buffered {
         log.submit_buffered(&submission).await

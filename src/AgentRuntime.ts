@@ -3400,6 +3400,7 @@ async function create(
       cold: Cold,
       input: {
         files?: Contracts.PromptFile[]
+        hand?: string
         images?: string[]
         instruction_revision?: number
         prompt: string
@@ -3412,7 +3413,7 @@ async function create(
       const resend = hostOptions.log_retained_turns
       if (!dispatch || !engine.resume || resend === undefined) return
       if (input.images?.length || input.files?.length) return
-      if (input.instruction_revision !== undefined) return
+      if (input.hand !== undefined || input.instruction_revision !== undefined) return
       const started = performance.now()
       const rendered = (() => {
         try {
@@ -4065,7 +4066,12 @@ async function create(
         !state.hands &&
         !state.remote &&
         (config.gateway === undefined || config.gateway === 'vercel') &&
-        !config.mcp_servers?.length
+        !config.mcp_servers?.length &&
+        (!config.local_only ||
+          (config.prompt_hand === undefined &&
+            config.executor === undefined &&
+            !config.attached_hands?.length &&
+            (!config.hand_tools || Object.keys(config.hand_tools).length === 0)))
       const buildInit = (resolvedConfig: Contracts.AgentConfiguration) => ({
         ...resolvedConfig,
         runtime_id: state.runtimeId,
