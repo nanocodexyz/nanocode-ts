@@ -670,6 +670,7 @@ export function create(options: create.Options = {}): create.ReturnType {
               gateway: plan || wallet ? undefined : gateway,
               event_coalesce_ms: defaultEventCoalesceMs,
               stream_tool_input: true,
+              ...(channel === undefined ? { local_only: true } : {}),
               ...(executor ? { hands: true } : {}),
               tools: definitions,
               ...(session.web_search === false ? { web_search: false } : {}),

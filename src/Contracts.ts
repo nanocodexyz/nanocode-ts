@@ -200,6 +200,7 @@ export type AgentConfiguration = {
   remote?: boolean
   code_mode?: boolean
   host_cells?: boolean
+  local_only?: boolean
   executor?: string
   hands?: boolean
   attached_hands?: readonly { connection: string; hand: string }[]
