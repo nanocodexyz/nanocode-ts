@@ -5906,6 +5906,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function handleWarm(request: Request, env: E, params: SessionParams): Promise<Response> {
+    if (app.beforeModelDispatch) return new Response(null, { status: 204 })
     if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405)
     const { account, descriptor, name, scope, stub } = params
     if (descriptor.read_only) return json({ error: 'session access is read-only' }, 403)
