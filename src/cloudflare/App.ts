@@ -3859,6 +3859,16 @@ export declare namespace create {
   >
 
   type Options<E extends Env> = {
+    loopGuard?(
+      call: { authority: SessionAuthority; grant: unknown; invocation: Contracts.GuardInvocation },
+      env: E,
+      signal: AbortSignal,
+    ): Promise<Contracts.GuardDecision>
+    beforeModelDispatch?(
+      call: { dispatch: ModelDispatch; grant: unknown },
+      env: E,
+      signal: AbortSignal,
+    ): Promise<void>
     active?(account: string, grant: unknown, env: E): Promise<boolean> | boolean
     activeCacheMs?: number
     authenticate(
