@@ -37,6 +37,7 @@ export type Reservation = {
 export type AdmitOptions = {
   budgetBytes?: number | undefined
   child?: boolean | undefined
+  expectedRuntimeBytes?: number | undefined
   hasWorkspace: boolean
   maxActive?: number | undefined
   maxReadOnly?: number | undefined
@@ -58,7 +59,10 @@ const maxDriveWaiters = 16
 const maxReadWaiters = 64
 
 const runtimes = new Map<symbol, TrackedRuntime>()
-const reservations = new Map<symbol, { bytes: number; child: boolean; readOnly: boolean }>()
+const reservations = new Map<
+  symbol,
+  { bytes: number; child: boolean; readOnly: boolean; runtimeBytes: number }
+>()
 const evictors = new Map<string, (targetBytes: number) => void>()
 const overheads = new Map<string, () => number>()
 
@@ -77,10 +81,8 @@ const evicting = new Set<symbol>()
 const waiters = new Set<() => void>()
 const readWaiters = new Set<() => void>()
 
-export function reservationBytes(hasWorkspace: boolean): number {
-  return (
-    runtimeFloorBytes + runtimeJsOverheadBytes + (hasWorkspace ? workspaceShellOverheadBytes : 0)
-  )
+export function reservationBytes(hasWorkspace: boolean, runtimeBytes = runtimeFloorBytes): number {
+  return runtimeBytes + runtimeJsOverheadBytes + (hasWorkspace ? workspaceShellOverheadBytes : 0)
 }
 
 export function estimatedBytes(entry: TrackedRuntime): number {
@@ -106,7 +108,7 @@ export function rawWasmBytes(): number {
     total += Math.max(entry.memoryBytes(), runtimeFloorBytes) + (entry.externalMemoryBytes?.() ?? 0)
   }
   for (const entry of reservations.values()) {
-    total += entry.readOnly ? runtimeFloorBytes : Math.min(entry.bytes, runtimeFloorBytes)
+    total += entry.runtimeBytes
   }
   for (const measure of overheads.values()) total += measure()
   return total
@@ -162,9 +164,14 @@ export function notify(): void {
   }
 }
 
-function reserve(bytes: number, child: boolean, readOnly: boolean): Reservation {
+function reserve(
+  bytes: number,
+  child: boolean,
+  readOnly: boolean,
+  runtimeBytes: number,
+): Reservation {
   const token = Symbol('isolate-reservation')
-  reservations.set(token, { bytes, child, readOnly })
+  reservations.set(token, { bytes, child, readOnly, runtimeBytes })
   let released = false
   return {
     bytes,
@@ -256,7 +263,8 @@ function waitForChange(ms: number, queue: Set<() => void>): Promise<boolean> {
 }
 
 export async function admit(options: AdmitOptions): Promise<Reservation> {
-  const needed = reservationBytes(options.hasWorkspace)
+  const runtimeBytes = Math.max(runtimeFloorBytes, options.expectedRuntimeBytes ?? runtimeFloorBytes)
+  const needed = reservationBytes(options.hasWorkspace, runtimeBytes)
   const budget = options.budgetBytes ?? isolateMemoryBudgetBytes
   const maxActive = options.maxActive ?? maxConcurrentActiveRuntimes
   const child = options.child === true
@@ -276,7 +284,7 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
     if (totalBytes() + needed > budget) {
       await evictIdleToFit(Math.max(0, Math.min(budget, readCeiling - needed)))
     }
-    if (fitsChild()) return reserve(needed, true, false)
+    if (fitsChild()) return reserve(needed, true, false, runtimeBytes)
     const waitMs = options.waitMs ?? 0
     if (waitMs > 0 && waiters.size < maxDriveWaiters) {
       const deadline = Date.now() + waitMs
@@ -287,7 +295,7 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
         if (totalBytes() + needed > readCeiling) {
           await evictIdleToFit(Math.max(0, readCeiling - needed))
         }
-        if (fitsChild()) return reserve(needed, true, false)
+        if (fitsChild()) return reserve(needed, true, false, runtimeBytes)
         if (timedOut) break
       }
     }
@@ -296,16 +304,16 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
 
   if (readOnly) {
     const maxReadOnly = options.maxReadOnly ?? maxConcurrentReadOnlyRuntimes
-    const readNeeded = runtimeFloorBytes
+    const readNeeded = runtimeBytes
     const fitsRead = () =>
       readOnlyCount() < maxReadOnly && rawWasmBytes() + readNeeded <= readCeiling
     if (totalBytes() > budget) {
       await evictIdleToFit(budget)
     }
-    if (fitsRead()) return reserve(needed, false, true)
+    if (fitsRead()) return reserve(needed, false, true, runtimeBytes)
     if (rawWasmBytes() + readNeeded > readCeiling) {
       await evictIdleToFit(Math.max(0, readCeiling - readNeeded))
-      if (fitsRead()) return reserve(needed, false, true)
+      if (fitsRead()) return reserve(needed, false, true, runtimeBytes)
     }
     const waitMs = options.waitMs ?? 3_000
     if (waitMs > 0 && readWaiters.size < maxReadWaiters) {
@@ -317,7 +325,7 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
         if (rawWasmBytes() + readNeeded > readCeiling) {
           await evictIdleToFit(Math.max(0, readCeiling - readNeeded))
         }
-        if (fitsRead()) return reserve(needed, false, true)
+        if (fitsRead()) return reserve(needed, false, true, runtimeBytes)
         if (timedOut) break
       }
     }
@@ -325,11 +333,11 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
   }
 
   const fits = () => activeCount() < maxActive && totalBytes() + needed <= budget
-  if (fits()) return reserve(needed, false, false)
+  if (fits()) return reserve(needed, false, false, runtimeBytes)
 
   if (totalBytes() + needed > budget) {
     await evictIdleToFit(Math.max(0, budget - needed))
-    if (fits()) return reserve(needed, false, false)
+    if (fits()) return reserve(needed, false, false, runtimeBytes)
   }
 
   const waitMs = options.waitMs ?? 0
@@ -342,7 +350,7 @@ export async function admit(options: AdmitOptions): Promise<Reservation> {
       if (totalBytes() + needed > budget) {
         await evictIdleToFit(Math.max(0, budget - needed))
       }
-      if (fits()) return reserve(needed, false, false)
+      if (fits()) return reserve(needed, false, false, runtimeBytes)
       if (timedOut) break
     }
   }

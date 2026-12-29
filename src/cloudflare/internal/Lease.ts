@@ -89,6 +89,12 @@ export type PendingTurn = {
   scope: string
 }
 
+export type PendingTurnMeta = {
+  input?: string | undefined
+  request_id: string
+  scope: string
+}
+
 export type PendingSteer = {
   created_at: number
   id: number

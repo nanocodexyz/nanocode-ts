@@ -881,7 +881,7 @@ export function compose<E extends Env>(
       const activeId =
         this.metadata.get('active_request_id') ?? this.leaseRequestId ?? this.lastActiveRequestId
       if (activeId && this.readTurnReport(ownerScope, activeId) === undefined) ids.add(activeId)
-      for (const pending of this.pendingTurns(ownerScope)) ids.add(pending.request_id)
+      for (const pending of this.pendingTurns(ownerScope, false)) ids.add(pending.request_id)
       for (const steer of this.pendingSteers(ownerScope)) ids.add(steer.request_id)
       const childRaw = this.metadata.get('child')
       const childTurnRaw = this.metadata.get('child_turn')
@@ -1667,13 +1667,14 @@ export function compose<E extends Env>(
      * request id still queued in pending_turns.
      */
     async readOpen(request: {
+      omit_pending_input?: boolean | undefined
       request_id?: string | undefined
       scope: string
       skip_read_ahead?: boolean | undefined
     }): Promise<AppRunner.ReadMeta | Lease.Deleted> {
       if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
-      const meta = this.describeRead({ scope: request.scope })
+      const meta = this.describeRead(request)
       if (request.request_id !== undefined) {
         const stored = this.readTurnReport(request.scope, request.request_id)
         if (stored !== undefined) {
@@ -1800,7 +1801,11 @@ export function compose<E extends Env>(
       }
     }
 
-    private describeRead(request: { scope: string }): AppRunner.ReadMeta {
+    private describeRead(request: {
+      omit_pending_input?: boolean | undefined
+      request_id?: string | undefined
+      scope: string
+    }): AppRunner.ReadMeta {
       return {
         attached_hands: this.attachedHands(request.scope),
         has_gates: this.hasRows('mws_gate'),
@@ -1809,7 +1814,11 @@ export function compose<E extends Env>(
         metadata: {
           ...Lease.bound(this.metadata, request),
         },
-        pending_turns: this.pendingTurns(request.scope),
+        pending_turns: this.pendingTurns(
+          request.scope,
+          !request.omit_pending_input,
+          request.request_id,
+        ),
         recorded: this.metadata.get('recorded') === '1',
         session_date: this.metadata.get(this.dateKey(request.scope)),
         session_id: this.metadata.get(this.sessionKey(request.scope)),
@@ -2733,13 +2742,27 @@ export function compose<E extends Env>(
         }))
     }
 
-    private pendingTurns(scope: string): Lease.PendingTurn[] {
+    private pendingTurns(scope: string): Lease.PendingTurn[]
+    private pendingTurns(scope: string, includeInput: true, requestId?: string): Lease.PendingTurn[]
+    private pendingTurns(
+      scope: string,
+      includeInput: boolean,
+      requestId?: string,
+    ): Lease.PendingTurnMeta[]
+    private pendingTurns(
+      scope: string,
+      includeInput = true,
+      requestId?: string,
+    ): Lease.PendingTurnMeta[] {
       if (!this.tables.has('pending_turns')) return []
+      const fields = includeInput ? 'scope, request_id, input' : 'scope, request_id'
+      const sql = 'SELECT ' + fields + ' FROM pending_turns WHERE scope = ?'
+      if (requestId !== undefined)
+        return this.ctx.storage.sql
+          .exec<Lease.PendingTurnMeta>(sql + ' AND request_id = ?', scope, requestId)
+          .toArray()
       return this.ctx.storage.sql
-        .exec<{ input: string; request_id: string; scope: string }>(
-          'SELECT scope, request_id, input FROM pending_turns WHERE scope = ? ORDER BY created_at',
-          scope,
-        )
+        .exec<Lease.PendingTurnMeta>(sql + ' ORDER BY created_at', scope)
         .toArray()
     }
 

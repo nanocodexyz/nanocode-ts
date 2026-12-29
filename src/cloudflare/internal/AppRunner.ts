@@ -55,7 +55,7 @@ export type ReadMeta = {
   lease_fresh?: boolean | undefined
   metadata: Record<string, string>
   pending_steer?: boolean | undefined
-  pending_turns: Lease.PendingTurn[]
+  pending_turns: Lease.PendingTurnMeta[]
   /** The gate log reads of a read-only open, run by readOpen in the same object call. */
   read_ahead?: Lease.ReadAhead[] | undefined
   recorded: boolean
@@ -139,6 +139,7 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta | Lease.Deleted>
   readOpen(request: {
+    omit_pending_input?: boolean | undefined
     request_id?: string | undefined
     scope: string
     skip_read_ahead?: boolean | undefined
@@ -1065,6 +1066,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   const isolateBudget = app.isolateMemoryBudgetBytes ?? isolateMemoryBudgetBytes
   const maxConcurrentActive = app.maxConcurrentActiveRuntimes ?? maxConcurrentActiveRuntimes
   const isolateSoftBudget = Math.floor(isolateBudget * 0.75)
+  const recoveryRuntimeBytes = Math.min(runtimeMemoryBudgetBytes, Math.floor(isolateBudget / 2))
   const plans = app.plans
     ? Plans.create<E & Plans.Env>({
         ...app.plans,
@@ -3501,6 +3503,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     deferQueued?: boolean | undefined
     descriptor: App.SessionDescriptor
     env: E
+    expectedRuntimeBytes?: number | undefined
     forceBegin?: boolean | undefined
     ifIdle?: boolean | undefined
     input: Record<string, unknown>
@@ -3541,6 +3544,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     deferQueued?: boolean | undefined
     descriptor: App.SessionDescriptor
     env: E
+    expectedRuntimeBytes?: number | undefined
     forceBegin?: boolean | undefined
     ifIdle?: boolean | undefined
     input: Record<string, unknown>
@@ -3557,7 +3561,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     error?: Response
     session?: WarmSession<E>
   }> {
-    const { descriptor, env, input, key, scope, stub } = acquireOptions
+    const { descriptor, env, expectedRuntimeBytes, input, key, scope, stub } = acquireOptions
     while (driving.has(key)) {
       const active = driving.get(key)
       if (!active) break
@@ -3698,6 +3702,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         reservation = await IsolateMemory.admit({
           budgetBytes: isolateBudget,
           child: acquireOptions.child !== undefined,
+          expectedRuntimeBytes,
           hasWorkspace: hasLocalWorkspace,
           maxActive: maxConcurrentActive,
           waitMs: acquireOptions.admitWaitMs ?? 50,
@@ -3923,6 +3928,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         reservation = await IsolateMemory.admit({
           budgetBytes: isolateBudget,
           child: acquireOptions.child !== undefined,
+          expectedRuntimeBytes,
           hasWorkspace: hasLocalWorkspace,
           maxActive: maxConcurrentActive,
           waitMs: acquireOptions.admitWaitMs ?? 50,
@@ -4692,7 +4698,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             // into DO SQLite pending_turns with ZERO WASM instantiation so callers (e.g. workspace
             // runs) never hit 503 retry exhaustion and the DO alarm dispatches POST /recover.
             const readMeta = Lease.alive(
-              await stub.readOpen({ request_id: requestId, scope, skip_read_ahead: true }),
+              await stub.readOpen({
+                omit_pending_input: true,
+                request_id: requestId,
+                scope,
+                skip_read_ahead: true,
+              }),
             )
             if (readMeta.turn_report !== undefined) {
               try {
@@ -5252,6 +5263,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       const reservation = await IsolateMemory.admit({
         budgetBytes: isolateBudget,
         child: false,
+        expectedRuntimeBytes: recoveryRuntimeBytes,
         hasWorkspace: hasLocalWorkspace,
         maxActive: maxConcurrentActive,
         waitMs: hasLocalWorkspace ? 150 : 0,
@@ -5289,6 +5301,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
     }
     if (driving.has(key) || resuming.has(key)) return 'busy'
+    if (resuming.size > 0) return 'busy'
     resuming.add(key)
     let acquiredSession: WarmSession<E> | undefined
     try {
@@ -5298,6 +5311,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         deferQueued: true,
         descriptor,
         env,
+        expectedRuntimeBytes: recoveryRuntimeBytes,
         forceBegin: !resumeOptions.ifIdle,
         ifIdle: resumeOptions.ifIdle,
         input: seedInput,
@@ -5604,7 +5618,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         active = undefined
       }
     }
-    const meta = Lease.alive(await stub.readOpen({ request_id: requestId, scope }))
+    const canResumeQueued = resuming.size === 0
+    const meta = Lease.alive(
+      await stub.readOpen({
+        ...(canResumeQueued && !env.SELF ? {} : { omit_pending_input: true }),
+        request_id: requestId,
+        scope,
+      }),
+    )
     if (meta.turn_report !== undefined) {
       if (active && driving.get(key) === active && active.requestId === requestId) {
         await reclaimZombieDrive(key, active)
@@ -5623,16 +5644,18 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     }
     const queuedTurn = meta.pending_turns.find((entry) => entry.request_id === requestId)
     if (queuedTurn) {
-      if (!meta.lease_fresh && !driving.has(key) && !resuming.has(key)) {
+      if (canResumeQueued && !meta.lease_fresh && !driving.has(key) && resuming.size === 0) {
         if (env.SELF) {
           // Delegate recovery to DO alarm() -> streaming SELF /recover so long turns never get
           // trapped inside Cloudflare Workers' 30s post-response ctx.waitUntil cap.
           await stub.armRecoveryAlarm({ delay_ms: 0 }).catch(() => undefined)
         } else {
           let parsedSeed: Record<string, unknown> = {}
-          try {
-            parsedSeed = JSON.parse(queuedTurn.input) as Record<string, unknown>
-          } catch {}
+          if (queuedTurn.input !== undefined) {
+            try {
+              parsedSeed = JSON.parse(queuedTurn.input) as Record<string, unknown>
+            } catch {}
+          }
           if (ctx)
             ctx.waitUntil(
               resumeSession(env, params, parsedSeed, { ifIdle: true, maxDurationMs: 20_000 }).catch(
@@ -5788,7 +5811,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (warmPage) {
         page = warmPage
       } else {
-        const meta = Lease.alive(await stub.readOpen({ scope }))
+        const meta = Lease.alive(await stub.readOpen({ omit_pending_input: true, scope }))
         runConfig = meta.metadata.run_config
         codexCalls = meta.metadata.codex_calls
         hasSubagentEvents = meta.has_subagent_events ?? false
