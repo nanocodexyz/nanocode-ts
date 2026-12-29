@@ -269,10 +269,18 @@ type ChildRequest = {
   spec: Contracts.ChildOpen
 }
 
+type ChildParentTask = {
+  reject: (error: unknown) => void
+  resolve: (value: unknown) => void
+  run: (runtime: AgentRuntime.AgentRuntime) => Promise<unknown>
+}
+
 type ChildRun = {
   done: Promise<Contracts.ChildTurn>
+  queue: ChildParentTask[]
   started: Promise<Contracts.ChildStart>
   turn: Contracts.ChildTurn | undefined
+  waiters: Set<() => void>
 }
 
 type HeldSpare = {
@@ -490,7 +498,9 @@ async function countPriorModelCalls(
 }
 
 function fitsReport(text: string, limit: number): boolean {
-  return text.length * 3 <= limit || (text.length <= limit && encoder.encode(text).byteLength <= limit)
+  return (
+    text.length * 3 <= limit || (text.length <= limit && encoder.encode(text).byteLength <= limit)
+  )
 }
 
 function emptyUsage() {
@@ -1305,15 +1315,82 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     return { status: 'running' }
   }
 
+  function wakeChildWaiters(run: ChildRun): void {
+    for (const wake of Array.from(run.waiters)) wake()
+  }
+
+  function activeChildRun(child: SessionOptions.Child, scope: string): ChildRun | undefined {
+    const parent = JSON.parse(child.parent) as { account_id: string; session_name: string }
+    const prefix = `${warmKey(parent.account_id, `${parent.session_name}/child/${child.spec.session_id}`, scope)}\0`
+    for (const [key, run] of childRuns) {
+      if (key.startsWith(prefix) && !run.turn) return run
+    }
+    return undefined
+  }
+
+  function runOnParent<T>(
+    child: SessionOptions.Child,
+    scope: string,
+    signal: AbortSignal,
+    fn: (runtime: AgentRuntime.AgentRuntime) => Promise<T>,
+  ): Promise<T> {
+    const run = activeChildRun(child, scope)
+    if (!run) {
+      const runtime = warm.get(parentKey(child, scope))?.runtime
+      if (!runtime) return Promise.reject(new Error('parent session is not open'))
+      return fn(runtime)
+    }
+    if (signal.aborted) {
+      return Promise.reject(signal.reason ?? new Error('remote child aborted'))
+    }
+    return new Promise<T>((resolve, reject) => {
+      let settled = false
+      const cleanup = () => {
+        signal.removeEventListener('abort', onAbort)
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        const index = run.queue.indexOf(task)
+        if (index !== -1) run.queue.splice(index, 1)
+        cleanup()
+        reject(signal.reason ?? new Error('remote child aborted'))
+      }
+      const task: ChildParentTask = {
+        reject: (error) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(error)
+        },
+        resolve: (value) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve(value as T)
+        },
+        run: (runtime) => fn(runtime),
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      run.queue.push(task)
+      wakeChildWaiters(run)
+    })
+  }
+
   function startChild(ref: RunnerRef<E>, start: ChildRequest): ChildRun {
     let finish!: (turn: Contracts.ChildTurn) => void
     const run: ChildRun = {
       done: new Promise((resolve) => (finish = resolve)),
+      queue: [],
       started: Promise.resolve({ status: 'running' }),
       turn: undefined,
+      waiters: new Set(),
     }
     const settle = (turn: Contracts.ChildTurn) => {
       run.turn ??= turn
+      const ended = new Error('remote child turn ended before parent handled call')
+      while (run.queue.length > 0) run.queue.shift()!.reject(ended)
+      wakeChildWaiters(run)
       finish(run.turn)
       return run.turn
     }
@@ -2052,8 +2129,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       session_id: ref.child ? ref.child.parent_session_id : sessionId,
       session_name: parent ? parent.session_name : descriptor.session_name,
     }
-    const parentRuntime = () =>
-      ref.child ? warm.get(parentKey(ref.child, ref.scope))?.runtime : undefined
     const both = app.harnesses === 'both' && (provider === 'claude' || provider === 'codex')
     const other: 'claude' | 'codex' = provider === 'codex' ? 'claude' : 'codex'
     const limits = await app.limits?.({ authority, model, provider }, env)
@@ -2179,6 +2254,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       return proxy
     }
 
+    let currentRuntime: AgentRuntime.AgentRuntime | undefined
     const host: SessionOptions.Host = {
       blocked: () =>
         ref.abort.signal.aborted ||
@@ -2284,9 +2360,60 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           const key = `${childKey(ref, id)}\0${requestId}`
           const run = childRuns.get(key)
           if (!run) throw new Error(`remote child ${id} runs no turn ${requestId}`)
-          const turn = await run.done
-          childRuns.delete(key)
-          return turn
+          const signal = ref.abort.signal
+          let settled = false
+          let turn: Contracts.ChildTurn | undefined
+          let wake: (() => void) | undefined
+          const notify = () => {
+            const callback = wake
+            wake = undefined
+            callback?.()
+          }
+          const turnPromise = run.done.then((result) => {
+            settled = true
+            turn = result
+            wakeChildWaiters(run)
+            return result
+          })
+          const onParentAbort = () => {
+            notify()
+          }
+          run.waiters.add(notify)
+          signal.addEventListener('abort', onParentAbort, { once: true })
+          try {
+            for (;;) {
+              while (currentRuntime !== undefined && run.queue.length > 0) {
+                if (signal.aborted) break
+                const task = run.queue.shift()!
+                try {
+                  task.resolve(await task.run(currentRuntime))
+                } catch (error) {
+                  task.reject(error)
+                }
+              }
+              if (signal.aborted) {
+                throw signal.reason ?? new Error('parent session aborted')
+              }
+              if (settled) {
+                const result = turn ?? (await turnPromise)
+                if (childRuns.get(key) === run) childRuns.delete(key)
+                return result
+              }
+              await new Promise<void>((resolve) => {
+                wake = resolve
+                if (
+                  (currentRuntime !== undefined && run.queue.length > 0) ||
+                  settled ||
+                  signal.aborted
+                ) {
+                  notify()
+                }
+              })
+            }
+          } finally {
+            run.waiters.delete(notify)
+            signal.removeEventListener('abort', onParentAbort)
+          }
         },
       },
       count() {},
@@ -2372,13 +2499,20 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       signal: () => ref.abort.signal,
       parent: {
         async subagent() {
-          const runtime = parentRuntime()
-          return runtime && ref.child ? runtime.children.subagent(ref.child.spec.session_id) : null
+          if (!ref.child) return null
+          const child = ref.child
+          if (!activeChildRun(child, ref.scope) && !warm.get(parentKey(child, ref.scope))?.runtime)
+            return null
+          return runOnParent(child, ref.scope, ref.abort.signal, (runtime) =>
+            runtime.children.subagent(child.spec.session_id),
+          )
         },
         async tool(name, input, context) {
-          const runtime = parentRuntime()
-          if (!runtime || !ref.child) throw new Error('parent session is not open')
-          return runtime.children.tool(ref.child.spec.session_id, name, input, context)
+          if (!ref.child) throw new Error('parent session is not open')
+          const child = ref.child
+          return runOnParent(child, ref.scope, ref.abort.signal, (runtime) =>
+            runtime.children.tool(child.spec.session_id, name, input, context),
+          )
         },
       },
       sleep: undefined,
@@ -2408,6 +2542,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       resume: true,
       wake() {},
     })
+    currentRuntime = runtime
 
     const cfg = SessionOptions.config(descriptor, {
       app,
