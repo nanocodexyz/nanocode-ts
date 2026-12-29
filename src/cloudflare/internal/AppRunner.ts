@@ -238,6 +238,14 @@ const workspaceFileBytes = 32 * 1024 * 1024
 
 const workspaceMemoryBytes = 48 * 1024 * 1024
 
+function recoveryCause(error: unknown): string {
+  const cause = error instanceof Error ? (error.cause ?? error.message) : error
+  return String(cause)
+    .split(/["'`{<\r\n]/, 1)[0]!
+    .replace(/(HTTP \d{3}).*/, '$1')
+    .slice(0, 200)
+}
+
 type ActiveDrive = {
   abort: AbortController
   cancelApplied: Set<string>
@@ -381,6 +389,7 @@ type RunnerRef<E extends App.Env> = {
   finishingRequestId?: string | undefined
   flushDeferredGate?: ((attach?: DeferredGateAttachment) => Promise<boolean>) | undefined
   hadRecovery?: boolean | undefined
+  leaseLoss?: RemoteSql.StaleLeaseError | undefined
   notifiedTurns?: Set<string> | undefined
   abort: AbortController
   attachedHands: Lease.AttachedHand[]
@@ -490,7 +499,9 @@ async function countPriorModelCalls(
 }
 
 function fitsReport(text: string, limit: number): boolean {
-  return text.length * 3 <= limit || (text.length <= limit && encoder.encode(text).byteLength <= limit)
+  return (
+    text.length * 3 <= limit || (text.length <= limit && encoder.encode(text).byteLength <= limit)
+  )
 }
 
 function emptyUsage() {
@@ -4010,6 +4021,22 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         return channel
       }
       ref.connectControl = () => openControl().connect()
+      const recordLeaseLoss = (result: Lease.Deleted | Lease.Stale): RemoteSql.StaleLeaseError => {
+        const error = new RemoteSql.StaleLeaseError({
+          current: result.kind === 'stale' ? result.epoch : 0,
+          deleted: result.kind === 'deleted' || result.deleted,
+          epoch: ref.epoch,
+        })
+        ref.leaseLoss = error
+        return error
+      }
+      const leasedSqlTransaction = async (
+        req: Lease.transaction.Request,
+      ): Promise<Lease.Deleted | Lease.transaction.ReturnType> => {
+        const result = await openControl().sqlTransaction(req)
+        if (result.kind === 'stale' || result.kind === 'deleted') recordLeaseLoss(result)
+        return result
+      }
       const flushDeferredGate = async (attach?: DeferredGateAttachment): Promise<boolean> => {
         const held = ref.deferredGate
         if (!held || held.flushed) return false
@@ -4023,16 +4050,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             : { clear_cancelled: attach.clear_cancelled }),
           ...(attach?.turn_report === undefined ? {} : { turn_report: attach.turn_report }),
         }
-        const res = await openControl().sqlTransaction(merged)
-        if (res.kind === 'deleted') {
-          throw new RemoteSql.StaleLeaseError({ current: 0, deleted: true, epoch: ref.epoch })
-        }
-        if (res.kind === 'stale') {
-          throw new RemoteSql.StaleLeaseError({
-            current: res.epoch,
-            deleted: res.deleted,
-            epoch: ref.epoch,
-          })
+        const res = await leasedSqlTransaction(merged)
+        if (res.kind === 'deleted' || res.kind === 'stale') {
+          throw ref.leaseLoss ?? recordLeaseLoss(res)
         }
         if (res.kind === 'error') throw new Error(res.message)
         if (res.sideband) await applySideband(ref, res.sideband)
@@ -4089,7 +4109,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
               }
               await flushDeferredGate()
             }
-            return openControl().sqlTransaction(req)
+            return leasedSqlTransaction(req)
           },
         }),
         {
@@ -4157,7 +4177,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           }
           return error
         }
-        throw error
+        throw ref.leaseLoss ?? error
       })
       if (runtime instanceof Executor.RejectedError)
         return { error: json({ error: runtime.message, status: runtime.status }, 502) }
@@ -5291,6 +5311,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     if (driving.has(key) || resuming.has(key)) return 'busy'
     resuming.add(key)
     let acquiredSession: WarmSession<E> | undefined
+    const leaseResult = (error: unknown): 'busy' | 'done' | undefined => {
+      const ref = acquiredSession?.ref
+      const lost =
+        error instanceof RemoteSql.StaleLeaseError
+          ? error
+          : (ref?.leaseLoss ?? ref?.abort.signal.reason)
+      if (lost instanceof RemoteSql.StaleLeaseError) return lost.deleted ? 'done' : 'busy'
+      return undefined
+    }
     try {
       const acquired = await acquireSession({
         active: true,
@@ -5325,8 +5354,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         pending = await session.runtime.pending(scope)
       } catch (error) {
         await evict(key, session)
-        if (error instanceof RemoteSql.StaleLeaseError && error.deleted) return 'done'
-        return 'failed'
+        return leaseResult(error) ?? 'failed'
       }
       if (acquired.crashLoop) {
         const message = 'turn failed after repeated host crashes during recovery'
@@ -5385,7 +5413,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         resumeOptions.maxDurationMs !== undefined
           ? { maxDurationMs: resumeOptions.maxDurationMs, yielded: false }
           : undefined
-      let failed = false
+      let recoveryFailure: 'busy' | 'done' | 'failed' | undefined
       let aborted = false
       let triggerAbortWait: (() => void) | undefined
       const onAbort = () => {
@@ -5446,12 +5474,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }
           })
           .catch(async (error: unknown) => {
-            if (error instanceof RemoteSql.StaleLeaseError && error.deleted) {
-              await evict(key)
-              return
-            }
-            failed = true
-            await evict(key)
+            recoveryFailure = leaseResult(error) ?? 'failed'
+            if (recoveryFailure === 'failed')
+              console.error('session recovery failed: ' + recoveryCause(error))
+            await evict(key, session)
           })
         if (signal) {
           const abortBound = new Promise<void>((resolve) => {
@@ -5466,6 +5492,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       } finally {
         signal?.removeEventListener('abort', onAbort)
       }
+      if (recoveryFailure === 'busy' || recoveryFailure === 'done') return recoveryFailure
       if (aborted) {
         await stub.armRecoveryAlarm({ delay_ms: 250, handoff: true }).catch(() => undefined)
         await evict(key, session)
@@ -5476,7 +5503,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         await evict(key, session)
         return 'done'
       }
-      if (!failed) {
+      if (!recoveryFailure) {
         if (session.ref.child) {
           const childIds = new Set<string>()
           for (const item of pending) childIds.add(item.report.request_id)
@@ -5497,7 +5524,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         IsolateMemory.totalBytes() > isolateSoftBudget
       )
         await evict(key, session)
-      return failed ? 'failed' : 'done'
+      return recoveryFailure ?? 'done'
+    } catch (error) {
+      const result = leaseResult(error)
+      if (result === undefined) throw error
+      if (acquiredSession) await evict(key, acquiredSession)
+      return result
     } finally {
       resuming.delete(key)
       if (acquiredSession) endUse(key, acquiredSession)

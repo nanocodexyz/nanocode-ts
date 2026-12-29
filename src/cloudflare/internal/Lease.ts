@@ -220,7 +220,11 @@ export function progressed(events: readonly Contracts.LoggedEvent[]): boolean {
     if (inner.type === 'turn.completed') return true
     if (inner.type === 'tool.result') {
       const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
-      if (!text.includes('interrupted by a host crash')) return true
+      if (
+        !text.includes('interrupted by a host crash') &&
+        !text.includes('Tool execution interrupted')
+      )
+        return true
     }
   }
   return false
