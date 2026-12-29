@@ -175,7 +175,7 @@ export function create(stub: Stub | (() => Stub), options: create.Options): Chan
   }
 
   const handleMessage = (raw: unknown) => {
-    if (typeof raw !== 'string') return
+    if (closed || typeof raw !== 'string') return
     let frame: ServerFrame
     try {
       frame = JSON.parse(raw) as ServerFrame

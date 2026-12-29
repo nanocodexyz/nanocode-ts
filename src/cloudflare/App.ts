@@ -1258,6 +1258,7 @@ export function compose<E extends Env>(
       alarm_ms: number
       bind?: Record<string, string> | undefined
       epoch: number
+      handoff_if_idle?: boolean | undefined
       input: string
       request_id: string
       scope: string
@@ -1294,11 +1295,17 @@ export function compose<E extends Env>(
         this.leaseEpoch = request.epoch
         this.leaseHeartbeatAt = null
         this.leaseActiveAt = now
-        if (this.leaseRequestId === null) {
+        const wasIdle = this.leaseRequestId === null
+        if (wasIdle) {
           this.leaseRequestId = request.request_id
           this.lastActiveRequestId = request.request_id
         }
-        await this.writeAlarm(now + request.alarm_ms)
+        if (request.handoff_if_idle && wasIdle) {
+          this.metadata.set('recovery_handoff', '1')
+          await this.writeAlarm(now)
+        } else {
+          await this.writeAlarm(now + request.alarm_ms)
+        }
       }
       return stored
     }
@@ -1914,12 +1921,29 @@ export function compose<E extends Env>(
     async setAlarm(request: {
       delay_ms: number | null
       epoch: number
+      handoff_if_pending?: boolean | undefined
     }): Promise<Lease.Deleted | Lease.Stale | { kind: 'set' }> {
       if (this.deleted) return { kind: 'deleted' }
       this.counts.rpcs++
       const epoch = Lease.current(this.metadata)
       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
       if (request.delay_ms === null) {
+        if (this.hasRows('pending_turns')) {
+          if (request.handoff_if_pending) {
+            this.metadata.transaction(() => {
+              this.metadata.delete('recovery_failures')
+              this.metadata.delete('active_request_id')
+              this.metadata.set('recovery_handoff', '1')
+            })
+            this.leaseHeartbeatAt = null
+            this.leaseActiveAt = null
+            this.leaseRequestId = null
+            await this.writeAlarm(Date.now())
+          } else {
+            await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
+          }
+          return { kind: 'set' }
+        }
         this.metadata.transaction(() => {
           this.metadata.delete('recovery_failures')
           this.metadata.delete('recovery_handoff')
@@ -2116,6 +2140,11 @@ export function compose<E extends Env>(
       const current = Lease.current(this.metadata)
       if (!Number.isSafeInteger(requested) || requested <= 0 || requested !== current)
         return json({ current, error: 'stale runner epoch' }, 409)
+      for (const existing of this.ctx.getWebSockets(controlTag)) {
+        try {
+          existing.close(1000, 'control replaced')
+        } catch {}
+      }
       const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket]
       this.ctx.acceptWebSocket(server, [controlTag, 'epoch:' + requested])
       return new Response(null, { status: 101, webSocket: client })
