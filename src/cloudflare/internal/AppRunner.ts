@@ -2206,6 +2206,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       },
       children: {
         async cancel(id, requestId) {
+          if (openOptions.readOnly) return
           if (
             ref.abort.signal.aborted &&
             (ref.current === undefined || !ref.cancelled.has(ref.current))
@@ -2223,6 +2224,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           )
         },
         async close(id) {
+          if (openOptions.readOnly) return
           ref.childSpecs.delete(id)
           const key = childKey(ref, id)
           if (!driving.has(key)) await evict(key)
@@ -2234,6 +2236,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
           return Lease.alive(await (await childStub(ref, id)).childPending())
         },
         async run(id, requestId, prompt, revision) {
+          if (openOptions.readOnly)
+            return { detail: 'read-only runtime cannot run a remote child', status: 'failed' }
           const notice = ref.childNotices.find(
             (entry) => entry.session_id === id && entry.request_id === requestId,
           )
@@ -2425,6 +2429,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       other,
       otherLimits,
       provider,
+      readOnly: openOptions.readOnly,
       scope,
       sessionId,
       shell,

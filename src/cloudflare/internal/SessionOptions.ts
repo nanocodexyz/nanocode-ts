@@ -149,6 +149,7 @@ export function config<E extends App.Env>(
     other,
     otherLimits,
     provider,
+    readOnly,
     scope,
     sessionId,
     shell,
@@ -229,7 +230,7 @@ export function config<E extends App.Env>(
     provider !== 'pi' &&
     provider !== 'antigravity' &&
     (descriptor.subagents ?? app.subagents) !== false
-      ? { subagent_facts: 'resume' as const }
+      ? { subagent_facts: readOnly ? ('list' as const) : ('resume' as const) }
       : {}),
     ...(app.hedge ? { hedge: app.hedge } : {}),
     ...(app.maxConcurrentSubagents === undefined
@@ -323,6 +324,7 @@ export declare namespace config {
     other: 'claude' | 'codex'
     otherLimits: App.create.Limits | undefined
     provider: Contracts.ModelProvider
+    readOnly?: boolean | undefined
     scope: string
     sessionId: string
     shell: Pick<Bash.Bash, 'cwd' | 'workspace'> | undefined
