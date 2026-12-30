@@ -453,7 +453,10 @@ if (isMainThread) {
   for (;;) {
     const next = (await runtime.pending(scope))[0]
     if (!next) break
-    const driven = await runtime.drive(next.report.request_id)
+    const driven = await runtime.drive(next.report.request_id).catch((error) => {
+      if (!armed) throw error
+      return { retry: true }
+    })
     armed = false
     if (driven.retry && scenario.fault && recovered < 3) {
       recovered++
